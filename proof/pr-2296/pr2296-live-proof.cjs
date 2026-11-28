@@ -8,7 +8,7 @@ const cp = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const output = path.resolve(process.env.PR2296_PROOF_OUTPUT || path.join(root, '.tmp', 'pr2296-proof'));
 fs.mkdirSync(output, {recursive:true});
-const requiredImages = ['before-failure','after-objective-failure','after-repeated-master-off'];
+const requiredImages = ['before-failure','after-objective-failure','after-repeated-master-off','retry-editor-off'];
 // Never let a previous run's artifacts satisfy a new run's assertions.
 for (const name of [...requiredImages.map(n=>n+'.png'),'proof-result.txt','app-log-excerpt.txt']) {
   assert.ok(!fs.existsSync(path.join(output,name)), 'Use a fresh output directory: '+name);
@@ -96,22 +96,25 @@ async function proof(){
   const master=async(enabled)=>{const s=await ipc('window.api.getState()');const before=s.config;const after={...before,goal:{...before.goal,enabled}};await ipc('window.api.saveSettings('+JSON.stringify(after)+','+JSON.stringify(before)+')');};
   const select=async()=>{const selector='#sessionList [data-id="'+sessionId+'"]';await wait(()=>js('!!document.querySelector('+JSON.stringify(selector)+')'),'sidebar row');win.webContents.send('session:write',sessionId);await wait(()=>js('document.getElementById("sessionObjective").dataset.sessionId==='+JSON.stringify(sessionId)),'selected session');};
   const captured=new Set();
+  const writeCapture=async(name,visible)=>{
+    await sleep(400);
+    assert.equal(await visible(),true,'UI changed before capture: '+name);
+    const img=await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});
+    assert.ok(!img.isEmpty(),'Empty screenshot: '+name);
+    const bytes=img.toPNG();assertPNG(bytes);
+    assert.equal(await visible(),true,'UI changed during capture: '+name);
+    const filename=path.join(output,name+'.png');
+    fs.writeFileSync(filename,bytes,{flag:'wx'});
+    assert.deepEqual(fs.readFileSync(filename),bytes,'Screenshot was not saved intact');
+    captured.add(name);
+  };
   const capture=async(name,expected)=>{
     await select();
     await wait(()=>js('document.getElementById("chatAutomation").value==='+JSON.stringify(expected)),'painted mode '+expected);
     await js('(()=>{const d=document.getElementById("composerSettings");if(d.open)d.querySelector("summary").click();d.querySelector("summary").click();})()');
     const visible=()=>js('document.querySelectorAll("#automationSwitch [aria-checked=true]").length===1 && document.querySelector("#automationSwitch [aria-checked=true]")?.dataset.mode==='+JSON.stringify(expected)+' && document.getElementById("automationSwitch").checkVisibility() && document.getElementById("composerModeLabel").textContent.trim()==='+JSON.stringify(expected==='goal'?'Goal':'Normal'));
     await wait(visible,'visible mode '+expected);
-    await sleep(400);
-    assert.equal(await visible(),true,'UI mode changed before capture');
-    const img=await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});
-    assert.ok(!img.isEmpty(),'Empty screenshot: '+name);
-    const bytes=img.toPNG();assertPNG(bytes);
-    assert.equal(await visible(),true,'UI mode changed during capture');
-    const filename=path.join(output,name+'.png');
-    fs.writeFileSync(filename,bytes,{flag:'wx'});
-    assert.deepEqual(fs.readFileSync(filename),bytes,'Screenshot was not saved intact');
-    captured.add(name);
+    await writeCapture(name,visible);
     await js('document.getElementById("composerSettings").querySelector("summary").click()');
     note('Production UI capture: '+name+'; visible selected mode='+expected+'; PNG verified.');
   };
@@ -147,15 +150,36 @@ async function proof(){
   const attempted=await http('POST','/settings',{conversationId:chat,goal:true});assert.equal(attempted.status,200);await off();
   note('Ordinary per-chat On cannot clear the fence.');
   await capture('after-repeated-master-off','off');
-  assert.equal((await save('Final explicit synthetic retry')).status,200);assert.equal(objective(),'Final explicit synthetic retry');assert.equal(row().enabled,true);assert.equal('pendingObjective' in row(),false);assert.equal((await controls()).automation,'goal');
-  note('Final explicit named retry: HTTP 200, Goal enabled, durable fence removed.');
+  // Exercise the existing renderer's actual Goal button, then its adjacent Edit task pencil.
+  const refusalCount=()=>fs.readFileSync(log,'utf8').split('remains Off until its named objective is saved again').length-1;
+  const beforeClick=refusalCount();
+  const openModeMenu=()=>js('(()=>{const d=document.getElementById("composerSettings");if(d.open)d.querySelector("summary").click();d.querySelector("summary").click();})()');
+  await openModeMenu();
+  await wait(()=>js('document.querySelector("#automationSwitch [data-mode=goal]").checkVisibility() && !document.querySelector("#automationSwitch [data-mode=goal]").disabled'),'visible Goal button');
+  await js('document.querySelector("#automationSwitch [data-mode=goal]").click()');
+  await wait(()=>refusalCount()>beforeClick,'actual UI Goal On refusal log');
+  await wait(()=>js('document.getElementById("chatAutomation").value==="off" && !document.getElementById("chatAutomation").disabled'),'Goal click returns to Normal');
+  await off();
+  await openModeMenu();
+  await wait(()=>js('document.querySelector("#automationSwitch [data-edit-mode=goal]").checkVisibility() && !document.querySelector("#automationSwitch [data-edit-mode=goal]").disabled'),'visible Edit task pencil');
+  await js('document.querySelector("#automationSwitch [data-edit-mode=goal]").click()');
+  const retryVisible=()=>js('(()=>{const box=document.getElementById("sessionObjective"),save=document.getElementById("saveSessionObjective");return document.getElementById("composerModeLabel").textContent.trim()==="Normal" && document.getElementById("chatAutomation").value==="off" && document.getElementById("sessionObjectiveMode").value==="goal" && box.value==="Partially accepted synthetic objective" && box.checkVisibility() && save.checkVisibility() && !save.disabled && save.textContent.trim()==="Save task";})()');
+  await wait(retryVisible,'Normal with visible enabled Save task for unchanged objective');
+  await writeCapture('retry-editor-off',retryVisible);
+  note('Production UI: ordinary Goal On returns to Normal; Goal pencil opens the unchanged saved task with a visible enabled Save task button while automation stays Off.');
+  await off();
+  await js('document.getElementById("saveSessionObjective").click()');
+  await wait(()=>row().enabled===true && !('pendingObjective' in row()),'actual UI retry durable acceptance');
+  assert.equal(objective(),'Partially accepted synthetic objective');assert.equal((await controls()).automation,'goal');
+  await wait(()=>js('document.getElementById("composerModeLabel").textContent.trim()==="Goal"'),'UI Goal after retry');
+  note('Final explicit retry by actual Save task button without retyping: unchanged objective durable, Goal enabled, fence removed.');
   assert.deepEqual([...captured].sort(),[...requiredImages].sort(),'Mandatory screenshots missing');
   for(const name of requiredImages) assertPNG(fs.readFileSync(path.join(output,name+'.png')));
   // Exercise the assertion helpers with wrong identity, altered contents and missing/invalid PNG data.
   assert.throws(()=>sameReply(previousReply,{...previousReply,replyId:previousReply.replyId+'-wrong'}),/Reply identity changed/);
   assert.throws(()=>sameReply(previousReply,{...previousReply,state:previousReply.state==='pending'?'handled':'pending'}),/Previously accepted reply row changed/);
   assert.throws(()=>assertPNG(Buffer.alloc(0)),/empty or truncated/);
-  note('Negative assertion checks passed: wrong reply identity, altered reply contents and empty PNG rejected. All three mandatory images verified.');
+  note('Negative assertion checks passed: wrong reply identity, altered reply contents and empty PNG rejected. All four mandatory images verified.');
   await wait(()=>fs.readFileSync(log,'utf8').includes('named objective save superseded by master Off'),'actual app log');
   const selected=fs.readFileSync(log,'utf8').split(/\r?\n/).filter(l=>/paused for a named objective save|could not save goal-(?:objectives|switches|replies) state|named objective was not accepted|named objective switch was not accepted|named objective ticket was not accepted|named objective save superseded by master Off|remains Off until its named objective is saved again|switched to goal/.test(l)).map(l=>l.replaceAll(chat,'[synthetic chat]'));
   fs.writeFileSync(path.join(output,'app-log-excerpt.txt'),selected.join('\n')+'\n');

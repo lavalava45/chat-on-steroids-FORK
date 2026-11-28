@@ -1,0 +1,24 @@
+pr2296-review-fail-first.log
+ FAIL  test/content-script.test.ts > the goal loop > ignores a named save reply from a previous visit (failure=false)
+TypeError: Cannot read properties of null (reading 'value')
+ FAIL  test/content-script.test.ts > the goal loop > ignores a named save reply from a previous visit (failure=true)
+AssertionError: expected false to be true // Object.is equality
+ FAIL  test/goal-control-race.test.ts > keeps a stale resume source Off when its switch is cleared (revoked=false)
+ FAIL  test/goal-control-race.test.ts > keeps a stale resume source Off when its switch is cleared (revoked=true)
+AssertionError: expected true to be false // Object.is equality
+ Test Files  2 failed (2)
+      Tests  4 failed | 1144 skipped (1148)
+   Duration  26.28s (import 79%, transform 15%, tests 5%)
+TEST_EXIT=1
+
+pr2296-review-targeted.log
+ Test Files  2 passed (2)
+      Tests  4 passed | 1144 skipped (1148)
+   Duration  4.26s (import 59%, tests 23%, transform 17%)
+TEST_EXIT=0
+
+pr2296-review-integration-v2.log
+ Test Files  3 passed (3)
+      Tests  14 passed | 2015 skipped (2029)
+   Duration  9.13s (import 47%, tests 29%, transform 24%)
+TEST_EXIT=0
