@@ -1,0 +1,4 @@
+baseline exit=0
+patched exit=0
+baseline exit=0
+patched exit=1

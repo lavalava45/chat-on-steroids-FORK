@@ -1,0 +1,122 @@
+// Run with this repository's Electron binary after npm run build. No provider/account.
+const {app, BrowserWindow, shell} = require('electron');
+const fs = require('node:fs');
+const fsp = fs.promises;
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const cp = require('node:child_process');
+const root = path.resolve(__dirname, '..');
+const output = path.resolve(process.env.PR2296_PROOF_OUTPUT || path.join(root, '.tmp', 'pr2296-proof'));
+fs.mkdirSync(output, {recursive:true});
+const profile = fs.mkdtempSync(path.join(output, 'profile-'));
+for (const key of ['appData','userData','sessionData','logs','crashDumps','home','temp']) {
+  const p = path.join(profile, key); fs.mkdirSync(p, {recursive:true}); app.setPath(key,p);
+}
+app.setAppPath(root);
+app.setName('COS PR2296 isolated proof');
+process.env.CLF_BRIDGE_PORTS = '0';
+for (const key of ['APPDATA','LOCALAPPDATA','USERPROFILE','HOME','TEMP','TMP']) process.env[key] = profile;
+app.commandLine.appendSwitch('host-resolver-rules','MAP * ~NOTFOUND, EXCLUDE localhost');
+// Safety boundary only: refuse opening any external browser from the fixture.
+shell.openExternal = async () => { throw Error('External navigation prohibited in proof'); };
+for (const key of ['spawn','execFile','spawnSync','execFileSync']) {
+  const real = cp[key]; cp[key] = function(file,...args) {
+    if (/(?:^|[\\/])(?:chrome|msedge|firefox|brave)(?:\.exe)?$/i.test(String(file))) throw Error('External browser prohibited in proof');
+    return real.call(this,file,...args);
+  };
+}
+const {defaultConfig} = require(path.join(root,'scripts/fixtures/app-defaults.cjs'));
+const config = defaultConfig();
+Object.assign(config.ui,{autoConnect:false,autoRefreshPlugins:false,autoRefreshPluginsAsked:true,autoContinue:false,backgroundChats:false,chatBrowser:'chrome',keepAwake:false,keepScreenAwake:false,turnNotifications:false,sounds:false,tourDone:true,lastSeenVersion:'2.1.56',language:'en',minimizeToTray:false});
+config.multiAgent.enabled=false; config.compaction.auto=false; config.controlApi.enabled=false; config.goal.enabled=false; config.readOnly=true;
+for (const k of Object.keys(config.capabilities)) config.capabilities[k]=false;
+const data = app.getPath('userData');
+fs.writeFileSync(path.join(data,'config.json'),JSON.stringify(config));
+const state = path.join(data,'state');
+const chat = 'cafe0022-0000-4000-8000-000000000322';
+const ledger = (name) => JSON.parse(fs.readFileSync(path.join(state,name+'.json'),'utf8'));
+const row = () => ledger('goal-switches').switches.find(r=>r.conversationId===chat);
+const objective = () => ledger('goal-objectives').objectives.find(r=>r.conversationId===chat)?.objective;
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+const wait = async (fn,label) => {const until=Date.now()+45000; let last; do {try {last=await fn(); if(last) return last;} catch(e){last=e.message;} await sleep(100);} while(Date.now()<until); throw Error('Timed out: '+label+' ('+String(last)+')');};
+const report = [];
+const note = (s) => {report.push(s); console.log(s); fs.writeFileSync(path.join(output,'proof-result.txt'),report.join('\n')+'\n');};
+let token, base;
+async function http(method,url,body) {
+  const headers={'x-extension-protocol':'15','x-extension-version':'2.1.56'};
+  if(token) headers.authorization='Bearer '+token;
+  if(body!==undefined) headers['content-type']='application/json';
+  const r=await fetch(base+url,{method,headers,...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(20000)});
+  return {status:r.status,body:await r.json()};
+}
+const save=(text)=>http('POST','/goal/objective',{conversationId:chat,text,mode:'goal'});
+const view=async()=>{const r=await http('GET','/activity?conversationId='+chat); assert.equal(r.status,200);return r.body.goal;};
+const off=async()=>{const v=await view();assert.equal(v.enabled,false);assert.equal(v.own,true);assert.equal(v.objectiveSavePending,true);return v;};
+let fault=null;
+const rename=fsp.rename.bind(fsp);
+fsp.rename=async(from,to)=>{
+  if(fault && path.resolve(String(to))===path.join(state,fault.name+'.json') && ++fault.count===fault.nth){
+    fault.hit=true; const e=new Error('Controlled isolated rename failure');e.code='EACCES';throw e;
+  }
+  return rename(from,to);
+};
+const inject=(name,nth=1)=>fault={name,nth,count:0,hit:false};
+const checkFault=()=>{assert.equal(fault.hit,true);fault=null;};
+async function proof(){
+  const log=path.join(data,'app.log');
+  const port=await wait(()=>/bridge listening on 127\.0\.0\.1:(\d+)/.exec(fs.readFileSync(log,'utf8'))?.[1],'isolated bridge');
+  base='http://127.0.0.1:'+port;
+  const pair=await http('POST','/pair',{});assert.equal(pair.status,200);token=pair.body.token;assert.ok(token);
+  note('Production Electron main process and loopback bridge started in fresh isolated profile.');
+  const win=await wait(()=>BrowserWindow.getAllWindows().find(w=>!w.isDestroyed()&&w.webContents.getURL().includes('index.html')),'production renderer');
+  const js=(code)=>win.webContents.executeJavaScript(code);
+  await wait(()=>js('!!window.api && !!document.getElementById("sessionObjective")'),'preload');
+  const now=Date.now();
+  const events=await http('POST','/events',{conversationId:chat,events:[{kind:'user_message',time:now,text:'Synthetic proof task',messageId:'proof-user'}]});assert.equal(events.status,200);
+  // Read the recorded fixture's actual durable session ID; the sidebar catalog may filter a new, idle chat.
+  const sessionId=await wait(()=>{for(const dir of fs.readdirSync(path.join(data,'sessions'))){try{const m=JSON.parse(fs.readFileSync(path.join(data,'sessions',dir,'meta.json'),'utf8'));if(m.conversationId===chat)return m.id;}catch{}}},'recorded synthetic session');
+  const ipc=async(code)=>{const r=await js(code);assert.equal(r.ok,true,JSON.stringify(r));return r.data;};
+  const controls=()=>ipc('window.api.getSessionControls('+JSON.stringify(sessionId)+')');
+  const master=async(enabled)=>{const s=await ipc('window.api.getState()');const before=s.config;const after={...before,goal:{...before.goal,enabled}};await ipc('window.api.saveSettings('+JSON.stringify(after)+','+JSON.stringify(before)+')');};
+  const select=async()=>{const selector='#sessionList [data-id="'+sessionId+'"]';await wait(()=>js('!!document.querySelector('+JSON.stringify(selector)+')'),'sidebar row');win.webContents.send('session:write',sessionId);await wait(()=>js('document.getElementById("sessionObjective").dataset.sessionId==='+JSON.stringify(sessionId)),'selected session');};
+  const capture=async(name,expected)=>{try{await select();await wait(()=>js('document.getElementById("chatAutomation").value==='+JSON.stringify(expected)),'painted mode '+expected);await js('(()=>{const d=document.getElementById("composerSettings");if(d.open)d.querySelector("summary").click();d.querySelector("summary").click();})()');await wait(()=>js('document.querySelector("#automationSwitch [aria-checked=true]")?.dataset.mode==='+JSON.stringify(expected)+' && document.getElementById("automationSwitch").checkVisibility()'),'visible mode '+expected);await sleep(400);const img=await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});assert.ok(!img.isEmpty());fs.writeFileSync(path.join(output,name+'.png'),img.toPNG());await js('document.getElementById("composerSettings").querySelector("summary").click()');note('Production UI capture: '+name+'; visible selected mode='+expected+'.');}catch(e){note('UI capture unavailable: '+name+'; '+e.message);}};
+  assert.equal((await save('Original synthetic objective')).status,200);assert.equal(objective(),'Original synthetic objective');assert.equal(row().enabled,true);assert.equal((await controls()).automation,'goal');
+  note('Initial named Goal: HTTP 200, objective and enabled switch persisted; real IPC reports Goal.');
+  await capture('before-failure','goal');
+  inject('goal-objectives');const rejected=await save('Rejected synthetic objective');checkFault();assert.equal(rejected.status,503);assert.equal(rejected.body.error,'goal_objective_not_durable');assert.equal(objective(),'Original synthetic objective');assert.equal(row().enabled,false);assert.equal((await off()).objective,'Original synthetic objective');assert.equal((await controls()).automation,'off');
+  note('Objective rename EACCES: HTTP 503 goal_objective_not_durable; prior objective unchanged on disk and bridge; real IPC Off.');
+  await capture('after-objective-failure','off');
+  const ok=await ipc('window.api.setSessionObjective('+JSON.stringify(sessionId)+',"Retried synthetic objective","goal")');assert.equal(ok.automation,'goal');assert.equal(objective(),'Retried synthetic objective');assert.equal(row().enabled,true);assert.equal('pendingObjective' in row(),false);
+  note('Explicit named retry via production preload/IPC: Goal enabled; retried objective persisted; fence removed.');
+  // Record a real, synthetic finished turn to make the production reply ledger non-empty.
+  const t=Date.now();const final=await http('POST','/events',{conversationId:chat,events:[
+    {kind:'turn_start',time:t,turnId:'proof-turn'},
+    {kind:'turn_end',time:t+1,turnId:'proof-turn',outcome:'completed'},
+    {kind:'assistant_message',time:t+2,messageId:'proof-final',turnId:'proof-turn',text:'Synthetic finished answer.',state:'final',final:true,goalEligible:true,activeNow:true}
+  ]});assert.equal(final.status,200);
+  const reply=()=>ledger('goal-replies').replies.find(r=>r.conversationId===chat);
+  await wait(()=>reply()?.state==='pending','durable synthetic reply obligation');
+  note('Production bridge recorded synthetic completed turn; durable pending reply exists.');
+  inject('goal-replies');const rejectedReply=await save('Synthetic reply-ledger failure objective');checkFault();assert.equal(rejectedReply.status,503);assert.equal(rejectedReply.body.error,'goal_ticket_not_durable');assert.equal(objective(),'Synthetic reply-ledger failure objective');await off();assert.equal((await controls()).automation,'off');assert.ok(reply());
+  note('Reply-ledger rename EACCES: HTTP 503 goal_ticket_not_durable; reply identity retained, new objective durable, automation stays Off.');
+  assert.equal((await save('Synthetic reply-ledger retry')).status,200);assert.equal(row().enabled,true);assert.equal('pendingObjective' in row(),false);assert.equal(reply().state,'pending');
+  note('Explicit retry durably accepts reply obligation and only then enables Goal.');
+  // Fail only the final switch rename: the objective itself must already be committed.
+  await master(true);
+  inject('goal-switches',2);const partial=await save('Partially accepted synthetic objective');checkFault();assert.equal(partial.status,503);assert.equal(partial.body.error,'goal_switch_not_durable');assert.equal(objective(),'Partially accepted synthetic objective');await off();assert.equal(row().enabled,false);
+  note('Final switch rename EACCES: HTTP 503 goal_switch_not_durable; new objective durable but automation Off.');
+  await master(false);await wait(()=>row().pendingObjective===null,'first master Off durable fence');await off();
+  await master(true);await off();await master(false);await wait(()=>row().pendingObjective===null && row().enabled===false,'second master Off durable fence');await off();assert.equal((await controls()).automation,'off');
+  note('Master Off / On / Off through real settings IPC: pendingObjective=null remains durable; bridge and IPC stay Off despite saved text.');
+  const attempted=await http('POST','/settings',{conversationId:chat,goal:true});assert.equal(attempted.status,200);await off();
+  note('Ordinary per-chat On cannot clear the fence.');
+  await capture('after-repeated-master-off','off');
+  assert.equal((await save('Final explicit synthetic retry')).status,200);assert.equal(objective(),'Final explicit synthetic retry');assert.equal(row().enabled,true);assert.equal('pendingObjective' in row(),false);assert.equal((await controls()).automation,'goal');
+  note('Final explicit named retry: HTTP 200, Goal enabled, durable fence removed.');
+  await wait(()=>fs.readFileSync(log,'utf8').includes('named objective save superseded by master Off'),'actual app log');
+  const selected=fs.readFileSync(log,'utf8').split(/\r?\n/).filter(l=>/paused for a named objective save|could not save goal-(?:objectives|switches|replies) state|named objective was not accepted|named objective switch was not accepted|named objective ticket was not accepted|named objective save superseded by master Off|remains Off until its named objective is saved again|switched to goal/.test(l)).map(l=>l.replaceAll(chat,'[synthetic chat]'));
+  fs.writeFileSync(path.join(output,'app-log-excerpt.txt'),selected.join('\n')+'\n');
+  note('PASS: both fixes exercised in production Electron main, HTTP bridge, durable writer and real renderer IPC. No provider/account used.');
+}
+require(path.join(root,'out/main/index.js'));
+app.whenReady().then(proof).then(()=>{app.exit(0);},e=>{console.error(e.stack||e); note('FAIL: '+e.message); app.exit(1);});
