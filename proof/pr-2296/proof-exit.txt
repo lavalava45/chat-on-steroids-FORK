@@ -1,0 +1,3 @@
+Tested PR head: 2a0fd077877c7ea1368cc2b8730cfb23dc3d1490
+Strict isolated production Electron run: 2026-11-28 22:39 UTC
+PROOF_EXIT=0

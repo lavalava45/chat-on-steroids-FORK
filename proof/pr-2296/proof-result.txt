@@ -1,15 +1,16 @@
 Production Electron main process and loopback bridge started in fresh isolated profile.
 Initial named Goal: HTTP 200, objective and enabled switch persisted; real IPC reports Goal.
-Production UI capture: before-failure; visible selected mode=goal.
+Production UI capture: before-failure; visible selected mode=goal; PNG verified.
 Objective rename EACCES: HTTP 503 goal_objective_not_durable; prior objective unchanged on disk and bridge; real IPC Off.
-Production UI capture: after-objective-failure; visible selected mode=off.
+Production UI capture: after-objective-failure; visible selected mode=off; PNG verified.
 Explicit named retry via production preload/IPC: Goal enabled; retried objective persisted; fence removed.
 Production bridge recorded synthetic completed turn; durable pending reply exists.
-Reply-ledger rename EACCES: HTTP 503 goal_ticket_not_durable; reply identity retained, new objective durable, automation stays Off.
+Reply-ledger rename EACCES: HTTP 503 goal_ticket_not_durable; original replyId and entire accepted reply row unchanged, new objective durable, automation stays Off.
 Explicit retry durably accepts reply obligation and only then enables Goal.
 Final switch rename EACCES: HTTP 503 goal_switch_not_durable; new objective durable but automation Off.
 Master Off / On / Off through real settings IPC: pendingObjective=null remains durable; bridge and IPC stay Off despite saved text.
 Ordinary per-chat On cannot clear the fence.
-Production UI capture: after-repeated-master-off; visible selected mode=off.
+Production UI capture: after-repeated-master-off; visible selected mode=off; PNG verified.
 Final explicit named retry: HTTP 200, Goal enabled, durable fence removed.
+Negative assertion checks passed: wrong reply identity, altered reply contents and empty PNG rejected. All three mandatory images verified.
 PASS: both fixes exercised in production Electron main, HTTP bridge, durable writer and real renderer IPC. No provider/account used.

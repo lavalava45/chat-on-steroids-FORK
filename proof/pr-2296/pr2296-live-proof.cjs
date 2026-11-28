@@ -8,6 +8,11 @@ const cp = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const output = path.resolve(process.env.PR2296_PROOF_OUTPUT || path.join(root, '.tmp', 'pr2296-proof'));
 fs.mkdirSync(output, {recursive:true});
+const requiredImages = ['before-failure','after-objective-failure','after-repeated-master-off'];
+// Never let a previous run's artifacts satisfy a new run's assertions.
+for (const name of [...requiredImages.map(n=>n+'.png'),'proof-result.txt','app-log-excerpt.txt']) {
+  assert.ok(!fs.existsSync(path.join(output,name)), 'Use a fresh output directory: '+name);
+}
 const profile = fs.mkdtempSync(path.join(output, 'profile-'));
 for (const key of ['appData','userData','sessionData','logs','crashDumps','home','temp']) {
   const p = path.join(profile, key); fs.mkdirSync(p, {recursive:true}); app.setPath(key,p);
@@ -62,6 +67,17 @@ fsp.rename=async(from,to)=>{
 };
 const inject=(name,nth=1)=>fault={name,nth,count:0,hit:false};
 const checkFault=()=>{assert.equal(fault.hit,true);fault=null;};
+const sameReply=(before,after)=>{
+  assert.ok(before && after,'Both reply records must exist');
+  assert.ok(typeof before.replyId==='string' && before.replyId.length>0,'Original replyId must be nonempty');
+  assert.equal(after.replyId,before.replyId,'Reply identity changed');
+  assert.deepEqual(after,before,'Previously accepted reply row changed');
+};
+const assertPNG=(bytes)=>{
+  assert.ok(bytes.length>24,'Screenshot is empty or truncated');
+  assert.equal(bytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a','Not a PNG');
+  assert.ok(bytes.readUInt32BE(16)>0 && bytes.readUInt32BE(20)>0,'Screenshot has no dimensions');
+};
 async function proof(){
   const log=path.join(data,'app.log');
   const port=await wait(()=>/bridge listening on 127\.0\.0\.1:(\d+)/.exec(fs.readFileSync(log,'utf8'))?.[1],'isolated bridge');
@@ -79,7 +95,26 @@ async function proof(){
   const controls=()=>ipc('window.api.getSessionControls('+JSON.stringify(sessionId)+')');
   const master=async(enabled)=>{const s=await ipc('window.api.getState()');const before=s.config;const after={...before,goal:{...before.goal,enabled}};await ipc('window.api.saveSettings('+JSON.stringify(after)+','+JSON.stringify(before)+')');};
   const select=async()=>{const selector='#sessionList [data-id="'+sessionId+'"]';await wait(()=>js('!!document.querySelector('+JSON.stringify(selector)+')'),'sidebar row');win.webContents.send('session:write',sessionId);await wait(()=>js('document.getElementById("sessionObjective").dataset.sessionId==='+JSON.stringify(sessionId)),'selected session');};
-  const capture=async(name,expected)=>{try{await select();await wait(()=>js('document.getElementById("chatAutomation").value==='+JSON.stringify(expected)),'painted mode '+expected);await js('(()=>{const d=document.getElementById("composerSettings");if(d.open)d.querySelector("summary").click();d.querySelector("summary").click();})()');await wait(()=>js('document.querySelector("#automationSwitch [aria-checked=true]")?.dataset.mode==='+JSON.stringify(expected)+' && document.getElementById("automationSwitch").checkVisibility()'),'visible mode '+expected);await sleep(400);const img=await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});assert.ok(!img.isEmpty());fs.writeFileSync(path.join(output,name+'.png'),img.toPNG());await js('document.getElementById("composerSettings").querySelector("summary").click()');note('Production UI capture: '+name+'; visible selected mode='+expected+'.');}catch(e){note('UI capture unavailable: '+name+'; '+e.message);}};
+  const captured=new Set();
+  const capture=async(name,expected)=>{
+    await select();
+    await wait(()=>js('document.getElementById("chatAutomation").value==='+JSON.stringify(expected)),'painted mode '+expected);
+    await js('(()=>{const d=document.getElementById("composerSettings");if(d.open)d.querySelector("summary").click();d.querySelector("summary").click();})()');
+    const visible=()=>js('document.querySelectorAll("#automationSwitch [aria-checked=true]").length===1 && document.querySelector("#automationSwitch [aria-checked=true]")?.dataset.mode==='+JSON.stringify(expected)+' && document.getElementById("automationSwitch").checkVisibility() && document.getElementById("composerModeLabel").textContent.trim()==='+JSON.stringify(expected==='goal'?'Goal':'Normal'));
+    await wait(visible,'visible mode '+expected);
+    await sleep(400);
+    assert.equal(await visible(),true,'UI mode changed before capture');
+    const img=await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});
+    assert.ok(!img.isEmpty(),'Empty screenshot: '+name);
+    const bytes=img.toPNG();assertPNG(bytes);
+    assert.equal(await visible(),true,'UI mode changed during capture');
+    const filename=path.join(output,name+'.png');
+    fs.writeFileSync(filename,bytes,{flag:'wx'});
+    assert.deepEqual(fs.readFileSync(filename),bytes,'Screenshot was not saved intact');
+    captured.add(name);
+    await js('document.getElementById("composerSettings").querySelector("summary").click()');
+    note('Production UI capture: '+name+'; visible selected mode='+expected+'; PNG verified.');
+  };
   assert.equal((await save('Original synthetic objective')).status,200);assert.equal(objective(),'Original synthetic objective');assert.equal(row().enabled,true);assert.equal((await controls()).automation,'goal');
   note('Initial named Goal: HTTP 200, objective and enabled switch persisted; real IPC reports Goal.');
   await capture('before-failure','goal');
@@ -97,8 +132,9 @@ async function proof(){
   const reply=()=>ledger('goal-replies').replies.find(r=>r.conversationId===chat);
   await wait(()=>reply()?.state==='pending','durable synthetic reply obligation');
   note('Production bridge recorded synthetic completed turn; durable pending reply exists.');
-  inject('goal-replies');const rejectedReply=await save('Synthetic reply-ledger failure objective');checkFault();assert.equal(rejectedReply.status,503);assert.equal(rejectedReply.body.error,'goal_ticket_not_durable');assert.equal(objective(),'Synthetic reply-ledger failure objective');await off();assert.equal((await controls()).automation,'off');assert.ok(reply());
-  note('Reply-ledger rename EACCES: HTTP 503 goal_ticket_not_durable; reply identity retained, new objective durable, automation stays Off.');
+  const previousReply=reply();
+  inject('goal-replies');const rejectedReply=await save('Synthetic reply-ledger failure objective');checkFault();assert.equal(rejectedReply.status,503);assert.equal(rejectedReply.body.error,'goal_ticket_not_durable');assert.equal(objective(),'Synthetic reply-ledger failure objective');await off();assert.equal((await controls()).automation,'off');sameReply(previousReply,reply());
+  note('Reply-ledger rename EACCES: HTTP 503 goal_ticket_not_durable; original replyId and entire accepted reply row unchanged, new objective durable, automation stays Off.');
   assert.equal((await save('Synthetic reply-ledger retry')).status,200);assert.equal(row().enabled,true);assert.equal('pendingObjective' in row(),false);assert.equal(reply().state,'pending');
   note('Explicit retry durably accepts reply obligation and only then enables Goal.');
   // Fail only the final switch rename: the objective itself must already be committed.
@@ -113,6 +149,13 @@ async function proof(){
   await capture('after-repeated-master-off','off');
   assert.equal((await save('Final explicit synthetic retry')).status,200);assert.equal(objective(),'Final explicit synthetic retry');assert.equal(row().enabled,true);assert.equal('pendingObjective' in row(),false);assert.equal((await controls()).automation,'goal');
   note('Final explicit named retry: HTTP 200, Goal enabled, durable fence removed.');
+  assert.deepEqual([...captured].sort(),[...requiredImages].sort(),'Mandatory screenshots missing');
+  for(const name of requiredImages) assertPNG(fs.readFileSync(path.join(output,name+'.png')));
+  // Exercise the assertion helpers with wrong identity, altered contents and missing/invalid PNG data.
+  assert.throws(()=>sameReply(previousReply,{...previousReply,replyId:previousReply.replyId+'-wrong'}),/Reply identity changed/);
+  assert.throws(()=>sameReply(previousReply,{...previousReply,state:previousReply.state==='pending'?'handled':'pending'}),/Previously accepted reply row changed/);
+  assert.throws(()=>assertPNG(Buffer.alloc(0)),/empty or truncated/);
+  note('Negative assertion checks passed: wrong reply identity, altered reply contents and empty PNG rejected. All three mandatory images verified.');
   await wait(()=>fs.readFileSync(log,'utf8').includes('named objective save superseded by master Off'),'actual app log');
   const selected=fs.readFileSync(log,'utf8').split(/\r?\n/).filter(l=>/paused for a named objective save|could not save goal-(?:objectives|switches|replies) state|named objective was not accepted|named objective switch was not accepted|named objective ticket was not accepted|named objective save superseded by master Off|remains Off until its named objective is saved again|switched to goal/.test(l)).map(l=>l.replaceAll(chat,'[synthetic chat]'));
   fs.writeFileSync(path.join(output,'app-log-excerpt.txt'),selected.join('\n')+'\n');
