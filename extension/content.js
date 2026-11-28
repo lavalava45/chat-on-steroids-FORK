@@ -1295,6 +1295,7 @@
   // Off clicked while Save is in flight must win even if its first request raced ahead of Save.
   let objectiveStopRequested = false;
   let objectiveStopTask = null;
+  let objectiveSaveOwner = null;
   /** The last specific-goal failure, in the app's words, until the next attempt replaces it. */
   let objectiveError = '';
   /**
@@ -2104,6 +2105,7 @@
     objectiveBusy = false;
     objectiveStopRequested = false;
     objectiveStopTask = null;
+    objectiveSaveOwner = null;
     objectiveError = '';
     removeStagePanel();
     generating = false;
@@ -8735,6 +8737,9 @@
     if (objectiveBusy) return;
     const which = mode === 'loop' ? 'loop' : 'goal';
     const goal = String(text || '').trim();
+    const owner = {};
+    const saveEpoch = epoch;
+    objectiveSaveOwner = owner;
     objectiveBusy = true;
     objectiveStopRequested = false;
     objectiveStopTask = null;
@@ -8761,7 +8766,10 @@
         await openWithObjective(goal, which);
         return;
       }
-      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which });
+      const current = () => alive && objectiveSaveOwner === owner && epoch === saveEpoch &&
+        conversationId === where.id && CLF_DOM.conversationId() === where.id;
+      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which }, current);
+      if (!current()) return;
       if (!reply || reply.ok !== true) {
         objectiveError = replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer');
         expediteActivityPull(); // repaint the accepted mode after a failed/superseded save
@@ -8807,10 +8815,15 @@
         }
       }
     } finally {
-      objectiveBusy = false;
-      renderMenu();
-      renderControl();
-      injectStage();
+      if (objectiveSaveOwner === owner) {
+        objectiveSaveOwner = null;
+        objectiveBusy = false;
+        if (alive && epoch === saveEpoch) {
+          renderMenu();
+          renderControl();
+          injectStage();
+        }
+      }
     }
   }
 
