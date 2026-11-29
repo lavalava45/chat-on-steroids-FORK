@@ -173,6 +173,38 @@ async function proof(){
   assert.equal(objective(),'Partially accepted synthetic objective');assert.equal((await controls()).automation,'goal');
   await wait(()=>js('document.getElementById("composerModeLabel").textContent.trim()==="Goal"'),'UI Goal after retry');
   note('Final explicit retry by actual Save task button without retyping: unchanged objective durable, Goal enabled, fence removed.');
+  // Exercise the real normal Compact & Resume wire protocol with a synthetic browser.
+  // The exact legacy shadow-repair path is separately exercised by the HTTP integration tests.
+  const source='cafe0022-0000-4000-8000-000000000323', dest='cafe0022-0000-4000-8000-000000000324';
+  const task='Synthetic interrupted resume task';
+  const switchFor=id=>ledger('goal-switches').switches.find(r=>r.conversationId===id);
+  const textFor=id=>ledger('goal-objectives').objectives.find(r=>r.conversationId===id)?.objective;
+  const feedFor=async id=>{const r=await http('GET','/activity?conversationId='+id);assert.equal(r.status,200);return r.body.goal;};
+  assert.equal((await http('POST','/events',{conversationId:source,events:[{kind:'user_message',time:Date.now(),text:'Synthetic compact source',messageId:'resume-source-user'}]})).status,200);
+  inject('goal-switches',2);
+  const sourceSave=await http('POST','/goal/objective',{conversationId:source,text:task,mode:'goal'});checkFault();
+  assert.equal(sourceSave.status,503);assert.equal(sourceSave.body.error,'goal_switch_not_durable');assert.equal(textFor(source),task);assert.equal((await feedFor(source)).enabled,false);
+  assert.equal((await http('POST','/settings',{conversationId:dest,loop:true})).status,200);
+  assert.equal(switchFor(dest).enabled,true);assert.equal(textFor(dest),undefined);
+  const filed=await http('POST','/compact',{conversationId:source});assert.equal(filed.status,202,JSON.stringify(filed.body));assert.ok(filed.body.token);
+  const brief=fs.readFileSync(path.join(root,'test/helpers.ts'),'utf8').split('export const SAMPLE_BRIEF = [')[1].split('].join(')[0].split(/\r?\n/).map(l=>l.trim()).filter(l=>l.startsWith("'")).map(l=>l.slice(1,l.lastIndexOf("'"))).join('\n');
+  const stored=await http('POST','/compact',{conversationId:source,token:filed.body.token,summary:brief});assert.equal(stored.body.stored,true,JSON.stringify(stored.body));assert.ok(stored.body.commandId);
+  const commandId=stored.body.commandId, client='synthetic-resume-proof';
+  const redeemed=await http('POST','/commands/redeem',{id:commandId,client});assert.equal(redeemed.status,200,JSON.stringify(redeemed.body));
+  const attempt=await http('POST','/compact',{token:filed.body.token,commandId,client,destinationAttempt:true});assert.equal(attempt.body.allowed,true,JSON.stringify(attempt.body));
+  const dispatched=await http('POST','/compact',{token:filed.body.token,commandId,client,destinationDispatch:true});assert.equal(dispatched.body.armed,true,JSON.stringify(dispatched.body));
+  const ack={conversationId:dest,token:filed.body.token,destinationMessageId:'synthetic-resume-marker'};
+  inject('goal-objectives');const failedMove=await http('POST','/compact',ack);checkFault();assert.equal(failedMove.status,503,JSON.stringify(failedMove.body));
+  assert.equal(textFor(source),task);assert.equal(textFor(dest),undefined);assert.equal(switchFor(dest).enabled,false);assert.equal(switchFor(dest).pendingObjective,null);
+  note('Real Compact & Resume: destination started with own Loop On and no task; objective transfer EACCES returned 503, source text retained and durable destination Off fence installed.');
+  const moved=await http('POST','/compact',ack);assert.equal(moved.status,200,JSON.stringify(moved.body));assert.equal(moved.body.committed,true);
+  assert.equal(textFor(source),undefined);assert.equal(textFor(dest),task);assert.equal(switchFor(dest).enabled,false);assert.equal(switchFor(dest).pendingObjective,null);
+  const destinationView=await feedFor(dest);assert.equal(destinationView.enabled,false);assert.equal(destinationView.objectiveSavePending,true);assert.equal(destinationView.objective,task);
+  assert.equal((await http('POST','/settings',{conversationId:dest,loop:true})).status,200);assert.equal((await feedFor(dest)).enabled,false);
+  const resumedId=await wait(()=>{for(const dir of fs.readdirSync(path.join(data,'sessions'))){try{const m=JSON.parse(fs.readFileSync(path.join(data,'sessions',dir,'meta.json'),'utf8'));if(m.conversationId===dest)return m.id;}catch{}}},'resumed synthetic session');
+  assert.equal((await ipc('window.api.getSessionControls('+JSON.stringify(resumedId)+')')).automation,'off');
+  const resumed=await http('POST','/goal/objective',{conversationId:dest,text:task,mode:'goal'});assert.equal(resumed.status,200);assert.equal(switchFor(dest).enabled,true);assert.equal('pendingObjective' in switchFor(dest),false);assert.equal(textFor(dest),task);
+  note('Real normal resume retry: text durably moved while Off, ordinary Loop On refused, preload/IPC Off, explicit named retry accepted and enabled Goal.');
   assert.deepEqual([...captured].sort(),[...requiredImages].sort(),'Mandatory screenshots missing');
   for(const name of requiredImages) assertPNG(fs.readFileSync(path.join(output,name+'.png')));
   // Exercise the assertion helpers with wrong identity, altered contents and missing/invalid PNG data.
@@ -181,7 +213,7 @@ async function proof(){
   assert.throws(()=>assertPNG(Buffer.alloc(0)),/empty or truncated/);
   note('Negative assertion checks passed: wrong reply identity, altered reply contents and empty PNG rejected. All four mandatory images verified.');
   await wait(()=>fs.readFileSync(log,'utf8').includes('named objective save superseded by master Off'),'actual app log');
-  const selected=fs.readFileSync(log,'utf8').split(/\r?\n/).filter(l=>/paused for a named objective save|could not save goal-(?:objectives|switches|replies) state|named objective was not accepted|named objective switch was not accepted|named objective ticket was not accepted|named objective save superseded by master Off|remains Off until its named objective is saved again|switched to goal/.test(l)).map(l=>l.replaceAll(chat,'[synthetic chat]'));
+  const selected=fs.readFileSync(log,'utf8').split(/\r?\n/).filter(l=>/paused for a named objective save|could not save goal-(?:objectives|switches|replies) state|named objective was not accepted|named objective switch was not accepted|named objective ticket was not accepted|named objective save superseded by master Off|remains Off until its named objective is saved again|switched to goal|remains Off while moving an interrupted objective/.test(l)).map(l=>l.replaceAll(chat,'[synthetic chat]').replaceAll(source,'[resume source]').replaceAll(dest,'[resume destination]'));
   fs.writeFileSync(path.join(output,'app-log-excerpt.txt'),selected.join('\n')+'\n');
   note('PASS: both fixes exercised in production Electron main, HTTP bridge, durable writer and real renderer IPC. No provider/account used.');
 }

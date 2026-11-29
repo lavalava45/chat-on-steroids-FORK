@@ -1,0 +1,32 @@
+--- pr2296-transfer-fail-first.log ---
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+ FAIL  test/bridge.test.ts > the goal loop over the bridge > keeps a transferred interrupted objective Off despite a destination-owned Loop (enabled=true)
+AssertionError: expected { enabled: true, …(15) } to match object { enabled: false, …(2) }
+- Expected
++ Received
+-   "objectiveSavePending": true,
+    17120|     expect(feed.body.goal).toMatchObject({ enabled: false, objectiveSa…
+ FAIL  test/bridge.test.ts > the goal loop over the bridge > keeps a transferred interrupted objective Off despite a destination-owned Loop (enabled=false)
+AssertionError: expected 'cafe0051-0000-4000-8000-000000000051' to be 'cafe0052-0000-4000-8000-000000000052' // Object.is equality
+Expected: "cafe0052-0000-4000-8000-000000000052"
+Received: "cafe0051-0000-4000-8000-000000000051"
+    17120|     expect(feed.body.goal).toMatchObject({ enabled: false, objectiveSa…
+ Test Files  1 failed (1)
+      Tests  2 failed | 880 skipped (882)
+   Duration  5.20s (transform 53%, import 35%, tests 11%)
+TEST_EXIT=1
+--- pr2296-transfer-latest.log ---
+ Test Files  2 passed | 1 skipped (3)
+      Tests  14 passed | 1016 skipped (1030)
+   Duration  4.16s (transform 52%, import 33%, tests 15%)
+TEST_EXIT=0
+--- pr2296-transfer-suites.log ---
+ Test Files  4 passed (4)
+      Tests  371 passed (371)
+   Duration  5.15s (tests 72%, import 21%, transform 7%)
+TEST_EXIT=0
+--- pr2296-transfer-bridge-full.log ---
+ Test Files  2 passed (2)
+      Tests  1998 passed (1998)
+   Duration  207.71s (tests 99%, import 1%)
+TEST_EXIT=0

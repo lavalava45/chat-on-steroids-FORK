@@ -13,5 +13,7 @@ Ordinary per-chat On cannot clear the fence.
 Production UI capture: after-repeated-master-off; visible selected mode=off; PNG verified.
 Production UI: ordinary Goal On returns to Normal; Goal pencil opens the unchanged saved task with a visible enabled Save task button while automation stays Off.
 Final explicit retry by actual Save task button without retyping: unchanged objective durable, Goal enabled, fence removed.
+Real Compact & Resume: destination started with own Loop On and no task; objective transfer EACCES returned 503, source text retained and durable destination Off fence installed.
+Real normal resume retry: text durably moved while Off, ordinary Loop On refused, preload/IPC Off, explicit named retry accepted and enabled Goal.
 Negative assertion checks passed: wrong reply identity, altered reply contents and empty PNG rejected. All four mandatory images verified.
 PASS: both fixes exercised in production Electron main, HTTP bridge, durable writer and real renderer IPC. No provider/account used.

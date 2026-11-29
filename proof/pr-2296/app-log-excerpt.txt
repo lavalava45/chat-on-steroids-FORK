@@ -1,21 +1,30 @@
-2026-11-28T23:33:19.141Z  info   goal: [synthetic chat] paused for a named objective save
-2026-11-28T23:33:19.148Z  info   goal: [synthetic chat] switched to goal by the ChatGPT page
-2026-11-28T23:33:20.502Z  info   goal: [synthetic chat] paused for a named objective save
-2026-11-28T23:33:20.503Z  warn   could not save goal-objectives state: EACCES
-2026-11-28T23:33:20.505Z  warn   goal: [synthetic chat] named objective was not accepted; automation remains paused
-2026-11-28T23:33:21.167Z  info   goal: [synthetic chat] paused for a named objective save
-2026-11-28T23:33:21.179Z  info   goal: [synthetic chat] switched to goal by the app
-2026-11-28T23:33:21.264Z  info   goal: [synthetic chat] paused for a named objective save
-2026-11-28T23:33:21.267Z  warn   could not save goal-replies state: EACCES
-2026-11-28T23:33:21.268Z  warn   goal: [synthetic chat] named objective ticket was not accepted
-2026-11-28T23:33:21.307Z  info   goal: [synthetic chat] paused for a named objective save
-2026-11-28T23:33:21.311Z  info   goal: [synthetic chat] switched to goal by the ChatGPT page
-2026-11-28T23:33:21.390Z  info   goal: [synthetic chat] paused for a named objective save
-2026-11-28T23:33:21.395Z  warn   could not save goal-switches state: EACCES
-2026-11-28T23:33:21.396Z  warn   goal: [synthetic chat] named objective switch was not accepted
-2026-11-28T23:33:21.423Z  info   goal: [synthetic chat] named objective save superseded by master Off
-2026-11-28T23:33:21.764Z  info   goal: [synthetic chat] named objective save superseded by master Off
-2026-11-28T23:33:21.789Z  info   goal: [synthetic chat] remains Off until its named objective is saved again
-2026-11-28T23:33:22.433Z  info   goal: [synthetic chat] remains Off until its named objective is saved again
-2026-11-28T23:33:23.094Z  info   goal: [synthetic chat] paused for a named objective save
-2026-11-28T23:33:23.098Z  info   goal: [synthetic chat] switched to goal by the app
+2026-11-29T00:17:33.937Z  info   goal: [synthetic chat] paused for a named objective save
+2026-11-29T00:17:33.944Z  info   goal: [synthetic chat] switched to goal by the ChatGPT page
+2026-11-29T00:17:34.934Z  info   goal: [synthetic chat] paused for a named objective save
+2026-11-29T00:17:34.935Z  warn   could not save goal-objectives state: EACCES
+2026-11-29T00:17:34.936Z  warn   goal: [synthetic chat] named objective was not accepted; automation remains paused
+2026-11-29T00:17:35.597Z  info   goal: [synthetic chat] paused for a named objective save
+2026-11-29T00:17:35.600Z  info   goal: [synthetic chat] switched to goal by the app
+2026-11-29T00:17:35.732Z  info   goal: [synthetic chat] paused for a named objective save
+2026-11-29T00:17:35.735Z  warn   could not save goal-replies state: EACCES
+2026-11-29T00:17:35.735Z  warn   goal: [synthetic chat] named objective ticket was not accepted
+2026-11-29T00:17:35.777Z  info   goal: [synthetic chat] paused for a named objective save
+2026-11-29T00:17:35.781Z  info   goal: [synthetic chat] switched to goal by the ChatGPT page
+2026-11-29T00:17:35.867Z  info   goal: [synthetic chat] paused for a named objective save
+2026-11-29T00:17:35.870Z  warn   could not save goal-switches state: EACCES
+2026-11-29T00:17:35.872Z  warn   goal: [synthetic chat] named objective switch was not accepted
+2026-11-29T00:17:35.905Z  info   goal: [synthetic chat] named objective save superseded by master Off
+2026-11-29T00:17:36.252Z  info   goal: [synthetic chat] named objective save superseded by master Off
+2026-11-29T00:17:36.297Z  info   goal: [synthetic chat] remains Off until its named objective is saved again
+2026-11-29T00:17:36.986Z  info   goal: [synthetic chat] remains Off until its named objective is saved again
+2026-11-29T00:17:37.672Z  info   goal: [synthetic chat] paused for a named objective save
+2026-11-29T00:17:37.679Z  info   goal: [synthetic chat] switched to goal by the app
+2026-11-29T00:17:37.845Z  info   goal: [resume source] paused for a named objective save
+2026-11-29T00:17:37.848Z  warn   could not save goal-switches state: EACCES
+2026-11-29T00:17:37.850Z  warn   goal: [resume source] named objective switch was not accepted
+2026-11-29T00:17:38.096Z  info   goal: [resume destination] remains Off while moving an interrupted objective from [resume source] (Compact & Resume)
+2026-11-29T00:17:38.102Z  warn   could not save goal-objectives state: EACCES
+2026-11-29T00:17:38.128Z  info   goal: [resume destination] remains Off while moving an interrupted objective from [resume source] (Compact & Resume)
+2026-11-29T00:17:38.158Z  info   goal: [resume destination] remains Off until its named objective is saved again
+2026-11-29T00:17:38.282Z  info   goal: [resume destination] paused for a named objective save
+2026-11-29T00:17:38.286Z  info   goal: [resume destination] switched to goal by the ChatGPT page

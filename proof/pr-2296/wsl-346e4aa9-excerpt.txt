@@ -1,0 +1,8 @@
+ Test Files  513 passed | 22 skipped (535)
+      Tests  12995 passed | 206 skipped (13201)
+   Duration  1437.20s (tests 92%, import 8%)
+ ↓ test/computer.test.ts (24 tests | 24 skipped)
+ Test Files  1 passed | 1 skipped (2)
+      Tests  6 passed | 24 skipped (30)
+   Duration  2.86s (import 55%, transform 29%, tests 15%, worker 1%)
+WSL_VERIFY_EXIT_CODE=0

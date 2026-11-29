@@ -1,3 +1,3 @@
-Tested PR head: 346e4aa9006af7571a9d2625dc62775d3442acc3
-Strict isolated production Electron run: 2026-11-28 23:33 UTC
-PROOF_EXIT=0
+Tested head: a7f6a7bad4d71b8e9b26be6616cdf7b54dc9c486
+Electron process exit: 0
+Actual run: 2026-11-29 02:17 local (UTC+02:00)
