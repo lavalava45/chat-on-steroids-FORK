@@ -28,4 +28,4 @@ npm run build
 
 Follow the README for the isolated Electron harness. The source of the synthetic compact brief is the tested checkout's `test/helpers.ts` SAMPLE_BRIEF fixture. Assertion failures exit nonzero. Only the redacted selected log and screenshots are published, not profile files or credentials.
 
-Prior `346e4aa9`: full WSL verify exit 0, 13001 PASS / 230 SKIP / 0 FAIL; all 18 GitHub checks including repeated fail-first passed. The initial native Windows exit 1 on `2a0fd077` is still documented in README and historical evidence. The new full WSL run is independent and is not counted as passed until its exit and summary are observed.
+Prior `346e4aa9`: full WSL verify exit 0, 13001 PASS / 230 SKIP / 0 FAIL; all 18 GitHub checks including repeated fail-first passed. The initial native Windows exit 1 on `2a0fd077` is still documented in README and historical evidence. The new full WSL verify completed independently on `a7f6a7ba`: exit 0, 13013 PASS / 230 SKIP / 0 FAIL; all 18 standard GitHub checks SUCCESS. See [actual WSL result](wsl-a7f6a7ba-excerpt.txt) and [CI snapshot](ci-a7f6a7ba.json).

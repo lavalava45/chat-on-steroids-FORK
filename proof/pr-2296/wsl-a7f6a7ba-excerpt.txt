@@ -1,0 +1,10 @@
+Tested SHA: a7f6a7bad4d71b8e9b26be6616cdf7b54dc9c486
+ Test Files  513 passed | 22 skipped (535)
+      Tests  13007 passed | 206 skipped (13213)
+   Duration  1241.36s (tests 94%, import 6%)
+ ↓ test/computer.test.ts (24 tests | 24 skipped)
+ ✓ test/mcp-shutdown.test.ts (6 tests) 239ms
+ Test Files  1 passed | 1 skipped (2)
+      Tests  6 passed | 24 skipped (30)
+   Duration  2.11s (import 54%, transform 32%, tests 13%, worker 1%)
+WSL_VERIFY_EXIT_CODE=0

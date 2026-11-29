@@ -49,4 +49,4 @@ See `local-recheck-details.md` for reproducible filters, original failure messag
 
 ## Resume transfer follow-up (a7f6a7ba)
 
-See [resume follow-up](resume-followup.md) for the regression matrix, commands and evidence boundaries. The current full WSL verify and final CI have started; results are not inferred from previous heads.
+See [resume follow-up](resume-followup.md) for the regression matrix, commands and evidence boundaries. Full local WSL verify on this exact SHA completed with exit 0, 13,013 PASS / 0 FAIL / 230 SKIP: [reproduction](wsl-a7f6a7ba.md), [actual summary](wsl-a7f6a7ba-excerpt.txt). All 18 standard GitHub checks passed on this exact SHA, including the description-edit fail-first; [recorded CI snapshot](ci-a7f6a7ba.json). Earlier results are not substituted for the new SHA.

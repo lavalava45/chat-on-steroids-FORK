@@ -1,0 +1,129 @@
+{
+  "observedAt": "2026-11-29T00:35:53.6163750Z",
+  "headSha": "a7f6a7bad4d71b8e9b26be6616cdf7b54dc9c486",
+  "baseSha": "3d9d07d7934b2158b585561b7c62b16018766076",
+  "isDraft": true,
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "reviewDecision": "",
+  "maintainerCanModify": true,
+  "labels": [
+    "documentation",
+    "area: app",
+    "area: interface",
+    "area: extension",
+    "area: translations",
+    "area: ci",
+    "not-ready"
+  ],
+  "checks": [
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46206075020/job/141169077587",
+      "name": "Fail-first test",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46206075020/job/141168953045",
+      "name": "Select fail-first runner",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46206075020/job/141168953221",
+      "name": "PR checklist",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/runs/141168956226",
+      "name": "CodeQL",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780492",
+      "name": "UI checks (macOS 2/2)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780659",
+      "name": "Verify Windows x64 (2/3)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780781",
+      "name": "UI checks (Windows 1/3)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780646",
+      "name": "Typecheck and privacy",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780793",
+      "name": "Verify macOS arm64 (2/2)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780673",
+      "name": "Verify Linux x64 (1/2)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780677",
+      "name": "Verify Linux x64 (2/2)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780704",
+      "name": "Verify macOS arm64 (1/2)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780976",
+      "name": "Verify Windows x64 (1/3)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780660",
+      "name": "UI checks (macOS 1/2)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780828",
+      "name": "Verify Windows x64 (3/3)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780679",
+      "name": "UI checks (Windows 2/3)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704211/job/141167780755",
+      "name": "UI checks (Windows 3/3)",
+      "state": "SUCCESS"
+    },
+    {
+      "bucket": "pass",
+      "link": "https://github.com/totec448-spec/chat-on-steroids/actions/runs/46205704261/job/141167780282",
+      "name": "analyze",
+      "state": "SUCCESS"
+    }
+  ]
+}
