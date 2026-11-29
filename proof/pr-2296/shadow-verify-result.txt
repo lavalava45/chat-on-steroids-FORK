@@ -1,0 +1,3 @@
+Offline fixture: only synthetic target meta.origin set to the source session, matching a historical app-created shadow. Source still owns its original handoff; destination had its own enabled Loop and no objective.
+Historical /activity repair: real EACCES on objective transfer left source text unchanged and target durably Off; no transferred text or automation authority published.
+PASS verify: exact historical shadow repair retried, text moved behind persistent Off, source fence retained, draft and ordinary Loop On refused, actual IPC Off, explicit named retry enabled Goal. No real provider/account.

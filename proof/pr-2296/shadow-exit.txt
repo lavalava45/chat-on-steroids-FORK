@@ -1,0 +1,4 @@
+Tested head: a7f6a7bad4d71b8e9b26be6616cdf7b54dc9c486
+Seed process exit: 0
+Verify process exit: 0
+Actual run: 2026-11-29 00:28 UTC

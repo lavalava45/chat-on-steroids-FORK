@@ -1,0 +1,1 @@
+PASS seed: real named-save failure, original stored handoff, cancelled continuation, exact unmarked bootstrap in a separate synthetic target session, own Loop On with no task.

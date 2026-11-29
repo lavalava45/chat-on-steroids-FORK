@@ -1,0 +1,8 @@
+2026-11-29T00:28:33.129Z  info   goal: [target] remains Off while moving an interrupted objective from [source] (Compact & Resume)
+2026-11-29T00:28:33.131Z  warn   could not save goal-objectives state: EACCES
+2026-11-29T00:28:33.135Z  warn   bridge: resume-shadow repair for [target] failed — Controlled isolated rename failure
+2026-11-29T00:28:33.345Z  info   goal: [target] remains Off while moving an interrupted objective from [source] (Compact & Resume)
+2026-11-29T00:28:33.348Z  warn   resume-shadow repair (exact handoff [handoff]) moved missing projections into chat [target]
+2026-11-29T00:28:33.716Z  info   goal: [target] remains Off until its named objective is saved again
+2026-11-29T00:28:33.819Z  info   goal: [target] paused for a named objective save
+2026-11-29T00:28:33.824Z  info   goal: [target] switched to goal by the ChatGPT page
