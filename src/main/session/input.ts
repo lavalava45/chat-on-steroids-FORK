@@ -11,7 +11,7 @@ import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
 import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
-import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
+import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, withSessionMutationFence, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
 import { assertSessionNotRemoving } from './removal.js';
 import { noteEditReplacement, noteEditReplacements } from './edits.js';
 import { userPromptText } from '../../shared/user-prompt.js';
@@ -1146,23 +1146,25 @@ export function fileRotationInput(sessionId: string, turnId: string): Promise<In
  * The fresh-turn continue for a turn the app stopped (`ui.rotateStopFallback`): an ordinary message,
  * sent once ChatGPT shows the stop and nothing runs. Nothing else of the person's may be waiting.
  */
-export function fileRotationContinueAfterStop(sessionId: string, turnId: string): Promise<InputEntry | null> {
-  return serial(async () => {
+export function fileRotationContinueAfterStop(sessionId: string, turnId: string, expectedConversationId: string,
+  stillOwed: () => boolean = () => true): Promise<InputEntry | null> {
+  return withSessionMutationFence(sessionId, session => serial(async () => {
+    if (session.conversationId !== expectedConversationId || !stillOwed()) return null;
     const current = await load();
     if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
-    const session = await getSession(sessionId);
-    if (!session?.conversationId || session.activeTurnId || isChatBlocked(session.conversationId)) return null;
+    if (session.conversationId !== expectedConversationId || session.activeTurnId || isChatBlocked(expectedConversationId) || !stillOwed()) return null;
     const now = Date.now();
     const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
       authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
-      queuedTurn: { conversationId: session.conversationId, turnId }, state: 'queued', owner: null, createdAt: now,
-      conversationId: session.conversationId };
+      queuedTurn: { conversationId: expectedConversationId, turnId }, state: 'queued', owner: null, createdAt: now,
+      conversationId: expectedConversationId };
+    if (!stillOwed()) return null;
     await commit(append(current, entry));
     // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
     // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
-    noteAutomaticReply(session.conversationId, entry.text);
+    noteAutomaticReply(expectedConversationId, entry.text);
     return { ...entry };
-  });
+  }));
 }
 
 /**
