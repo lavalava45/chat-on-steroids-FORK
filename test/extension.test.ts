@@ -1782,8 +1782,17 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
    * so the ambiguity is resolved rather than deferred - the registry-bound copy is the one
    * reloaded, deterministically, and no third tab is ever created to settle it.
    */
-  it.each(['stop-before-claim', 'work-after-claim', 'stop-after-claim', 'navigation-after-claim'] as const)(
-    'vetoes the exact browser repair at its last page check: %s', async scenario => {
+  it.each([
+    { reason: 'silence', scenario: 'stop-before-claim' },
+    { reason: 'silence', scenario: 'work-after-claim' },
+    { reason: 'silence', scenario: 'stop-after-claim' },
+    { reason: 'silence', scenario: 'navigation-after-claim' },
+    { reason: 'unattributed', scenario: 'stop-before-claim' },
+    { reason: 'unattributed', scenario: 'work-after-claim' },
+    { reason: 'unattributed', scenario: 'stop-after-claim' },
+    { reason: 'unattributed', scenario: 'navigation-after-claim' }
+  ] as const)(
+    'vetoes the exact $reason browser repair at its last page check: $scenario', async ({ reason, scenario }) => {
       let armed = false, handed = false, claimed = false, receipts = 0;
       const fetch = vi.fn(async (input: string) => {
         const url = new URL(input);
@@ -1792,7 +1801,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
         if (url.pathname === '/status') {
           if (url.searchParams.has('repaired')) receipts++;
           if (armed && !handed) { handed = true; return response(200, { repairs: [{ conversationId: CHAT,
-            token: 'quiet-repair', reason: 'silence', requiresClaim: true }] }); }
+            token: 'quiet-repair', reason, requiresClaim: true }] }); }
           return response(200, { repairs: [] });
         }
         return response(200, {});

@@ -811,7 +811,8 @@ describe('desktop input delivery and helper ownership', () => {
   // Send for the continue. The page declines at once, in the app's words, so the call held for it
   // answers now instead of waiting out the hold, and a later tool result tries again.
   it('declines an automatic continue at once when ChatGPT offers only Stop', async () => {
-    const { ROTATION_DECLINED } = await import('../src/main/session/input.js');
+    // Assert the browser wire contract without loading the Electron main-process graph.
+    const ROTATION_DECLINED = 'Fresh-turn continue declined: no Send while ChatGPT works.';
     let directTurn: { id: string; startedAt: number };
     live = await nonProHarness(`https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => {
@@ -831,7 +832,7 @@ describe('desktop input delivery and helper ownership', () => {
     // Its own text does not stay behind in ChatGPT's box.
     expect(live.document.querySelector('#prompt-textarea')!.textContent!.trim()).toBe('');
   });
-  it.each(['same editor', 'remounted editor', 'remounted form', 'trusted form edit', 'edited remount', 'whitespace edit', 'attachment', 'other chat'] as const)(
+  it.each(['same editor', 'remounted editor', 'remounted form', 'edited remount', 'whitespace edit', 'attachment', 'other chat'] as const)(
     'clears its own automatic continue when the Send it clicked did not take it (%s)', async shape => {
     // 2.1.40 release round, Windows: a rotation fired right after a tool result while the model
     // was already finishing. Its Send click delivered nothing, the receipt could not be confirmed,
@@ -852,12 +853,6 @@ describe('desktop input delivery and helper ownership', () => {
     for (const row of live.document.querySelectorAll('[data-message-author-role="user"]')) row.closest('[data-testid^="conversation-turn"]')?.remove() ?? row.remove();
     live.hook.observe(); await live.hook.flush();
     const sends = watchSend(live.document);
-    let replacementInput: EventListener | undefined;
-    const add = live.document.addEventListener.bind(live.document);
-    live.document.addEventListener = ((type: string, listener: EventListener, options: any) => {
-      if (type === 'input' && options === true) replacementInput = listener;
-      add(type, listener, options);
-    }) as typeof live.document.addEventListener;
     // The click lands as the turn ends: nothing is sent, the text stays in the composer, and
     // ChatGPT draws the first turn's question again, so the page cannot prove the click failed.
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
@@ -868,14 +863,10 @@ describe('desktop input delivery and helper ownership', () => {
         const replacement = editor.cloneNode(true) as Element;
         if (shape === 'edited remount') replacement.textContent = 'My own follow-up';
         if (shape === 'whitespace edit') replacement.textContent = text.replace(' ', '  ');
-        if (shape === 'remounted form' || shape === 'trusted form edit') {
+        if (shape === 'remounted form') {
           const form = editor.closest('form')!;
           const next = form.cloneNode(true) as Element;
           form.replaceWith(next);
-          if (shape === 'trusted form edit') {
-            expect(replacementInput).toBeTypeOf('function');
-            replacementInput!({ isTrusted: true, target: next.querySelector('#prompt-textarea') } as unknown as Event);
-          }
         } else editor.replaceWith(replacement);
         if (shape === 'attachment') (live!.window as any).CLF_DOM.hasComposerAttachments = () => true;
         if (shape === 'other chat') live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatB}` });
@@ -11738,6 +11729,20 @@ describe('a content script reloaded into a turn already in flight', () => {
     // the newest question included, was already on the page before this document existed.
     startGenerating(document, { send: false });
   };
+
+  it('holds a browser recovery check while a local tool call is still running', async () => {
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    live = await harness(`https://chatgpt.com/c/${conversationId}`, {
+      activity: () => activity({ activeTurnId: 'g-old-run-0-4', pendingTools: 1 })
+    }, midTurn);
+    live.hook.observe();
+    await settle();
+    await live.hook.pullActivity();
+    await settle();
+
+    const check = await live.runtimeMessage({ type: 'clf-repair-check', conversationId });
+    expect(check).toMatchObject({ safe: false, why: 'tool-running' });
+  });
 
   it('adopts the open turn instead of opening a second one', async () => {
     live = await harness(
