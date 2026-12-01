@@ -3091,7 +3091,10 @@ backend is statically imported by the module service worker: MV3 rejects dynamic
 Controller construction remains lazy and debugger-API-gated. Verify the production entry graph
 with `scripts/verify-browser-control-entry.mjs`; a replacement fixture worker cannot prove startup.
 Its 25-second RPCs are independent of the durable chat outbox: a dispatched action without a result
-is unconfirmed, never reissued. Browser-incarnation tab handles avoid guessing between browser
+is unconfirmed, never reissued. When a Goal or Loop run ends (switched off, or the helper says the goal is met) the app asks each
+connected browser, by the internal `browser_tabs` action `release-owned` that the tool schema does not offer a model, to release
+only that session's tab claims (#2286): nothing is closed, navigated, focused or scripted. It waits while a turn or a tool call
+still runs, and does nothing while a Compact & Resume holds the chat. Browser-incarnation tab handles avoid guessing between browser
 profiles; multiple browsers require explicit selection. Each entry of the `browser_tabs list` browsers
 list (`id`, `name`, `enabled`) also carries `host`: `cos` for the built-in browser, `browser` for an
 ordinary one, `unknown` when the extension build sent no usable `x-extension-host` (an older build). A
@@ -4784,10 +4787,7 @@ policy derives from the configured master/default and objective. Deliberate On r
 latest eligible stable reply with a new acceptance identity; Off retires that obligation and
 its pending attempt. Objective text survives Off/completion for later reuse. Repeated On → Off
 → On → Off must operate on current durable authority, not an old callback's enabled snapshot.
-Master Off clears ordinary chat overrides while keeping internal helper-role records. A staged
-named objective save is instead left explicitly Off with a durable revoked-token marker
-so repeated master stops cannot erase its fence and arm partially stored text by inheritance.
-A plain mode switch cannot lift this fence; retry the named objective save explicitly.
+Master Off clears ordinary chat overrides while keeping internal helper-role records.
 
 **Durable control publication.** `setGoalSwitchNow` and `setGoalObjectiveNow` use
 `saveGoalControl`: serialize the save, stage its snapshot outside the accepted maps, and
@@ -4799,26 +4799,15 @@ rolling memory back over newer changes. `test/goal-control-race.test.ts` covers 
 rejected renames, supersession, movement, rebasing and corrective-write failures. This is the
 per-ledger publication boundary; master/config/secret changes remain separate ledgers (§21).
 
-A named-mode objective save through either UI stages an explicit Off row with a
-`pendingObjective` token in the existing switch ledger. After the objective and any
-eligible reply debt are durably accepted, the same token may publish the requested mode.
-A master stop, restart or Compact & Resume revokes the token to `null` but keeps the
-Off fence. Malformed markers also restore Off. Only a successful named retry removes
-the fence; the editor can offer that retry without first enabling automation.
-For normal Compact & Resume and resume-shadow repair, interrupted text moves only
-after a durable revoked Off fence at the destination, even if that chat already has
-its own enabled Loop switch. Failed writes preserve source text for retry; a newer
-destination objective wins, with the interrupted source text retained Off and a durable
-`resumeRetainedFor` disposition preventing historical repair from importing it later.
-Normal committed lineage may retire the now-empty source fence after the move succeeds;
-historical shadow sources keep their fence. A plain switch cannot authorize the moved
-text. The browser applies a named-save reply only to its original visit and releases
-the busy guard only for the request that owns it.
-Ordinary rows without a marker retain their previous semantics. The 400-row limit
-evicts ordinary preferences first; helper identity and interrupted-save fences are
-protected. If all 400 rows are protected, a new named save is refused rather than
-evicting a fence, but an existing fenced chat can retry. This is ordered publication,
-not cross-file rollback.
+Named saves stage Off with a `pendingObjective` token; only durable objective and reply acceptance permit On.
+Master Off, restart, resume or malformed markers retain a revoked (`null`) Off fence; only named retry removes it.
+Master Off waits for durable repair; other settings steps continue on error. Stale switch receipts have no side effects.
+At 400 rows evict only safe ordinary preferences after durable acceptance; protect helpers, fences and Off with objectives.
+Rejected admissions retain Off fences above 400; refuse new saves without safe eviction, allow existing retries while Off. No cross-file rollback.
+For normal Compact & Resume and resume-shadow repair, move interrupted text only behind a durable destination Off fence.
+Failed writes preserve source text; a newer destination objective wins, with source Off and a durable `resumeRetainedFor` disposition.
+Normal committed lineage may retire an empty moved source fence; historical shadow sources retain it.
+The browser applies a named-save reply and releases its busy guard only within the owning visit.
 
 Deliberate On files/rearms an obligation **only when the chat is idle**: a proven eligible final
 or an exhausted model-specific silence/failure window with no current work. Generating chats,
