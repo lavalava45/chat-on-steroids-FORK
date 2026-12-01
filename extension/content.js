@@ -14126,6 +14126,13 @@
     let sent = false;
     let draft = null;
     let withdrawableRecoveryDraft = false;
+    let rotationDraftText = null;
+    // A failed fresh-turn Send can remount the editor without delivering a receipt.
+    // Withdraw only this operation's untouched, exact text in the same document/chat.
+    // Withdrawing residue is not proof of delivery failure and never authorizes a replay.
+    const withdrawRotationDraft = () => rotationDraftText !== null && draft && target &&
+      alive && epoch === forEpoch && CLF_DOM.conversationId() === target &&
+      CLF_DOM.composerLines() === rotationDraftText && !CLF_DOM.hasComposerAttachments() && draft.withdraw();
     let claimedSilence = null;
     // The first reason this attempt ended before Send, reported with its release (#820).
     let withdrawReason = null;
@@ -14298,6 +14305,8 @@
         ));
       const sendingTarget = submittedSendLifetime(target, forEpoch);
       draft = CLF_DOM.captureComposerDraft(input.text, () => sendAttempted ? sendingTarget() : onTarget());
+      if (input.purpose === 'rotation' && !input.images?.length && !input.attachments?.length)
+        rotationDraftText = CLF_DOM.composerLines();
       // #744: a recovery's own text survives a composer remount before Send is authorized. The
       // lease may follow it once; after authorization a lost editor stays a failure.
       let authorizing = false;
@@ -14427,7 +14436,7 @@
           // exact copy of it is taken out of the composer.
           if ((input.purpose === 'rotation' || input.recovery) && onTarget() &&
               sendText(CLF_DOM.composerText()) === submittedText) {
-            try { await draft.clear(); } catch { /* An unclearable draft stays where it is. */ }
+            try { if (!await draft.clear()) withdrawRotationDraft(); } catch { /* An unclearable draft stays where it is. */ }
           }
           return fail('Native Send receipt was not confirmed.');
         }
@@ -14445,7 +14454,7 @@
         if (authorizing && answer?.data?.ok !== false && !sendAttempted && !receipt && !input.recovery && !claimedSilence &&
             onTarget()) {
           let withdrawn = false;
-          try { withdrawn = draft.withdraw(); } catch { /* Text not proven ours stays where it is. */ }
+          try { withdrawn = rotationDraftText !== null ? withdrawRotationDraft() : draft.withdraw(); } catch { /* Text not proven ours stays where it is. */ }
           if (withdrawn) return fail('Native Send was withdrawn before its click.');
         }
         return false;
@@ -14521,7 +14530,10 @@
       if (draft) {
         try {
           const cleared = !sendAttempted ? await draft.clear() : false;
-          if (!sendAttempted && !cleared && withdrawableRecoveryDraft) draft.withdraw();
+          if (!sendAttempted && !cleared) {
+            if (rotationDraftText !== null) withdrawRotationDraft();
+            else if (withdrawableRecoveryDraft) draft.withdraw();
+          }
         }
         catch { /* Unprovable cleanup preserves the draft; never keep the input slot busy. */ }
         finally { draft.dispose(); }

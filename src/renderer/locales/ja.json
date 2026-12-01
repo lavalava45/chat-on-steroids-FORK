@@ -3747,6 +3747,7 @@
   "ChatGPT's picker did not confirm the helper's model. Goal asks again on ChatGPT's current selection.": "ChatGPT のモデル選択でヘルパーのモデルを確認できませんでした。ゴールは ChatGPT の現在の選択でもう一度尋ねます。",
   "Some chats show only Stop at a tool result, so the fresh turn's Continue can't be sent there. After that happens twice in a turn, the app stops the turn right after a result and sends the Continue once the stop shows. Goal and Loop stay on, and a step that arrives meanwhile is not run. Experimental.": "一部のチャットではツール結果の時点で「停止」しか表示されず、新しいターンの続行をそこで送れません。1 つのターンで 2 回そうなると、アプリは結果の直後にターンを停止し、停止が表示されたら続行を送ります。ゴールとループはオンのままで、その間に届いたステップは実行されません。試験的機能です。",
   "The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.": "ブラウザーがこのチャットの次のステップを受け取っていません。アプリは試行を続けます。チャットからすぐに続行できます。",
+  "A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.": "ChatGPT の下書きが自動復旧を妨げています。チャットを開いて下書きを確認してください。",
   "Continue now": "今すぐ続行",
   "Send the waiting Continue now, as an ordinary message": "待機中の続行を通常のメッセージとして今すぐ送信",
   "Try now": "今すぐ試す",

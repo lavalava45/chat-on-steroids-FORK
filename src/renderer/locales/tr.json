@@ -3828,6 +3828,7 @@
   "ChatGPT's picker did not confirm the helper's model. Goal asks again on ChatGPT's current selection.": "ChatGPT'nin model seçicisi yardımcının modelini onaylamadı. Hedef, ChatGPT'nin geçerli seçimiyle yeniden sorar.",
   "Some chats show only Stop at a tool result, so the fresh turn's Continue can't be sent there. After that happens twice in a turn, the app stops the turn right after a result and sends the Continue once the stop shows. Goal and Loop stay on, and a step that arrives meanwhile is not run. Experimental.": "Bazı sohbetler bir araç sonucunda yalnızca Durdur gösterir, bu yüzden yeni turun Devam mesajı orada gönderilemez. Bir turda bu iki kez olursa uygulama turu bir sonucun hemen ardından durdurur ve durma görünür görünmez Devam mesajını gönderir. Hedef ve Döngü açık kalır, bu arada gelen bir adım çalıştırılmaz. Deneysel.",
   "The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.": "Tarayıcı bu sohbetin sonraki adımını almadı. Uygulama denemeye devam ediyor; sohbetten hemen devam edebilirsiniz.",
+  "A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.": "ChatGPT'deki bir taslak otomatik kurtarmayı engelliyor. Taslağı incelemek için sohbeti açın.",
   "Continue now": "Şimdi devam et",
   "Send the waiting Continue now, as an ordinary message": "Bekleyen Devam'ı şimdi normal bir mesaj olarak gönder",
   "Try now": "Şimdi dene",

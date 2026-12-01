@@ -876,7 +876,15 @@ var CLF_DOM = (() => {
     let files = [];
     const events = ['input', 'change', 'keydown', 'pointerdown', 'paste', 'drop'];
     const changed = event => { if (event.isTrusted) touched = true; };
+    // React may replace the whole form, not just the editor. A trusted edit in
+    // that replacement must revoke the old lease before a withdrawal rebinds.
+    const replacementChanged = event => {
+      if (!event.isTrusted || !event.target?.nodeType) return;
+      const nextHost = composerBox() || composerActions()?.host;
+      if (nextHost && nextHost !== host && nextHost.contains(event.target)) touched = true;
+    };
     for (const name of events) host?.addEventListener(name, changed, true);
+    for (const name of events) document.addEventListener(name, replacementChanged, true);
     const same = () => !touched && stillCurrent() && composer() === box && box?.isConnected && compact(editorText(box)) === insertedText;
     const ownsAttachments = () => {
       if (!same() || !host) return false;
@@ -943,7 +951,10 @@ var CLF_DOM = (() => {
         if (touched || current !== box || !box?.isConnected || compact(editorText(box)) !== insertedText || hasComposerAttachments()) return false;
         return clearPromptExact(value);
       },
-      dispose() { for (const name of events) host?.removeEventListener(name, changed, true); }
+      dispose() {
+        for (const name of events) host?.removeEventListener(name, changed, true);
+        for (const name of events) document.removeEventListener(name, replacementChanged, true);
+      }
     };
   }
 

@@ -12431,7 +12431,7 @@ describe('unattributed activity recovery', () => {
 
   // 2026-10-12: the browser leaves a silent page that still shows ChatGPT's transport error as it
   // is (no reload) and confirms the repair as preserved; the automatic Continue must still follow.
-  it('files the automatic Continue when the silence repair kept the page instead of reloading it', async () => {
+  it.each([false, true])('files the automatic Continue when the silence repair kept the page instead of reloading it (held draft: %s)', async heldDraft => {
     const input = await import('../src/main/session/input.js');
     const { recoveryHeldByCalls, recoveryInputAllowed, sessionInputActivity } = await import('../src/main/bridge.js');
     input.configureInputDelivery({ recoveryAllowed: recoveryInputAllowed, callsHoldRecovery: recoveryHeldByCalls,
@@ -12439,6 +12439,8 @@ describe('unattributed activity recovery', () => {
     const previous = getConfig();
     await saveConfig({ ...previous, ui: { ...previous.ui, autoContinue: true } });
     vi.useFakeTimers();
+    const notices: Array<{ title: string; body: string; sessionId: string }> = [];
+    setStuckNotifier((title, body, sessionId) => { notices.push({ title, body, sessionId }); });
     try {
       await pair();
       const chat = randomUUID(), turnId = 'interrupted-turn';
@@ -12448,7 +12450,7 @@ describe('unattributed activity recovery', () => {
         openTurn(turnId)
       ]);
       await attributed(chat, false, Date.now());
-      await events(chat, [endTurn(turnId, 'failed')]);
+      if (!heldDraft) await events(chat, [endTurn(turnId, 'failed')]);
       let repair = null;
       for (let pass = 0; pass < 4 && !repair; pass++) {
         await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
@@ -12457,8 +12459,27 @@ describe('unattributed activity recovery', () => {
       }
       // Automatic recovery is on, so the browser is told a Continue follows and may keep the page.
       expect(repair).toMatchObject({ conversationId: chat, reason: 'silence', continueFollows: true });
-      await maintenance(repair!.token, 'preserved');
       const session = (await findSessionByConversation(chat))!;
+      if (heldDraft) {
+        const token = repair!.token;
+        // The first reload was explicitly vetoed before any browser action. The
+        // unfinished turn then loses its stream and ends stalled, as on 2026-12-01.
+        for (let pass = 0; pass < 3; pass++) {
+          expect((await request('GET', `/status?repairHeld=${token}&why=draft`)).body.repairs).toEqual([]);
+        }
+        const progress = foldProgress(await readEvents(session.id, { kinds: ['progress'] }));
+        expect(progress.filter(row => row.kind === 'progress' && row.progressId?.startsWith('browser-repair:'))).toEqual([
+          expect.objectContaining({ message: expect.objectContaining({ text: 'Reload deferred: text or attachments are in the ChatGPT message box; COS will retry when safe.' }) })
+        ]);
+        expect(notices).toContainEqual({ title: 'Recovery slowed', body: 'A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.', sessionId: session.id });
+        expect(notices.filter(row => row.title === 'Recovery slowed')).toHaveLength(1);
+        await events(chat, [{ kind: 'chat_error', time: Date.now(), turnId, reason: 'stream_gone', recoverable: true, text: 'resume HTTP 404' }]);
+        await events(chat, [endTurn(turnId, 'stalled')]);
+        // Still the exact unclaimed recovery, eligible when the draft is cleared.
+        expect(await maintenance()).toMatchObject({ conversationId: chat, token, reason: 'silence' });
+        expect((await request('POST', '/repairs/claim', { body: { token } })).body.allowed).toBe(true);
+      }
+      await maintenance(repair!.token, 'preserved');
       let continues: Awaited<ReturnType<typeof input.listInputs>> = [];
       for (let pass = 0; pass < 6 && !continues.length; pass++) {
         await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
@@ -12467,6 +12488,7 @@ describe('unattributed activity recovery', () => {
       }
       expect(continues).toHaveLength(1);
     } finally {
+      setStuckNotifier(null);
       input.configureInputDelivery(null as never);
       await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers(); await saveConfig(previous);
     }

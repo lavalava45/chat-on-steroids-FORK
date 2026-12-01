@@ -3762,7 +3762,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
+    if (repairHeld) await noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -12286,7 +12286,7 @@ const repairHoldsLogged = new Set<string>();
  * pass. That is correct, but it used to be silent: a chat could show "Reload pending…" for as long
  * as the page stayed busy, and the log only proved that repairs were handed out (#820).
  */
-function noteRepairHeld(token: string, why: string | null): void {
+async function noteRepairHeld(token: string, why: string | null): Promise<void> {
   const reason = why && Object.hasOwn(REPAIR_HOLD_REASONS, why) ? why : 'unknown';
   const held = [...repairsInFlight].find(([, repair]) => repair.token === token);
   if (!held) return;
@@ -12299,6 +12299,16 @@ function noteRepairHeld(token: string, why: string | null): void {
   if (repairHoldsLogged.size > 500) for (const old of [...repairHoldsLogged].slice(0, 100)) repairHoldsLogged.delete(old);
   const [conversationId, repair] = held;
   logInfo(`bridge: the page held the ${repair.reason} repair for ${conversationId}: ${REPAIR_HOLD_REASONS[reason] ?? 'it gave no reason'}`);
+  // Silence repairs already re-offer their unclaimed token. Keep that authority
+  // and budget unchanged, but make a real draft veto visible instead of claiming
+  // that a reload is in progress for hours. The page still checks the draft
+  // again before every action; no draft or uncertain Send is overridden here.
+  if (reason === 'draft' && repair.reason === 'silence' && repair.state === 'handed' && !repair.claimed) {
+    await updateRepairProgress(conversationId, repair,
+      `Reload deferred: ${REPAIR_HOLD_REASONS[reason]}; COS will retry when safe.`);
+    if (repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed)
+      noticeChatStopped('Recovery slowed', 'A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.', repair.sessionId);
+  }
 }
 
 /** The page removed this app's own already-sent message from the message box before the repair (#2074). */

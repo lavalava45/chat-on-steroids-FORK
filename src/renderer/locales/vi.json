@@ -3747,6 +3747,7 @@
   "ChatGPT's picker did not confirm the helper's model. Goal asks again on ChatGPT's current selection.": "Bộ chọn mô hình của ChatGPT không xác nhận mô hình của trợ lý. Goal sẽ hỏi lại với lựa chọn hiện tại của ChatGPT.",
   "Some chats show only Stop at a tool result, so the fresh turn's Continue can't be sent there. After that happens twice in a turn, the app stops the turn right after a result and sends the Continue once the stop shows. Goal and Loop stay on, and a step that arrives meanwhile is not run. Experimental.": "Một số chat chỉ hiện nút Dừng ở kết quả công cụ, nên lệnh Tiếp tục của lượt mới không gửi được ở đó. Nếu điều này xảy ra hai lần trong một lượt, ứng dụng sẽ dừng lượt ngay sau một kết quả và gửi Tiếp tục khi việc dừng hiển thị. Goal và Loop vẫn bật, và bước nào đến trong lúc đó sẽ không được chạy. Thử nghiệm.",
   "The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.": "Trình duyệt chưa nhận bước tiếp theo của cuộc trò chuyện này. Ứng dụng vẫn tiếp tục thử; bạn có thể tiếp tục ngay từ cuộc trò chuyện.",
+  "A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.": "Một bản nháp trong ChatGPT đang cản trở quá trình khôi phục tự động. Hãy mở cuộc trò chuyện để kiểm tra bản nháp.",
   "Continue now": "Tiếp tục ngay",
   "Send the waiting Continue now, as an ordinary message": "Gửi ngay lệnh Tiếp tục đang chờ như một tin nhắn thường",
   "Try now": "Thử ngay",

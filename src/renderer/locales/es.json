@@ -3909,6 +3909,7 @@
   "ChatGPT's picker did not confirm the helper's model. Goal asks again on ChatGPT's current selection.": "El selector de ChatGPT no confirmó el modelo del ayudante. Objetivo vuelve a preguntar con la selección actual de ChatGPT.",
   "Some chats show only Stop at a tool result, so the fresh turn's Continue can't be sent there. After that happens twice in a turn, the app stops the turn right after a result and sends the Continue once the stop shows. Goal and Loop stay on, and a step that arrives meanwhile is not run. Experimental.": "Algunos chats solo muestran Detener tras un resultado de herramienta, así que el Continuar del turno nuevo no se puede enviar ahí. Si pasa dos veces en un turno, la app detiene el turno justo después de un resultado y envía el Continuar cuando se muestra la parada. Objetivo y Bucle siguen activos, y un paso que llegue mientras tanto no se ejecuta. Experimental.",
   "The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.": "El navegador no ha recogido el siguiente paso de este chat. La app sigue intentándolo; puedes continuar desde el chat ahora mismo.",
+  "A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.": "Un borrador en ChatGPT impide la recuperación automática. Abre el chat para revisar el borrador.",
   "Continue now": "Continuar ahora",
   "Send the waiting Continue now, as an ordinary message": "Enviar ya el Continuar pendiente, como un mensaje normal",
   "Try now": "Intentar ahora",

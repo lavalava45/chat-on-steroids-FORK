@@ -26,6 +26,8 @@ export function stopNoticeTexts(): Record<(typeof STOP_NOTICE_TEXTS)[number], st
     'The reviewer found a problem Goal cannot safely go past. Open the chat to check it.':
       t('The reviewer found a problem Goal cannot safely go past. Open the chat to check it.'),
     'Recovery slowed': t('Recovery slowed'),
+    'A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.':
+      t('A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.'),
     "The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.":
       t("The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.")
   };

@@ -831,7 +831,8 @@ describe('desktop input delivery and helper ownership', () => {
     // Its own text does not stay behind in ChatGPT's box.
     expect(live.document.querySelector('#prompt-textarea')!.textContent!.trim()).toBe('');
   });
-  it('clears its own automatic continue when the Send it clicked did not take it', async () => {
+  it.each(['same editor', 'remounted editor', 'remounted form', 'trusted form edit', 'edited remount', 'whitespace edit', 'attachment', 'other chat'] as const)(
+    'clears its own automatic continue when the Send it clicked did not take it (%s)', async shape => {
     // 2.1.40 release round, Windows: a rotation fired right after a tool result while the model
     // was already finishing. Its Send click delivered nothing, the receipt could not be confirmed,
     // and the continue was left in ChatGPT's composer, so the person's next message failed on "an
@@ -851,11 +852,34 @@ describe('desktop input delivery and helper ownership', () => {
     for (const row of live.document.querySelectorAll('[data-message-author-role="user"]')) row.closest('[data-testid^="conversation-turn"]')?.remove() ?? row.remove();
     live.hook.observe(); await live.hook.flush();
     const sends = watchSend(live.document);
+    let replacementInput: EventListener | undefined;
+    const add = live.document.addEventListener.bind(live.document);
+    live.document.addEventListener = ((type: string, listener: EventListener, options: any) => {
+      if (type === 'input' && options === true) replacementInput = listener;
+      add(type, listener, options);
+    }) as typeof live.document.addEventListener;
     // The click lands as the turn ends: nothing is sent, the text stays in the composer, and
     // ChatGPT draws the first turn's question again, so the page cannot prove the click failed.
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
       stopGenerating(live!.document);
       userTurn(live!.document, 'question-redrawn', 'The original question of this chat.');
+      if (shape !== 'same editor') {
+        const editor = live!.document.querySelector('#prompt-textarea')!;
+        const replacement = editor.cloneNode(true) as Element;
+        if (shape === 'edited remount') replacement.textContent = 'My own follow-up';
+        if (shape === 'whitespace edit') replacement.textContent = text.replace(' ', '  ');
+        if (shape === 'remounted form' || shape === 'trusted form edit') {
+          const form = editor.closest('form')!;
+          const next = form.cloneNode(true) as Element;
+          form.replaceWith(next);
+          if (shape === 'trusted form edit') {
+            expect(replacementInput).toBeTypeOf('function');
+            replacementInput!({ isTrusted: true, target: next.querySelector('#prompt-textarea') } as unknown as Event);
+          }
+        } else editor.replaceWith(replacement);
+        if (shape === 'attachment') (live!.window as any).CLF_DOM.hasComposerAttachments = () => true;
+        if (shape === 'other chat') live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatB}` });
+      }
     });
     const held = live.window.setTimeout;
     live.window.setTimeout = ((fn: () => void, ms?: number) =>
@@ -865,7 +889,12 @@ describe('desktop input delivery and helper ownership', () => {
     expect(result).toEqual({ ok: false });
     // Still reported as uncertain, never resent, but no longer left in the person's composer.
     expect(live.sent.filter(message => message.fail).map(message => message.error)).toEqual(['Native Send receipt was not confirmed.']);
-    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe('');
+    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe(
+      shape === 'same editor' || shape === 'remounted editor' || shape === 'remounted form' ? '' : shape === 'edited remount' ? 'My own follow-up'
+        : shape === 'whitespace edit' ? text.replace(' ', '  ') : text);
+    if (shape === 'remounted editor') {
+      expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA })).not.toMatchObject({ why: 'draft' });
+    }
   });
 
   it('sends a message into the running turn while one of its calls is still running (#1231)', async () => {

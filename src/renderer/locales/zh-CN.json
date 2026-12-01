@@ -3747,6 +3747,7 @@
   "ChatGPT's picker did not confirm the helper's model. Goal asks again on ChatGPT's current selection.": "ChatGPT 的模型选择器未确认助手的模型。目标将使用 ChatGPT 当前的选择再次询问。",
   "Some chats show only Stop at a tool result, so the fresh turn's Continue can't be sent there. After that happens twice in a turn, the app stops the turn right after a result and sends the Continue once the stop shows. Goal and Loop stay on, and a step that arrives meanwhile is not run. Experimental.": "有些聊天在工具结果处只显示“停止”，新一轮的“继续”无法在那里发送。若同一轮中发生两次，应用会在某个结果后立即停止该轮，并在停止显示后发送“继续”。目标和循环保持开启，期间到来的步骤不会执行。实验性功能。",
   "The browser has not picked up this chat's next step. The app keeps trying; you can go on from the chat at once.": "浏览器尚未接收此聊天的下一步。应用会继续尝试；你可以在聊天中立即继续。",
+  "A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.": "ChatGPT 中的草稿阻止了自动恢复。请打开聊天检查草稿。",
   "Continue now": "立即继续",
   "Send the waiting Continue now, as an ordinary message": "现在把等待中的“继续”作为普通消息发送",
   "Try now": "立即尝试",
