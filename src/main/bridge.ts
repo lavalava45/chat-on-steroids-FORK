@@ -143,7 +143,7 @@ import {
   type ChatObservation,
   type PageCallEvidence
 } from './session/recorder.js';
-import { noteRequestTraces, type RequestTrace } from './session/request-trace.js';
+import { noteRequestTraces, traceStopRequest, type RequestTrace } from './session/request-trace.js';
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
 import { approvalAnswerFor, approvalCardWaiting, noteApprovalCard, parseApprovalCard, parseApprovalResult, resetApprovalWaits, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT } from '../shared/approval-wait.js';
@@ -4348,6 +4348,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // here without feeding contradictory evidence into the sticky conflict registry. No tool
     // name, clock, active-tab or nearest-turn fallback participates.
     const requestIds = [...new Set(calls.map((call) => call.requestId).filter((value): value is string => Boolean(value)))];
+    for (const requestId of requestIds) traceStopRequest(id, requestId, 'bridge-correlations', 'conversation lookup');
     const conflicts = requestIds.filter((requestId) => {
       const held = requestCorrelation(requestId);
       return held !== null && held.conversationId !== id;
@@ -4396,6 +4397,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const revived = noteAgentAlive(id, 'page');
     if (revived?.report) await recordAgentMessage(revived.report, 'sent', id);
     const parsed = parseObservations(body['events']);
+    if (process.env.COS_TRACE_STOP_TURN === '1' || process.env.COS_TRACE_STOP_TURN === id) {
+      const wire = body['events'];
+      for (const event of Array.isArray(wire) ? wire.slice(0, 500) : []) {
+        if (event?.kind !== 'tool_evidence' || !Array.isArray(event.calls)) continue;
+        for (const call of event.calls.slice(0, MAX_CALL_EVIDENCE)) {
+          if (typeof call?.requestId === 'string' && /^[a-z0-9_-]{1,100}$/i.test(call.requestId))
+            traceStopRequest(id, call.requestId, 'bridge-wire', `turn-field=${typeof event.turnId === 'string' ? 'present' : 'absent'}`);
+        }
+      }
+      for (const event of parsed) {
+        if (event.kind !== 'tool_evidence') continue;
+        for (const call of event.calls ?? []) {
+          if (call.requestId) traceStopRequest(id, call.requestId, 'bridge-events', `parsed turn=${event.turnId ?? 'none'}`);
+        }
+      }
+    }
     // App sightings only teach connector identity (proof: a request this app served). They are
     // never transcript content and on their own must not create or touch a session.
     const sightings = parsed.flatMap(item => item.kind === 'app_sightings' ? item.apps ?? [] : []);
@@ -5056,6 +5073,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // "Follow new output" applies to the ChatGPT page too; the page owns the scrolling.
         followOutput: getConfig().ui.followOutput !== false,
         mentionCore: getConfig().ui.mentionCore !== false,
+        stopTurnTrace: process.env.COS_TRACE_STOP_TURN ?? '',
         mentionPlugins: getConfig().ui.mentionPlugins === true,
         // This chat was opened by the app, so its first user message is not the user's —
         // it is the handoff brief or the worker bootstrap this app typed. The page uses
@@ -5871,6 +5889,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         context: contextView(),
         followOutput: getConfig().ui.followOutput !== false,
         mentionCore: getConfig().ui.mentionCore !== false,
+        stopTurnTrace: process.env.COS_TRACE_STOP_TURN ?? '',
         mentionPlugins: getConfig().ui.mentionPlugins === true,
         goal: {
           enabled: getConfig().goal.enabled,

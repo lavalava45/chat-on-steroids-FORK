@@ -62,6 +62,24 @@ it('requires the page to identify the exact request and live turn for a delayed 
   expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
 });
 
+it('traces an unbound request and its later exact page turn without changing the verdict', async () => {
+  vi.stubEnv('COS_TRACE_STOP_TURN', 'chat-a');
+  try {
+    const session = await begin();
+    const requestId = 'page-chat-a-turn-a';
+    expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
+    await recordRequestEvidence('chat-a', [{ kind: 'tool_evidence', time: Date.now(), turnId: 'turn-a',
+      fiberConversationId: 'chat-a', calls: [{ tool: '', messageId: 'msg', requestId, order: 0, answered: false }] }]);
+    expect(liveRequestTurn(session, 'chat-a', requestId)).toBe('turn-a');
+    const lines = getLog().map(row => row.message).filter(message => message.startsWith('stop-turn trace ' + requestId));
+    expect(lines).toEqual(expect.arrayContaining([
+      expect.stringContaining('live-request-turn: sameSession=true active=turn-a proven=none'),
+      expect.stringContaining('recorder: owner=same offered=turn-a accepted=turn-a'),
+      expect.stringContaining('live-request-turn: sameSession=true active=turn-a proven=turn-a')
+    ]));
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it('does not grant a late Stop-status caller the mutation authority of a newer turn', async () => {
   const { McpServer } = await import('@modelcontextprotocol/server');
   const { createRegistrar } = await import('../src/main/mcp/kernel.js');

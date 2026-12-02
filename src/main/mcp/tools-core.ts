@@ -154,6 +154,7 @@ import {
 } from '../session/recorder.js';
 import { findSessionByConversation, getSession, readRecentEvents } from '../session/store.js';
 import { requestCorrelation } from '../session/correlation.js';
+import { traceStopRequest } from '../session/request-trace.js';
 import {
   adoptAgent,
   fail,
@@ -1237,6 +1238,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       // Even when the recorder already has an active turn, it may belong to a
       // NEWER request. An exact request/turn join is required in both paths.
       const requestTurn = await waitForStopStatusTurn(() => liveRequestTurn(sessionId, conversationId, requestId));
+      traceStopRequest(conversationId, requestId, 'stop-status', `joined turn=${requestTurn ?? 'none'}`);
       if (!requestTurn) return unknown('exact_active_turn_unproven', 'request_turn_unproven');
       before = await getSession(sessionId);
       if (initialTurn && initialTurn !== requestTurn)

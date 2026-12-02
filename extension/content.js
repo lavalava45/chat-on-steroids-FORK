@@ -3941,6 +3941,8 @@
    * whole turn, so without this the same request would be re-sent on every poll.
    */
   const callsReported = new Map();
+  const stopTurnTraces = new Map();
+  let stopTurnTraceSelector = '';
   const sightingsReported = new Set();
   /** Exact request ids the app has ACKed as owned by a concrete conversation. */
   const requestOwnersConfirmed = new Map();
@@ -5081,6 +5083,25 @@
         callsReported.set(key, { signature, answered: Boolean(call.answered) });
         return true;
       });
+      // Diagnostic metadata only. Report bare ids too, before an api_tool row is visible.
+      if ((stopTurnTraceSelector === '1' || stopTurnTraceSelector === askedConversation) &&
+          generating && (turn === ownedPageTurn || index === answer.turns.length - 1)) {
+        const traces = [];
+        const sending = new Set(fresh.map(call => call.requestId));
+        for (const call of [...(turn.calls || []), ...(turn.requests || [])]) {
+          const requestId = call?.requestId;
+          if (traces.length === 16) break;
+          if (!requestId) continue;
+          const local = turn === ownedPageTurn ? activeLocalTurnId : null;
+          const wire = sending.has(requestId) ? (index === activeTurnIndex ? 'named' : 'unnamed') : 'not-emitted';
+          const path = `stop-turn/page-${turn.turnId ? 'named' : 'unnamed'}/local-${local || 'none'}/wire-${wire}`;
+          if (stopTurnTraces.get(requestId) === path) continue;
+          stopTurnTraces.set(requestId, path);
+          if (stopTurnTraces.size > 256) stopTurnTraces.delete(stopTurnTraces.keys().next().value);
+          traces.push({ requestId, path });
+        }
+        if (traces.length) emit({ kind: 'request_trace', traces });
+      }
       if (fresh.length > 0) {
         // Same rule as the turn's messages below: an adopted document's first view of the turn is
         // history, not new work. After a reload every existing call is new to this document, and
@@ -7410,6 +7431,7 @@
       context = readContext(reply.data.context) || context;
       if (typeof reply.data.followOutput === 'boolean') followOutput = reply.data.followOutput;
       if (typeof reply.data.mentionCore === 'boolean') mentionCore = reply.data.mentionCore;
+      if (typeof reply.data.stopTurnTrace === 'string') stopTurnTraceSelector = reply.data.stopTurnTrace;
       if (typeof reply.data.mentionPlugins === 'boolean') mentionPlugins = reply.data.mentionPlugins;
       if (reply.data.goal && typeof reply.data.goal === 'object') {
         goalConfig = {
@@ -7677,6 +7699,7 @@
       context = readContext(data.context);
       if (typeof data.followOutput === 'boolean') followOutput = data.followOutput;
       if (typeof data.mentionCore === 'boolean') mentionCore = data.mentionCore;
+      if (typeof data.stopTurnTrace === 'string') stopTurnTraceSelector = data.stopTurnTrace;
       if (typeof data.mentionPlugins === 'boolean') mentionPlugins = data.mentionPlugins;
       // The goal loop's settings and, while one is running, the draft itself: its stage, the
       // text OpenRouter has streamed so far, and — once it is `ready` — the message to type.
