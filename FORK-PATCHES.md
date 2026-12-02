@@ -10,7 +10,6 @@
 | Native Queue, After Goal, Queue Inspector | session/input.ts, goal.ts, bridge.ts, extension/content.js | Durable receipt, exact draft, rebind, revision, Ask ChatGPT quote и тема picker. input-delivery-integration, completion-input-integration, extension/content-script. |
 | Goal/Loop durable save, Off и resume | goal.ts, session/continuation.ts, bridge.ts, renderer/chat.ts | PR #2347 / FORK #2; durable Off fence и capacity, browser visit ownership. goal-control-race.test.ts. |
 | Rotation, Continue, repair | owed-continue.ts, session/input.ts, bridge.ts, extension | Draft remount, exact frontend, no replay; bounded anonymous hold, exact-owned calls veto. continue-rebind, bridge, content-script, extension. |
-| Compact & Resume editor remount | extension/content.js | PR #2330, claim/dispatch fence. content-script.test.ts. |
 | Chat Resync / ownership | browser-wake.ts, bridge.ts, session/recorder.ts | Reconcile only observed chats, bounded drain; do not invent final. browser-wake, bridge, integration tests. |
 | Stop authority and Photoshop Host Stop | mcp/stop-status.ts, tools-core.ts, recorder.ts, correlation.ts, plugins/host-stop.ts | Explicit page turn evidence follows each native request. Other requests in the same turn preserve it. Contradictory turns deny access. Tests in stop-status, provisional-attribution and host-stop. |
 | Goal completion evidence | goal-completion-evidence.ts, goal-completion-adapters.ts, goal.ts, session/finish.ts | Native test/patch receipts and PaintPilot adapter; no automatic STOP on proven debt. goal-completion-evidence, goal-native-completion, painting-guard-continuation. |
@@ -21,6 +20,7 @@
 
 ## Excluded or upstream-owned
 
+- [#2330](https://github.com/totec448-spec/chat-on-steroids/pull/2330) merged 2026-12-02 (`4258cf17`); Compact & Resume editor-remount fix and its regression tests are upstream-owned. At the next integration remove only equivalent local hunks from the consolidated stack `cbf3d8be`, do not cherry-pick the old PR again. Retain independent fork changes to the same files and run remount/reload regressions. The current package is unchanged.
 - #2219/#2221 Skills import and controls, #1297 managed Plugins, #1950/#2050 opening and close fixes: upstream implementation, no duplicate cherry-pick.
 - #2220 optional GitHub PAT: not installed; closed unmerged. #1998 old native-only proposal, #1548/#1677 old proposals: not replayed.
 - Retired ChatGPT Projects mirror, two-profile/dual-slot experiments, obsolete discovery wording WIP: not included.
