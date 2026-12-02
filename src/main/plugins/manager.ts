@@ -6,7 +6,7 @@ import { Client, ProtocolError, SdkError, SdkErrorCode, SdkHttpError, Streamable
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { getMcpConfigForManifest, vAny } from '@anthropic-ai/mcpb/browser';
 import { getSecret, setSecret, clearSecret } from '../secrets.js';
-import { readDurable, writeDurableNow } from '../durable.js';
+import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
 import { setEnvValue } from '../env.js';
 import { redactCredentialText } from '../redaction.js';
 import type { PluginConfigPatch, PluginInstallRequest, PluginSnapshot, PluginView, PluginPublicationLimits } from '../../shared/plugins.js';
@@ -22,7 +22,9 @@ import { withRetainedResultGuidance } from './retained-results.js';
 import { hostStopRequestedFor, onHostStopRequested } from '../bridge.js';
 import { isChatBlocked } from '../session/blocked-chats.js';
 import { findSessionByConversation, getSession } from '../session/store.js';
-import { bindHostStopCall, closeHostStopService, hostStopEnvironment } from './host-stop.js';
+import { bindHostStopCall, closeHostStopService, hostStopEnvironment, readHostStopState } from './host-stop.js';
+import { liveRequestTurn } from '../session/recorder.js';
+import { waitForStopStatusTurn } from '../mcp/stop-status.js';
 
 /** Calls that can touch Photoshop must pass live host Stop immediately before dispatch. */
 export function photoshopMutationRequiresStopFence(name: string): boolean {
@@ -247,12 +249,18 @@ export class PluginManager {
   }
   async configurePublicationLimits(limits: PluginPublicationLimits): Promise<PluginSnapshot> {
     if (!this.validPublicationLimits(limits)) throw new Error('Publication limits must be 1–2048 tools and 4096–8388608 schema bytes.');
-    const before = this.publicationLimits;
-    this.publicationLimits = { ...limits };
-    try { await writeDurableNow('plugin-publication-limits', this.publicationLimits); }
-    catch (error) { this.publicationLimits = before; throw error; }
-    this.changed();
-    return this.snapshot();
+    const next = { ...limits };
+    return this.serial('publication-limits', async () => {
+      try { await writeDurableNow('plugin-publication-limits', next); }
+      catch (error) {
+        // Supersede the rejected generation, including its automatic disk retry.
+        writeDurableSoon('plugin-publication-limits', this.publicationLimits);
+        throw error;
+      }
+      this.publicationLimits = next;
+      this.changed();
+      return this.snapshot();
+    });
   }
   /** Remote plugin addresses, so the app's proxy can leave the ones the system reaches directly alone. */
   remoteEndpoints(): string[] {
@@ -1050,7 +1058,7 @@ export class PluginManager {
   async call(name: string, args: Record<string, unknown> = {},
     onOutcome?: (outcome: 'tool_rejected' | 'tool_execution_error') => void,
     onProgress?: (progress: PluginCallProgress) => void,
-    conversationId?: string | null): Promise<CallToolResult> {
+    conversationId?: string | null, requestId?: string | null): Promise<CallToolResult> {
     // The invocation owner knows whether a tool failed or was never admitted.
     // Keep this internal evidence out of the upstream MCP result/content contract.
     const errorResult = (text: string, outcome: 'tool_rejected' | 'tool_execution_error' = 'tool_execution_error'): CallToolResult => {
@@ -1134,13 +1142,23 @@ export class PluginManager {
       // rediscovery or the modern header-mismatch retry path for ambiguous mutations.
       if (photoshopMutationRequiresStopFence(tool.name)) {
         if (live.transport && !live.hostStopReady) return refused('HOST_STOP_UNKNOWN: Restart the Photoshop plugin to establish its host Stop authority.');
-        if (!conversationId) return refused('HOST_STOP_UNKNOWN: Photoshop mutation requires exact conversation identity.');
-        const ownerSession = await findSessionByConversation(conversationId);
+        if (!conversationId || !requestId) return refused('HOST_STOP_UNKNOWN: Photoshop mutation requires exact conversation and request identity.');
+        const ownerSession = await findSessionByConversation(conversationId, { requireUnique: true });
         if (!ownerSession) return refused('HOST_STOP_UNKNOWN: COS has no authoritative session binding for this conversation.');
         const session = await getSession(ownerSession.id);
-        if (!session || session.conversationId !== conversationId || !session.activeTurnId)
+        if (!session || session.conversationId !== conversationId)
           return refused('HOST_STOP_UNKNOWN: exact live turn is not proven.');
-        const exactTurnId = session.activeTurnId;
+        const exactTurnId = await waitForStopStatusTurn(() => liveRequestTurn(ownerSession.id, conversationId, requestId));
+        if (!exactTurnId || (session.activeTurnId && session.activeTurnId !== exactTurnId))
+          return refused('HOST_STOP_UNKNOWN: request does not own the exact live turn.');
+        const state = await readHostStopState({ sessionId: ownerSession.id, conversationId, turnId: exactTurnId });
+        if (state === 'blocked' || state === 'stop_requested')
+          return refused('HOST_USER_STOP: user blocked or requested Stop for this exact turn.');
+        if (state !== 'running' || liveRequestTurn(ownerSession.id, conversationId, requestId) !== exactTurnId)
+          return refused('HOST_STOP_UNKNOWN: exact live turn is not proven.');
+        if (this.closing || !row.enabled || this.live.get(row.id) !== live || this.exposure().owners.get(name) !== row.id ||
+            (row.sessionScope === 'conversation' && this.sessionOwners.get(row.id) !== conversationId))
+          return refused('PLUGIN_UNAVAILABLE: plugin ownership or publication changed before dispatch.');
         unsubscribeStop = onHostStopRequested((stoppedSession, stoppedTurn) => {
           if (stoppedSession === ownerSession.id && stoppedTurn === exactTurnId) stopController.abort();
         });

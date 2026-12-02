@@ -26,7 +26,7 @@ async function runPluginTool(name: string, args: unknown,
       call.activity.title = `${name}: ${progress.message.slice(0, 160)}`;
     onProgress?.(progress);
   },
-    currentCaller().conversationId) as ToolResult;
+    currentCaller().conversationId, currentCaller().requestId) as ToolResult;
 }
 
 /** Raw SDK handlers keep external JSON Schema intact (including refs and output schemas).

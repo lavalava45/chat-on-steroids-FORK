@@ -124,3 +124,12 @@ it.each(['missing', 'error'] as const)('fails closed on %s session metadata desp
   expect(JSON.stringify(result)).toContain('PROJECT_IDENTITY_REQUIRED');
   expect(run).not.toHaveBeenCalled();
 });
+
+it.each(['missing', 'error'] as const)('preserves upstream admission on %s session metadata when no local project is restricted', async state => {
+  fixture.localMode = 'inherit';
+  fixture.sessionRead = state;
+  const run = vi.fn(async () => ok('ran'));
+  const result = await dispatch('exec_command', {}, null, 'request-a', 'core', run);
+  expect(result.isError).not.toBe(true);
+  expect(run).toHaveBeenCalledOnce();
+});

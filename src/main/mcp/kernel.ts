@@ -1101,12 +1101,12 @@ async function dispatchTracked(
   const projectMode = projectMutation && projectSession?.projectId
     ? await projectPermissionMode(projectSession.projectId).catch(() => 'read-plus-plugins' as const)
     : 'inherit' as const;
-  // A correlated session id is not a project authorization if its metadata
-  // disappeared or could not be read. Inherit only from a positively loaded session.
+  // This layer only restricts the upstream admission policy. Missing session
+  // metadata fails closed when a restriction exists or the catalog is unreadable.
+  // A positively conflicting conversation is never a valid project identity.
   const projectIdentityRefusal = projectMutation && (
-    (projectRestrictionsLive && !context.caller.sessionId) ||
-    (!!context.caller.sessionId && (!projectSession ||
-      (!!context.caller.conversationId && projectSession.conversationId !== context.caller.conversationId))))
+    (projectRestrictionsLive && (!context.caller.sessionId || !projectSession || !context.caller.conversationId)) ||
+    (!!projectSession && !!context.caller.conversationId && projectSession.conversationId !== context.caller.conversationId))
     ? 'PROJECT_IDENTITY_REQUIRED: a local project has restricted permissions, so this potentially mutating tool requires exact chat/project identity. No local mutation ran. Restore the browser companion connection and retry.'
     : null;
   const projectPolicyRefusal = projectMode === 'read-plus-plugins'

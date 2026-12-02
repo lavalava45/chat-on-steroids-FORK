@@ -46,4 +46,13 @@ All three candidates reproduced as failing tests on the five-fix baseline, then 
 
 Additional focused regressions cover Astra with only an After Goal task waiting, and revision-aware deduplication. Validation: typecheck PASS; expanded Vitest run 1091/1091 tests in 20 files, including the preceding five fixes. Full verify and live ChatGPT acceptance remain separate gates. Source fixes are not installed until a new package is validated and selected.
 
+## Full-suite findings and candidate — 2026-12-02
+
+- Publication limit writes serialize, publish only after durable success and replace a failed retry with the last accepted limits.
+- Photoshop mutation admission requires exact request/turn proof; host Stop status rereads durable session state after controls and uses the shared fail-closed decision. Obsolete leases, requests and publication ownership cannot admit a mutation.
+- Project permissions remain a deny-only layer: absent session metadata does not deny otherwise permitted upstream operations when the catalog confirms no restricted project; restrictions, unreadable catalogs and conflicting identities still fail closed. Known missing project rows remain denied.
+- Keep the Core tool discovery byte budget and Russian mode-name contract.
+
+Verification: initial full verify failed (13,275 passed, 20 failed, 195 skipped; 544 files). After fixes, focused serial runs passed all 19 of the original failures other than the unchanged upstream app-proxy HTTP test (Node 26.14.0); six new plugin authority/durability tests and two new project permission tests pass. Computer and MCP shutdown tests pass. Final typecheck, privacy, notices and native source checks pass. Windows x64 2.1.57 packaging and packaged runtime smoke pass (Electron 45.5.0). A complete second full-suite pass and live ChatGPT acceptance are not established. The package is an unselected candidate, not a promoted stable build.
+
 Active PRs: [tracker](docs/upstream-contributions-tracker.md). Current and rollback packages: [build map](docs/BUILD-MAP.md).

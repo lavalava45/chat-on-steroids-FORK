@@ -7,6 +7,7 @@ import { createServer, type Server } from 'node:http';
 import { hostStopRequestedFor, sessionControlsFor } from '../bridge.js';
 import { isChatBlocked } from '../session/blocked-chats.js';
 import { getSession } from '../session/store.js';
+import { decideExactStopStatus } from '../mcp/stop-status.js';
 
 type Owner = { sessionId: string; conversationId: string; turnId: string };
 const leases = new Map<string, Owner>();
@@ -21,21 +22,18 @@ export function bindHostStopCall(owner: Owner): { token: string; release: () => 
   return { token, release: () => { leases.delete(token); } };
 }
 
-async function stateFor(owner: Owner): Promise<'running' | 'stop_requested' | 'blocked' | 'unknown'> {
+export async function readHostStopState(owner: Owner): Promise<'running' | 'stop_requested' | 'blocked' | 'unknown'> {
   if (isChatBlocked(owner.conversationId)) return 'blocked';
   if (hostStopRequestedFor(owner.sessionId, owner.turnId)) return 'stop_requested';
   try {
-    const summary = await getSession(owner.sessionId);
-    if (!summary || summary.conversationId !== owner.conversationId || summary.activeTurnId !== owner.turnId)
+    const before = await getSession(owner.sessionId);
+    if (!before || before.conversationId !== owner.conversationId || before.activeTurnId !== owner.turnId)
       return 'unknown';
     const controls = await sessionControlsFor(owner.sessionId);
-    if (controls.conversationId !== owner.conversationId || controls.activeTurnId !== owner.turnId)
-      return 'unknown';
-    if (controls.blocked) return 'blocked';
-    if (hostStopRequestedFor(owner.sessionId, owner.turnId) ||
-        (summary.hostStopRequestedTurn?.conversationId === owner.conversationId &&
-          summary.hostStopRequestedTurn.turnId === owner.turnId)) return 'stop_requested';
-    return 'running';
+    const after = await getSession(owner.sessionId);
+    if (isChatBlocked(owner.conversationId)) return 'blocked';
+    return decideExactStopStatus({ conversationId: owner.conversationId, before, after, controls,
+      hostStopRequested: hostStopRequestedFor(owner.sessionId, owner.turnId) }).state;
   } catch { return 'unknown'; }
 }
 
@@ -66,7 +64,7 @@ export async function hostStopEnvironment(): Promise<{ COS_HOST_STOP_ENDPOINT: s
         }
         const owner = leases.get(callToken);
         if (!owner) { send(res, 403, { error: 'unknown_call' }); return; }
-        const state = await stateFor(owner);
+        const state = await readHostStopState(owner);
         // Do not answer for a call retired while an awaited projection was read.
         if (leases.get(callToken) !== owner) { send(res, 409, { error: 'call_retired' }); return; }
         const issuedAt = Date.now(), expiresAt = issuedAt + 1000;

@@ -1213,7 +1213,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
   // unknown, never a fabricated assertion that the user did not press Stop.
   reg.register('session_stop_status', toolDeclaration('session_stop_status', () => ({
     title: 'Read host Stop status',
-    description: 'Read the authoritative COS Stop/Block state for the exact caller session and turn before a guarded external mutation. Unknown means deny the mutation; a pending Stop request is not proof native generation ended. Takes no caller-supplied identity.',
+    description: 'Read COS Stop/Block for the exact caller turn before external mutation. Unknown denies mutation. Stop requested does not prove generation ended. Identity is host-owned.',
     inputSchema: z.object({}).strict(),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   })), async () => {

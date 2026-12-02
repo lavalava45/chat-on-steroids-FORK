@@ -27,6 +27,7 @@ import * as exposureModule from '../src/main/plugins/exposure.js';
 import * as durableModule from '../src/main/durable.js';
 import * as bridgeStop from '../src/main/bridge.js';
 import * as sessionStore from '../src/main/session/store.js';
+import * as recorder from '../src/main/session/recorder.js';
 import { photoshopMutationRequiresStopFence } from '../src/main/plugins/manager.js';
 
 const fixture = `const readline=require('node:readline');
@@ -165,8 +166,10 @@ describe('external plugin authority', () => {
       id: 'session-1', conversationId: 'chat-a', activeTurnId: 'turn-1'
     } as never);
     vi.spyOn(bridgeStop, 'hostStopRequestedFor').mockReturnValue(false);
+    vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
+    vi.spyOn(bridgeStop, 'sessionControlsFor').mockResolvedValue({ conversationId: 'chat-a', activeTurnId: 'turn-1', blocked: '' } as never);
     const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const result = await manager.call('photoshop_guard_cycle_auto', { value: 'safe' }, undefined, undefined, 'chat-a');
+    const result = await manager.call('photoshop_guard_cycle_auto', { value: 'safe' }, undefined, undefined, 'chat-a', 'request-1');
     expect(result.isError).toBe(false);
     expect(result.content[0]).toMatchObject({ type: 'text', text: 'true' });
     const meta = upstream.mock.calls.at(-1)![0]._meta;
@@ -191,9 +194,10 @@ describe('external plugin authority', () => {
     } as never);
     vi.spyOn(bridgeStop, 'hostStopRequestedFor').mockImplementation((sessionId, turnId) =>
       sessionId === 'session-1' && turnId === 'turn-1');
+    vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
     const upstream = vi.spyOn(Client.prototype, 'callTool');
     const refused = await manager.call('photoshop_apply_local_deformation', { value: 'unsafe' },
-      undefined, undefined, 'conversation-1');
+      undefined, undefined, 'conversation-1', 'request-1');
     expect(JSON.stringify(refused)).toContain('HOST_USER_STOP');
     expect(upstream).not.toHaveBeenCalled();
   });
