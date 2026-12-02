@@ -62,6 +62,41 @@ it('requires the page to identify the exact request and live turn for a delayed 
   expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
 });
 
+it('does not grant a late Stop-status caller the mutation authority of a newer turn', async () => {
+  const { McpServer } = await import('@modelcontextprotocol/server');
+  const { createRegistrar } = await import('../src/main/mcp/kernel.js');
+  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
+  const { DEFAULT_CAPABILITIES } = await import('../src/shared/types.js');
+  const { runInCallContext, trackInFlight } = await import('../src/main/mcp/call-context.js');
+  const chat = 'aaaaaaaa-1111-4111-8111-111111111111', sessionId = await begin(chat);
+  const proveTurn = (requestId: string, turnId: string) => recordRequestEvidence(chat, [{
+    kind: 'tool_evidence', time: Date.now(), turnId, fiberConversationId: chat,
+    calls: [{ tool: 'session_stop_status', messageId: 'msg-' + requestId, requestId, order: 0, answered: false }]
+  }]);
+  const oldRequest = `page-${chat}-turn-a`;
+  await proveTurn(oldRequest, 'turn-a');
+  expect(liveRequestTurn(sessionId, chat, oldRequest)).toBe('turn-a');
+  await recordChatObservations(chat, [{ kind: 'turn_end', time: Date.now(), turnId: 'turn-a', outcome: 'completed' },
+    { kind: 'turn_start', time: Date.now() + 1, turnId: 'turn-b' }]);
+  await proveTurn('new-request', 'turn-b');
+  expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
+  const server = new McpServer({ name: 'stop-test', version: '1' });
+  const registrar = createRegistrar(server, { roots: [], caps: DEFAULT_CAPABILITIES, readOnly: false, sessionTools: false, agentTools: false, exposedFinishTool: false }, 'core');
+  let invoke!: (args: never) => Promise<import('../src/main/mcp/kernel.js').ToolResult>;
+  registrar.register = (name, _config, handler) => { if (name === 'session_stop_status') invoke = handler; };
+  registerCoreTools(registrar);
+  const check = (requestId: string | null) => {
+    const context = { startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
+      evidence: emptyEvidence(), caller: { sessionId, conversationId: chat, requestId, transportKey: null } };
+    return trackInFlight(context, () => runInCallContext(context, () => invoke({} as never)));
+  };
+  try {
+    expect((await check('new-request')).structuredContent).toEqual({ state: 'running', turnId: 'turn-b', safeToMutate: true, sessionId, conversationId: chat, nativeCancellationConfirmed: false });
+    expect((await check(oldRequest)).structuredContent).toMatchObject({ state: 'unknown', safeToMutate: false });
+    expect((await check(null)).structuredContent).toMatchObject({ state: 'unknown', safeToMutate: false });
+  } finally { await server.close(); }
+});
+
 it('records the unexposed second id in the sole evidenced turn without granting caller proof', async () => {
   const sessionId = await begin();
   const call = await record();

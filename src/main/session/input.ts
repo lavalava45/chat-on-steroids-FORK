@@ -368,6 +368,17 @@ export function afterGoalReleased(entry: InputEntry, session: SessionSummary | n
       finish.goalCompletion.at >= barrier && goalCompletionCurrent(session.conversationId, finish.goalCompletion.revision));
 }
 
+/** A conditional task is not yet competing for delivery. A claim that already
+ * crossed into browser/tool custody is never skipped, even if Goal changes. */
+function competesForDelivery(entry: InputEntry, session: SessionSummary | null): boolean {
+  return entry.state !== 'queued' || afterGoalReleased(entry, session);
+}
+
+async function queueGoalSession(rows: InputEntry[], sessionId: string): Promise<SessionSummary | null> {
+  return rows.some(row => row.sessionId === sessionId && row.state === 'queued' && row.afterGoal)
+    ? getSession(sessionId) : null;
+}
+
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   if (entry.afterGoal && !afterGoalReleased(entry, entry.sessionId ? await getSession(entry.sessionId) : null)) return false;
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
@@ -443,7 +454,8 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
   return serial(async () => {
     const current = ordered(await load());
     if (current.some(row => row.sessionId === sessionId && row.state === 'browser')) return false;
-    const head = current.find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && ['queued', 'tool'].includes(row.state));
+    const session = await queueGoalSession(current, sessionId);
+    const head = current.find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && ['queued', 'tool'].includes(row.state) && competesForDelivery(row, session));
     for (const row of current) {
       // A scheduled run is owned exclusively by the browser route, including
       // when it is still 'auto' and a tool call happens before its page Send.
@@ -491,8 +503,10 @@ export function deliveryProof(row: Readonly<InputEntry>): DeliveryProof {
 const preparable = (row: InputEntry): boolean => row.state === 'queued' ||
   (row.state === 'browser' && row.requiresAuthorization === true && row.sendAuthorizedAt === undefined);
 /** A schedule is appended behind authored work and may not jump its delivery custody. */
-function hasPendingUserInput(rows: InputEntry[], sessionId: string, now = Date.now()): boolean {
+async function hasPendingUserInput(rows: InputEntry[], sessionId: string, now = Date.now()): Promise<boolean> {
+  const session = await queueGoalSession(rows, sessionId);
   return rows.some(row => row.sessionId === sessionId && !row.scheduled && row.purpose !== 'decision' &&
+    competesForDelivery(row, session) &&
     (row.state === 'browser' || row.state === 'tool' || (row.state === 'queued' && row.dueAt <= now)));
 }
 const needsHistory = (row: InputEntry): boolean => row.purpose !== 'decision' && !row.historyRecorded &&
@@ -718,7 +732,7 @@ async function heldUntil(row: InputEntry): Promise<number> {
 async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
   if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
   try {
-    if (row.sessionId && hasPendingUserInput(current, row.sessionId)) return false;
+    if (row.sessionId && await hasPendingUserInput(current, row.sessionId)) return false;
     if (queuedFollowup(row) && !await completedStageBoundary(row, current)) return false;
     if (!await browserInputAllowed(row)) return false;
     const conversationId = await target(row);
@@ -1147,9 +1161,9 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
 export function fileRotationInput(sessionId: string, turnId: string): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
-    if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
     const session = await getSession(sessionId);
     if (!session?.conversationId || session.activeTurnId !== turnId || isChatBlocked(session.conversationId)) return null;
+    if (current.some(row => row.sessionId === sessionId && !terminal(row) && competesForDelivery(row, session))) return null;
     const policy = await sessionInputPolicy(sessionId);
     if (policy.directTurn?.id !== turnId) return null;
     const now = Date.now();
@@ -1176,7 +1190,7 @@ export function fileRotationContinueAfterStop(sessionId: string, turnId: string,
   return serial(async () => {
     const current = await load();
     return withSessionMutationFence(sessionId, async session => {
-      if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
+      if (current.some(row => row.sessionId === sessionId && !terminal(row) && competesForDelivery(row, session))) return null;
       if (session.conversationId !== expectedConversationId || session.activeTurnId || isChatBlocked(expectedConversationId) || !stillOwed()) return null;
       const now = Date.now();
       const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
@@ -1660,8 +1674,10 @@ export function reorderQueuedInputs(sessionId: string, ids: string[], expectedCo
         queue.some(row => !ids.includes(row.id))) return false;
     const positions = new Map(ids.map((id, index) => [id, index]));
     const ticket = queue.find(row => row.silenceBoundary)?.silenceBoundary;
+    const session = await queueGoalSession(queue, sessionId);
+    const firstEligible = ids.find(id => competesForDelivery(queue.find(row => row.id === id)!, session));
     await commit(current.map(row => positions.has(row.id) ? { ...row, queueOrder: positions.get(row.id)!,
-      ...(ticket ? { silenceBoundary: row.id === ids[0] ? ticket : undefined } : {}) } : row));
+      ...(ticket ? { silenceBoundary: row.id === firstEligible ? ticket : undefined } : {}) } : row));
     return true;
   });
 }
@@ -1719,7 +1735,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
     if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
-    if (row.scheduled && row.sessionId && hasPendingUserInput(current, row.sessionId)) {
+    if (row.scheduled && row.sessionId && await hasPendingUserInput(current, row.sessionId)) {
       // Authored work can arrive after this scheduled row was claimed. The claim
       // has no Send authority yet, so release the same UUID and let user work go first.
       await commit(current.map(entry => sameDelivery(row, entry)
@@ -1927,14 +1943,15 @@ export function pendingQueuedPickups(): Promise<Array<{ inputId: string; convers
     // Scheduled runs are ordinary browser deliveries, never silence/Goal pickups.
     const pending = ordered(rows).filter(row => row.sessionId && !row.scheduled && row.purpose !== 'decision' && ['queued', 'browser', 'tool'].includes(row.state));
     for (const sessionId of new Set(pending.map(row => row.sessionId))) {
-      const candidates = pending.filter(row => row.sessionId === sessionId);
+      const session = await getSession(sessionId!);
+      if (!session?.conversationId) continue;
+      const candidates = pending.filter(row => row.sessionId === sessionId && competesForDelivery(row, session));
       const row = candidates.find(row => manualInput(row) && row.silenceBoundary) ?? candidates[0]!;
-      if (!row.sessionId) continue;
+      if (!row?.sessionId) continue;
       if (row.state !== 'queued' || (!queuedFollowup(row) && !manualInput(row)) || row.dueAt > Date.now()) continue;
       // A held send is waiting for the send check, not for a page that failed to pick it up.
       if (heldBySendCheck(row)) continue;
-      const session = await getSession(row.sessionId);
-      if (!session?.conversationId || !queuedAfterTurn(row, session)) continue;
+      if (!queuedAfterTurn(row, session)) continue;
       const probe = row.silenceBoundary ? { ...row, silenceBoundary: { ...row.silenceBoundary, listenUntil: undefined } } : row;
       const sourceTurnId = await eligibleStageEnd(probe);
       if (!sourceTurnId || rows.some(other => other.sessionId === row.sessionId &&
@@ -1967,9 +1984,9 @@ function consumedTurn(row: InputEntry, turnId: string): boolean {
 export function inputBeforeGoal(sessionId: string, sourceTurnId?: string): Promise<'queued' | 'consumed' | null> {
   return serial(async () => {
     const rows = await load();
-    const session = rows.some(row => row.sessionId === sessionId && row.afterGoal) ? await getSession(sessionId) : null;
+    const session = await queueGoalSession(rows, sessionId);
     if (rows.some(row => row.sessionId === sessionId && row.purpose !== 'decision' &&
-      afterGoalReleased(row, session) &&
+      competesForDelivery(row, session) &&
       ['queued', 'browser', 'tool'].includes(row.state))) return 'queued';
     return sourceTurnId && rows.some(row => row.sessionId === sessionId && consumedTurn(row, sourceTurnId)) ? 'consumed' : null;
   });
@@ -1978,11 +1995,11 @@ export function inputBeforeGoal(sessionId: string, sourceTurnId?: string): Promi
 /** A native-only queue head needs the held answer to finish before it can send. */
 export function finishNeedsBrowserInput(sessionId: string): Promise<boolean> {
   return serial(async () => {
-    const head = ordered(await load()).find(row => row.sessionId === sessionId && !row.scheduled && row.purpose !== 'decision' &&
+    const session = await getSession(sessionId);
+    const head = ordered(await load()).find(row => row.sessionId === sessionId && !row.scheduled && row.purpose !== 'decision' && competesForDelivery(row, session) &&
       ['queued', 'browser', 'tool'].includes(row.state));
     if (!head || head.state !== 'queued' || head.dueAt > Date.now() ||
       !(head.mode === 'after-turn' || (head.attachments?.length && head.attachmentDelivery !== 'tool'))) return false;
-    const session = await getSession(sessionId);
     return !!session && queuedAfterTurn(head, session);
   });
 }
@@ -2067,7 +2084,8 @@ export function fileRecoveryInput(sessionId: string, conversationId: string, tur
   return serial(async () => {
     const current = await load();
     // Never overtake authored input, retry an ambiguous send, or reuse a spent source.
-    if (current.some(row => row.sessionId === sessionId && !terminal(row))) return refused('an earlier message of this session is still awaiting delivery');
+    const session = await queueGoalSession(current, sessionId);
+    if (current.some(row => row.sessionId === sessionId && !terminal(row) && competesForDelivery(row, session))) return refused('an earlier message of this session is still awaiting delivery');
     const question = await readLatestUserMessage(sessionId, turnId);
     const [work] = await readRecentEvents(sessionId, 1, { kinds: RECOVERY_WORK_KINDS });
     if (!question?.messageId) return refused('the session has no recorded question to continue');
@@ -2144,7 +2162,7 @@ export function fileSilenceInput(sessionId: string, conversationId: string, turn
     if (current.some(row => row.sessionId === sessionId &&
       (consumedTurn(row, turnId) || (row.silenceBoundary?.turnId === turnId && row.state === 'browser')))) return true;
     if (current.some(row => row.sessionId === sessionId && (row.state === 'browser' || row.state === 'tool'))) return false;
-    const candidates = ordered(current).filter(row => row.sessionId === sessionId && !row.scheduled && row.state === 'queued');
+    const candidates = ordered(current).filter(row => row.sessionId === sessionId && !row.scheduled && row.state === 'queued' && competesForDelivery(row, session));
     const row = candidates.find(row => manualInput(row) && row.offeredAt === undefined && row.dueAt <= Date.now()) ?? candidates.find(queuedFollowup);
     if (!row || !queuedAfterTurn(row, session)) return false;
     if (row.recovery) return true; // Its frozen source and conditional busy deadline belong to the outbox.
@@ -2237,19 +2255,20 @@ export function revokeSilenceInputs(sessionId: string): Promise<void> {
 /** Metadata only. Text is disclosed to one document only after an exclusive durable claim. */
 async function completedStageBoundary(entry: InputEntry, current: InputEntry[]): Promise<string | null> {
   if (!entry.sessionId || !queuedFollowup(entry)) return null;
-  // Match the displayed order. A finish-only/file/delayed head cannot be silently
-  // skipped by a later after-turn row just because that transport is ready first.
+  const session = await queueGoalSession(current, entry.sessionId);
+  // Preserve order among competing tasks. Only an unreleased After Goal condition
+  // removes a queued row from this election; other transport/due-time gates stay.
   const first = ordered(current).find(row => row.sessionId === entry.sessionId && !!row.scheduled === !!entry.scheduled &&
-    queuedFollowup(row) && row.state === 'queued');
+    queuedFollowup(row) && row.state === 'queued' && competesForDelivery(row, session));
   if (first?.id !== entry.id || first.dueAt > Date.now() || !await browserInputAllowed(first)) return null;
   const turnId = await eligibleStageEnd(entry);
   if (!turnId) return null;
   // A deferred ticket still owns this boundary. Later queue rows cannot overtake it.
   if (current.some(row => row !== entry && row.sessionId === entry.sessionId && row.state === 'queued' &&
-      row.silenceBoundary?.turnId === turnId)) return null;
+      row.silenceBoundary?.turnId === turnId && competesForDelivery(row, session))) return null;
   if (current.some(row => row.sessionId === entry.sessionId && (consumedTurn(row, turnId) || row.state === 'tool' || row.state === 'browser'))) return null;
   if (current.some(row => row.sessionId === entry.sessionId && !row.scheduled && !queuedFollowup(row) && row.purpose !== 'decision' &&
-      row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
+      row.dueAt <= Date.now() && competesForDelivery(row, session) && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
 export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
@@ -2265,7 +2284,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
       };
       if (companionOf(current, entry)) { pauseScheduledPickup(); continue; }
       if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) { pauseScheduledPickup(); continue; }
-      if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
+      if (entry.scheduled && entry.sessionId && await hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
       if (queuedFollowup(entry) && !(entry.state === 'browser' && entry.completedTurnId) && !(await completedStageBoundary(entry, current))) { pauseScheduledPickup(); continue; }
       if (!(await browserInputAllowed(entry))) { pauseScheduledPickup(); continue; }
       try {
@@ -2335,14 +2354,18 @@ export function queuedInputOfferBlocker(id: string): Promise<string | null> {
     if (!preparable(entry)) return 'it cannot be prepared for the browser';
     if (entry.dueAt > Date.now()) return 'it is not due yet';
     if (heldBySendCheck(entry)) return `the send check holds it (${entry.sendCheck?.reason ?? 'no answer yet'})`;
-    if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) {
+    if (entry.scheduled && entry.sessionId && await hasPendingUserInput(current, entry.sessionId)) {
+      const session = await queueGoalSession(current, entry.sessionId);
       const earlier = ordered(current).find(row => row.sessionId === entry.sessionId && !row.scheduled && row.purpose !== 'decision' &&
+        competesForDelivery(row, session) &&
         (row.state === 'browser' || row.state === 'tool' || (row.state === 'queued' && row.dueAt <= Date.now())));
       return earlier ? `an earlier user message (${earlier.id}) goes first` : 'an earlier user message goes first';
     }
     if (queuedFollowup(entry) && !await completedStageBoundary(entry, current)) {
+      const session = entry.sessionId ? await queueGoalSession(current, entry.sessionId) : null;
       const first = ordered(current).find(row => row.sessionId === entry.sessionId && !!row.scheduled === !!entry.scheduled &&
-        queuedFollowup(row) && row.state === 'queued');
+        queuedFollowup(row) && row.state === 'queued' && competesForDelivery(row, session));
+      if (!competesForDelivery(entry, session)) return await notAllowedReason(entry);
       if (first && first.id !== entry.id) return `an earlier queued message of this chat (${first.id}) goes first`;
       if (!await browserInputAllowed(entry)) return await notAllowedReason(entry);
       const turnId = await eligibleStageEnd(entry);
@@ -2355,7 +2378,7 @@ export function queuedInputOfferBlocker(id: string): Promise<string | null> {
         }
         return 'the turn it follows has not ended';
       }
-      if (current.some(row => row !== entry && row.sessionId === entry.sessionId && row.state === 'queued' && row.silenceBoundary?.turnId === turnId))
+      if (current.some(row => row !== entry && row.sessionId === entry.sessionId && row.state === 'queued' && row.silenceBoundary?.turnId === turnId && competesForDelivery(row, session)))
         return 'another queued message owns the same turn';
       const other = current.find(row => row.sessionId === entry.sessionId && (consumedTurn(row, turnId) || row.state === 'tool' || row.state === 'browser'));
       if (other) return other.state === 'browser' || other.state === 'tool'
@@ -2377,6 +2400,7 @@ async function notAllowedReason(entry: InputEntry): Promise<string> {
   if (entry.error?.startsWith('Local chat setup failed:')) return 'its local chat setup failed';
   if (entry.delivery === 'tool' || entry.attachmentDelivery === 'tool') return 'it goes out with a tool result, not through the page';
   const session = entry.sessionId ? await getSession(entry.sessionId) : null;
+  if (entry.afterGoal && !afterGoalReleased(entry, session)) return 'it waits for verified Goal completion';
   if (session?.browserRecoveryDismissedAt !== undefined) return 'its chat\'s tab was closed';
   if (entry.silenceBoundary) return 'the turn it continues is no longer the chat\'s open turn';
   if (!session?.conversationId) return 'its chat has no ChatGPT conversation yet';
@@ -2696,7 +2720,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
     if (companionOf(current, entry)) return null;
-    if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) return null;
+    if (entry.scheduled && entry.sessionId && await hasPendingUserInput(current, entry.sessionId)) return null;
     if (await continuedInvalidReason(entry)) return null;
     const completedTurnId = entry.state === 'browser' ? entry.completedTurnId : queuedFollowup(entry)
       ? await completedStageBoundary(entry, current) : manualInput(entry) ? await eligibleStageEnd(entry) : undefined;
@@ -2729,7 +2753,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     // claim. Both authored rows remain intact and share one acceptance receipt.
     const queueHead = session && manualInput(entry) && entry.silenceBoundary && (entry.silenceBoundary.listenUntil ?? 0) <= Date.now() && entry.state === 'queued' &&
       await turnHasMcpCall(session.id, entry.silenceBoundary.conversationId, entry.silenceBoundary.turnId)
-      ? ordered(current).find(row => row.sessionId === entry.sessionId && !row.scheduled && queuedFollowup(row) && row.state === 'queued') : undefined;
+      ? ordered(current).find(row => row.sessionId === entry.sessionId && !row.scheduled && queuedFollowup(row) && row.state === 'queued' && competesForDelivery(row, session)) : undefined;
     let companion = entry.companionInputId ? current.find(row => row.id === entry.companionInputId)
       : queueHead && session && queuedAfterTurn(queueHead, session) && !queueHead.finishOwner && queueHead.purpose !== 'decision' && queueHead.attachmentDelivery !== 'tool' ? queueHead : undefined;
     if (entry.companionInputId && (!companion || companion.state !== 'browser' || companion.owner !== entry.owner || companion.sessionId !== entry.sessionId)) return null;
@@ -2887,10 +2911,9 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
     // One completed Goal cannot release a whole backlog: later tasks need another
     // verified STOP after this authored message was actually sent. Persist the barrier
     // with the same atomic outbox receipt, including across app restart.
-    const queueOrder = ordered(current);
-    const acceptedPosition = queueOrder.findIndex(row => row.id === entry.id);
-    const laterAfterGoal = new Set(acceptedPosition < 0 ? [] : queueOrder.slice(acceptedPosition + 1)
-      .filter(row => row.sessionId === entry.sessionId && row.afterGoal && row.state === 'queued').map(row => row.id));
+    // A real Send starts newer work regardless of its visual queue position.
+    const laterAfterGoal = new Set(current.filter(row => row.sessionId === entry.sessionId &&
+      row.afterGoal && row.state === 'queued' && row.id !== entry.id).map(row => row.id));
     await transition(current, current.map((row) => row === entry ? acknowledged : row.id === entry.companionInputId ? { ...row,
       state: acknowledged.state, error: acknowledged.error, deliveredSessionId: acknowledged.deliveredSessionId,
       messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : laterAfterGoal.has(row.id) ? {
@@ -2944,7 +2967,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const current = await load();
     // A claimed browser send owns this session until its send outcome is known.
     if (current.some((entry) => entry.sessionId === sessionId && entry.state === 'browser')) return batch;
-    const head = ordered(current).find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) &&
+    const head = ordered(current).find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && competesForDelivery(row, session) &&
       ['queued', 'tool'].includes(row.state) && !terminal(toolInputReceipt(row, sessionId, conversationId, startedAt)));
     const delivered: string[] = [];
     let inputTaken = false;

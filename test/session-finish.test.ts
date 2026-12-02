@@ -236,6 +236,42 @@ describe('session finish turn identity', () => {
     await announceSessionFinish(sessionId, 'Repeated finish');
     expect(hooks.followup).toHaveBeenCalledOnce();
   });
+  it('rejects a Goal STOP whose revision changes while the release waits in the session journal queue', async () => {
+    const store = await import('../src/main/session/store.js');
+    const recorder = await import('../src/main/session/recorder.js');
+    const goal = await import('../src/main/goal.js');
+    const { faultGate } = await import('./helpers.js');
+    const chat = hooks.caller.conversationId;
+    await setGoalSwitchNow(chat, 'goal', true);
+    await goal.setGoalObjectiveNow(chat, 'First objective');
+    const revision = goal.goalCompletionRevisionFor(chat);
+    const gate = faultGate();
+    const held = store.withSessionMutationFence(sessionId, () => gate.hold());
+    await gate.entered;
+    const entered = faultGate();
+    const record = recorder.recordProgress;
+    const spy = vi.spyOn(recorder, 'recordProgress').mockImplementation(async (...args) => {
+      if (args[1] === 'finish-release:turn-one') {
+        entered.release();
+        // The real recorder still has to append behind the held session fence.
+      }
+      return record(...args);
+    });
+    const release = releaseSessionFinish(sessionId, 'turn-one', 'end', revision).then(() => 'released', () => 'refused');
+    try {
+      await entered.hold();
+      await goal.setGoalObjectiveNow(chat, 'Second objective');
+      await goal.setGoalObjectiveNow(chat, 'First objective');
+    } finally {
+      gate.release();
+      await held;
+      spy.mockRestore();
+    }
+    expect(await release).toBe('refused');
+    expect((await getSession(sessionId))?.finishTurn?.released).toBe(false);
+    expect(await sessionFinishHeld(sessionId, 'turn-one', chat)).toBe(true);
+    expect((await readRecentEvents(sessionId, 10, { kinds: ['progress'] })).some(row => row.kind === 'progress' && row.progressId === 'finish-release:turn-one')).toBe(false);
+  });
   it('keeps the finish hold and notifies when the Goal helper stops without checking the work', async () => {
     await configureUnverifiedHelperStop(true);
     expect(await announceSessionFinish(sessionId, 'Requested work is complete', Date.now() + 1500)).toContain('HELD:');
@@ -271,6 +307,19 @@ describe('session finish turn identity', () => {
     expect(await announceSessionFinish(sessionId, 'Still complete', Date.now() + 1500)).toContain('HELD:');
     expect(hooks.followup).toHaveBeenCalledOnce();
     expect(notify).toHaveBeenCalledOnce();
+    expect((await getSession(sessionId))?.finishTurn?.released).toBe(false);
+  });
+  it('does not reuse an earlier Goal decision after the objective changes and returns', async () => {
+    await configureUnverifiedHelperStop(true);
+    const { setGoalObjectiveNow } = await import('../src/main/goal.js');
+    const chat = hooks.caller.conversationId;
+    await setGoalObjectiveNow(chat, 'First objective');
+    hooks.followup.mockResolvedValue(null);
+    expect(await announceSessionFinish(sessionId, 'Requested work complete', Date.now() + 1000)).toContain('HELD:');
+    await setGoalObjectiveNow(chat, 'Second objective');
+    await setGoalObjectiveNow(chat, 'First objective');
+    expect(await announceSessionFinish(sessionId, 'Requested work complete', Date.now() + 1000)).toContain('HELD:');
+    expect(hooks.followup).toHaveBeenCalledTimes(2);
     expect((await getSession(sessionId))?.finishTurn?.released).toBe(false);
   });
   it('reports an unrecorded unverified finish result while retaining the hold', async () => {

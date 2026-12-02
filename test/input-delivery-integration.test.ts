@@ -324,6 +324,35 @@ it('holds native after-Goal tasks through ordinary finals, then releases only on
   expect((await input.pendingBrowserInputs()).some(row => row.id === nextId)).toBe(true);
 });
 
+it('delivers a later After Turn while an earlier After Goal still waits for completion', async () => {
+  const conversationId = randomUUID(), turnId = randomUUID();
+  const session = await createSession({ title: 'Mixed queue', conversationId });
+  await goal.setGoalSwitchNow(conversationId, 'goal', true);
+  await post('/events', { conversationId, events: [
+    { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() },
+    { kind: 'user_message', messageId: randomUUID(), text: 'Current objective', time: Date.now() },
+    { kind: 'turn_start', turnId, time: Date.now() }
+  ] });
+  const deferred = randomUUID(), ordinary = randomUUID();
+  const queue = { conversationId, dueAt: Date.now() };
+  expect((await post('/input/queue', { ...queue, id: deferred, text: 'After Goal', delivery: 'after-goal', afterGoal: true })).status).toBe(200);
+  expect((await post('/input/queue', { ...queue, id: ordinary, text: 'After Turn', delivery: 'after-turn' })).status).toBe(200);
+  await post('/events', { conversationId, events: [
+    { kind: 'assistant_message', turnId, messageId: randomUUID(), text: 'One step done', state: 'final', final: true, time: Date.now() + 1 },
+    { kind: 'turn_end', turnId, outcome: 'completed', time: Date.now() + 2 }
+  ] });
+  expect(await input.inputBeforeGoal(session.id, turnId)).toBe('queued');
+  expect((await input.pendingBrowserInputs()).filter(row => row.conversationId === conversationId).map(row => row.id)).toEqual([ordinary]);
+  expect((await input.pendingQueuedPickups()).find(row => row.sessionId === session.id)?.inputId).toBe(ordinary);
+  expect(await input.claimBrowserInput(deferred, 'mixed-page', conversationId, true)).toBeNull();
+  expect(await input.claimBrowserInput(ordinary, 'mixed-page', conversationId, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(ordinary, 'mixed-page', conversationId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(ordinary, 'mixed-page', conversationId, randomUUID())).toBe(true);
+  expect((await input.listInputs()).find(row => row.id === deferred)).toMatchObject({ state: 'queued', afterGoalBarrierAt: expect.any(Number) });
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
+  expect((await input.pendingBrowserInputs()).some(row => row.id === deferred)).toBe(false);
+});
+
 it('keeps the After Goal queue through two durable resume bindings and rejects old frontend STOPs and queue writes', async () => {
   const a = randomUUID(), b = randomUUID(), c = randomUUID();
   const session = await createSession({ title: 'Resume queued goals', conversationId: a });

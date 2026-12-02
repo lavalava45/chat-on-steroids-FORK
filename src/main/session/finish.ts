@@ -25,7 +25,7 @@ export function getSessionFinishDraft(sessionId: string, turnId: string | null |
 }
 const finishCalls = new Map<string, number>();
 /** Pending after-Goal messages must not preempt the Goal decision that releases them. */
-const dueUserInstruction: typeof afterGoalReleased = (entry, session) => afterGoalReleased(entry, session);
+const dueUserInstruction: typeof afterGoalReleased = (entry, session) => entry.state !== 'queued' || afterGoalReleased(entry, session);
 const releaseListeners = new Set<() => void>();
 export function sessionFinishDeadline(startedAt: number): number {
   return startedAt + 25_000;
@@ -59,7 +59,8 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
   const completionRevision = goalCompletionRevisionFor(session.conversationId);
   const settingsCurrent = () => getConfig() === configuration &&
     automaticFinishEnabled(session.conversationId!) === automatic &&
-    goalDrivingMode(session.conversationId!) === mode && goalObjectiveFor(session.conversationId!) === objective;
+    goalDrivingMode(session.conversationId!) === mode && goalObjectiveFor(session.conversationId!) === objective &&
+    (mode !== 'goal' || goalCompletionRevisionFor(session.conversationId!) === completionRevision);
   const existing = running.get(key);
   if (existing) {
     const finish = (await getSession(sessionId))?.finishTurn;
@@ -116,13 +117,13 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
     // authored context; tool-only work cannot change the provider's next decision input.
     const appInput = inputs.filter(entry => entry.sessionId === sessionId && entry.purpose !== 'decision' && !entry.finishOwner &&
       ['tool', 'sent'].includes(entry.state)).slice(-5).map(entry => ({ id: entry.id, text: entry.text }));
-    const inputRevision = createHash('sha256').update(JSON.stringify({ mode, objective, appInput })).digest('hex');
+    const inputRevision = createHash('sha256').update(JSON.stringify({ mode, objective, appInput, ...(mode === 'goal' ? { completionRevision } : {}) })).digest('hex');
     if (authority.decisionRevision && authority.workSeq <= authority.decisionSeq && authority.decisionInputRevision === inputRevision) {
       return `${result} No new work has been recorded since the previous Goal decision; no follow-up was repeated.`;
     }
     const context = await conversationMessages(sessionId, appInput.map(entry => entry.text), generated);
     if (!(await stillCurrent())) return 'The turn or settings changed; the Goal check was discarded.';
-    const revision = createHash('sha256').update(JSON.stringify({ mode, objective, context })).digest('hex');
+    const revision = createHash('sha256').update(JSON.stringify({ mode, objective, context, ...(mode === 'goal' ? { completionRevision } : {}) })).digest('hex');
     const progressId = `finish-goal:${turnId}:${revision}`;
     if (authority.decisionRevision === revision) {
       // A repeated streaming snapshot advanced the source cursor without changing content.
@@ -269,7 +270,8 @@ export async function releaseSessionFinish(sessionId: string, expectedTurnId: st
     ? 'Stop requested. The finish hold was released; ChatGPT has not yet confirmed that generation stopped.'
     : 'Finish hold released. ChatGPT may finish its answer; generation has not been stopped.';
   const receipt = await recordProgress(sessionId, `finish-release:${expectedTurnId}`, message,
-    undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId, ...(goalCompletionRevision ? { goalCompletionRevision } : {}) });
+    undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId, ...(goalCompletionRevision ? { goalCompletionRevision } : {}) },
+    undefined, goalCompletionRevision ? () => goalCompletionCurrent(session.conversationId!, goalCompletionRevision) : undefined);
   if (!receipt) throw new Error('End turn could not be saved; this turn remains held');
   for (const listener of releaseListeners) listener();
 }
@@ -328,7 +330,7 @@ export async function announceSessionFinish(sessionId: string, summary: string, 
   const key = `${sessionId}:${session.activeTurnId}`;
   finishCalls.set(key, (finishCalls.get(key) ?? 0) + 1);
   try {
-    const queued = (await listInputs()).some(entry => entry.sessionId === sessionId && ['queued', 'browser', 'tool'].includes(entry.state));
+    const queued = (await listInputs()).some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, session) && ['queued', 'browser', 'tool'].includes(entry.state));
     const automatic = automaticFinishEnabled(session.conversationId);
     let notice = 'Queued user instructions are ready.';
     if (!queued && automatic) {

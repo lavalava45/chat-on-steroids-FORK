@@ -36,8 +36,14 @@ Five fork-specific failures reproduced before fixing, with focused regressions p
 
 Validation: five fail-first reproductions, all passing after the changes; additional durable-write/rebind and silence-source regression coverage. Typecheck PASS; expanded Vitest run 978/978 tests in 15 files. Full verify and live ChatGPT acceptance not performed; no package replacement.
 
-## Audit next
+## Stabilization — remaining three P1
 
-Remaining static review candidates (not proven live; outside this five-item fix): mixed After Goal/After Turn queue, stale Astra completion revision, stale Stop request authority. Reproduce on the current baseline before changes. Do not delete regression tests to make verify green. Source fixes are not installed until a new package is validated and selected.
+All three candidates reproduced as failing tests on the five-fix baseline, then passed after correction:
+
+- After Goal remains deferred until verified completion, without blocking eligible After Turn, finish, or recovery work. Already claimed deliveries retain exclusive custody; queue order is preserved among competing tasks. A confirmed Send advances all remaining After Goal barriers, including tasks earlier in the displayed order.
+- Astra Goal decisions and deduplication carry the completion revision, including objective changes A → B → A. Goal release authority is checked inside the serialized session journal admission, before the append; a stale revision waiting for that admission cannot release the hold. This is not a cross-store atomic disk transaction.
+- Stop status requires exact live request/turn evidence even when an active turn is already recorded. The evidence is checked again after reading controls; missing or obsolete identity returns unknown, not mutation authority. The evidence wait remains bounded.
+
+Additional focused regressions cover Astra with only an After Goal task waiting, and revision-aware deduplication. Validation: typecheck PASS; expanded Vitest run 1091/1091 tests in 20 files, including the preceding five fixes. Full verify and live ChatGPT acceptance remain separate gates. Source fixes are not installed until a new package is validated and selected.
 
 Active PRs: [tracker](docs/upstream-contributions-tracker.md). Current and rollback packages: [build map](docs/BUILD-MAP.md).

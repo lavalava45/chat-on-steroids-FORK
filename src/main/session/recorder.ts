@@ -3363,7 +3363,8 @@ export async function recordProgress(
   anchor?: { seq: number; time: number },
   turnId?: string | null,
   finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number; goalCompletionRevision?: string },
-  reason?: 'helper_stop_unverified'
+  reason?: 'helper_stop_unverified',
+  goalReleaseCurrent?: () => boolean
 ): Promise<{ seq: number; time: number } | null> {
   if (!recordingEnabled() || !progressId) return null;
   const time = anchor?.time ?? Date.now();
@@ -3381,7 +3382,7 @@ export async function recordProgress(
     ...(anchor ? { origin: anchor.seq } : {}),
     ...(turnId ? { turnId } : {}),
     message: await storeText(sessionId, text, 4000)
-  }).catch(() => null);
+  }, goalReleaseCurrent).catch(() => null);
   if (!event) return null;
   notifyChanged(sessionId);
   return anchor ?? { seq: event.seq, time };

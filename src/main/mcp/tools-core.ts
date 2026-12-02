@@ -1228,21 +1228,26 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
       !caller.sessionId ? 'session_unproven' : 'conversation_unproven');
     try {
       const { sessionId, conversationId, requestId } = caller;
+      if (!requestId) return unknown('caller_identity_unproven', 'request_id_unproven');
       let before = await getSession(sessionId);
-      let delayedTurn: string | null = null;
-      if (requestId && before?.conversationId === conversationId && !before.activeTurnId &&
-          before.endedAt == null && before.browserRecoveryDismissedAt === undefined) {
-        delayedTurn = await waitForStopStatusTurn(() => liveRequestTurn(sessionId, conversationId, requestId));
-        if (!delayedTurn) return unknown('exact_active_turn_unproven', 'turn_not_recorded');
-        before = await getSession(sessionId);
-        if (before?.activeTurnId !== delayedTurn) return unknown('turn_changed_or_not_live', 'turn_changed');
-      }
+      if (!before || before.conversationId !== conversationId || before.endedAt != null ||
+          before.browserRecoveryDismissedAt !== undefined)
+        return unknown('exact_active_turn_unproven', 'session_not_live');
+      const initialTurn = before.activeTurnId;
+      // Even when the recorder already has an active turn, it may belong to a
+      // NEWER request. An exact request/turn join is required in both paths.
+      const requestTurn = await waitForStopStatusTurn(() => liveRequestTurn(sessionId, conversationId, requestId));
+      if (!requestTurn) return unknown('exact_active_turn_unproven', 'request_turn_unproven');
+      before = await getSession(sessionId);
+      if (initialTurn && initialTurn !== requestTurn)
+        return unknown('turn_changed_or_not_live', 'request_turn_changed');
       if (!before || before.conversationId !== caller.conversationId || !before.activeTurnId)
         return unknown('exact_active_turn_unproven', !before ? 'session_missing' :
           before.conversationId !== caller.conversationId ? 'conversation_mismatch_before' : 'turn_not_recorded');
+      if (before.activeTurnId !== requestTurn) return unknown('turn_changed_or_not_live', 'request_turn_changed');
       const controls = await sessionControlsFor(caller.sessionId);
       const after = await getSession(caller.sessionId);
-      if (delayedTurn && requestId && liveRequestTurn(sessionId, conversationId, requestId) !== delayedTurn)
+      if (liveRequestTurn(sessionId, conversationId, requestId) !== requestTurn)
         return unknown('turn_changed_or_not_live', 'request_turn_changed');
       const verdict = decideExactStopStatus({ conversationId: caller.conversationId, before, after, controls,
         hostStopRequested: hostStopRequestedFor(caller.sessionId, before.activeTurnId) });

@@ -1411,7 +1411,7 @@ export async function refuseAutomaticCompactionNow(id: string, conversationId: s
  * server both feed this store and their clocks are the same clock, but events can
  * arrive out of order when the browser batches its observations.
  */
-export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<SessionEvent> {
+export function appendEvent(sessionId: string, event: NewSessionEvent, goalReleaseCurrent?: () => boolean): Promise<SessionEvent> {
   return ensureOpen(sessionId).then((entry) => {
     // Sequence assignment, durable append and projection update are one serial operation.
     // The previous implementation incremented nextSeq and mutated the summary *before* the
@@ -1440,7 +1440,8 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
           (admitted.finishControl.state !== 'released' || admitted.source !== 'app' ||
             entry.summary.conversationId !== admitted.finishControl.conversationId ||
             entry.summary.activeTurnId !== admitted.turnId || entry.summary.finishTurn?.turnId !== admitted.turnId ||
-            entry.summary.finishTurn?.released)) throw new Error('Goal finish authority changed before its durable release');
+            entry.summary.finishTurn?.released || goalReleaseCurrent?.() !== true))
+        throw new Error('Goal finish authority changed before its durable release');
       const full = { ...admitted, seq: entry.nextSeq } as SessionEvent;
       const line = `${JSON.stringify(full)}\n`;
       if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
