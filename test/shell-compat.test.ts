@@ -962,6 +962,38 @@ it.each([false, true])('captures live shell request metadata and public activity
   (f.win as any).__CLF_CONTENT_RECORDER__.stop();
 });
 
+it.each(['unique', 'conflict', 'candidate-limit', 'slot-limit'] as const)('keeps shell request ownership exact past a large memo cache (%s)', async scenario => {
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  const noise = Array.from({ length: 3 }, () => Array.from({ length: 1024 }, (_, index) =>
+    index % 2 === 0 ? index : { irrelevant: index }));
+  const competitor = { ...snapshot, renderedConversation: {
+    ...snapshot.renderedConversation, mapping: { ...snapshot.renderedConversation.mapping }
+  } };
+  const candidates = Array.from({ length: 1024 }, () => ({
+    renderedConversation: snapshot.renderedConversation, renderedTurns: [{ id: OTHER, turn: {} }]
+  }));
+  owner.updateQueue.memoCache.data = [scenario === 'unique' ? [] : [snapshot], ...noise, ...(scenario === 'candidate-limit'
+    ? [candidates, candidates.map(value => ({ ...value }))]
+    : [[scenario === 'conflict' ? competitor : snapshot]])];
+  if (scenario === 'slot-limit') {
+    const fullCache = { memoCache: { data: Array.from({ length: 32 }, () => noise[0]) } };
+    for (let index = 0; index < 4; index++) {
+      owner.return = { memoizedProps: { conversationId: THREAD }, updateQueue: fullCache, return: owner.return };
+    }
+  }
+
+  const reply = await f.ask('clf-fiber-ask', true);
+  const trace = reply.shellRequestTraces[0];
+  if (scenario === 'unique') {
+    expect(reply.turns[0].requests).toContainEqual(expect.objectContaining({ requestId: OTHER }));
+    expect(trace).toMatchObject({ result: 'ok', live: 'found', mapping: 'live' });
+  } else {
+    expect(reply.turns[0].requests).toEqual([]);
+    expect(trace).toMatchObject({ result: 'live-mapping-rejected',
+      live: scenario === 'conflict' ? 'multiple-mappings' : 'inspection-budget' });
+  }
+});
+
 // React keeps the host's original Fiber pointer across commits. The current root
 // and child lists are the published tree; memo bailouts can keep old return links.
 function bufferedShell(f: ReturnType<typeof fixture>, sharedChild = false) {

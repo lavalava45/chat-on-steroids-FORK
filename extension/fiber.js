@@ -1928,36 +1928,53 @@
     const value = (object, key) => object && typeof object === 'object'
       ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
     let conflict = false;
+    let exhausted = false;
+    let remainingCandidates = 2048;
     const inspect = candidate => {
       if (!candidate || typeof candidate !== 'object' || inspected.has(candidate)) return;
       inspected.add(candidate);
       const conversation = value(candidate, 'renderedConversation'), turns = value(candidate, 'renderedTurns');
       const mapping = value(conversation, 'mapping');
-      if (!mapping || !Array.isArray(turns) || turns.length > 4096 ||
-          turns.filter(turn => turn?.id === entry.id && turn.turn === entry.turn).length !== 1) return;
+      if (!mapping || !Array.isArray(turns) || turns.length > 4096) return;
+      if (remainingCandidates-- <= 0) {
+        exhausted = true;
+        return;
+      }
+      if (turns.filter(turn => turn?.id === entry.id && turn.turn === entry.turn).length !== 1) return;
       const node = value(mapping, userId), message = value(node, 'message');
       if (value(node, 'id') !== userId || value(message, 'id') !== userId || message.author?.role !== 'user') return;
       const prior = snapshots.get(mapping);
       if (prior && prior.renderedConversation.current_node !== conversation.current_node) conflict = true;
       snapshots.set(mapping, candidate);
     };
-    let remaining = 2048;
-    for (let at = fiber, up = 0; at && up < MAX_CLIMB && remaining > 0; up++, at = at.return) {
+    // Compiler caches contain mostly dependencies and intermediate values. Bound their
+    // cheap traversal separately from actual snapshots, whose turn lists cost more to
+    // validate. Keep looking for conflicts even after the first exact snapshot.
+    let remainingHooks = 2048;
+    let remainingMemoSlots = 131_072;
+    scan: for (let at = fiber, up = 0; at && up < MAX_CLIMB; up++, at = at.return) {
       if (at.memoizedProps?.conversationId !== entry.conversationId) continue;
-      for (let hook = at.memoizedState; hook && remaining-- > 0; hook = hook.next) {
+      for (let hook = at.memoizedState; hook; hook = hook.next) {
+        if (remainingHooks-- <= 0) { exhausted = true; break scan; }
         const state = value(hook, 'memoizedState');
-        inspect(state); if (Array.isArray(state)) inspect(state[0]);
+        inspect(state);
+        if (!exhausted && Array.isArray(state)) inspect(state[0]);
+        if (exhausted) break scan;
       }
       const data = at.updateQueue?.memoCache?.data;
       if (!Array.isArray(data) || data.length > 32) continue;
       for (const row of data) {
         if (!Array.isArray(row) || row.length > 1024) continue;
-        for (const item of row) { if (--remaining < 0) break; inspect(item); }
+        for (const item of row) {
+          if (remainingMemoSlots-- <= 0) { exhausted = true; break scan; }
+          inspect(item);
+          if (exhausted) break scan;
+        }
       }
     }
     if (trace) trace.live = conflict ? 'conflicting-current-node' : snapshots.size > 1 ? 'multiple-mappings' :
-      remaining <= 0 ? 'inspection-budget' : snapshots.size === 1 ? 'found' : 'absent';
-    return conflict || snapshots.size > 1 || remaining <= 0 ? false : snapshots.values().next().value || null;
+      exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' : 'absent';
+    return conflict || snapshots.size > 1 || exhausted ? false : snapshots.values().next().value || null;
   }
   /** The renderer publishes its chosen current_node together with the very same
    * turn object. Follow parent links back to that turn's actual user, never pick
