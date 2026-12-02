@@ -2155,6 +2155,9 @@ function parseObservations(input: unknown): ChatObservation[] {
         if (/^(?:wfr_[a-zA-Z0-9_-]{1,96}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(requestId) && /^[A-Za-z0-9_./:>*[\]-]{1,200}$/.test(path)) traces.push({ requestId, path });
       }
       observation.traces = traces;
+      const shell = item['shellRequestTrace'];
+      if (typeof shell === 'string' && /^pageTurn=[a-z0-9_-]{1,80} result=[a-z-]{1,65} live=[a-z-]{1,65} mapping=(?:not-checked|absent|live|cache) selected=(?:-1|\d{1,4}) currentPath=(?:-1|\d{1,4}) pathResult=[a-z-]{1,65} requests=\d{1,4}$/i.test(shell))
+        observation.shellRequestTrace = shell;
       const scan = item['fiberScan'];
       if (typeof scan === 'string' && /^(?:route-mismatch|route-changed|helper-unavailable|helper-replied|presentation-only|readable|empty) generating=[01] startedGenerating=[01] turns=(?:none|\d{1,4}) ownedPageTurn=[01] activeLocalTurnId=[a-z0-9_-]{1,80} activeTurnIndex=(?:-1|\d{1,4})$/i.test(scan))
         observation.fiberScan = scan;
@@ -4430,6 +4433,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     for (const item of parsed) {
       if (item.kind === 'request_trace' && item.fiberScan)
         traceStopRequest(id, '-', `fiber-scan/${item.fiberScan.split(' ', 1)[0]}`, item.fiberScan);
+      if (item.kind === 'request_trace' && item.shellRequestTrace) {
+        const trace = item.shellRequestTrace;
+        traceStopRequest(id, '-', `shell-request/${trace.slice('pageTurn='.length, trace.indexOf(' '))}`, trace);
+      }
     }
     const observations = parsed.filter(item => item.kind !== 'app_sightings' && item.kind !== 'request_trace');
     if (!observations.length && parsed.length) return json(res, 200, { ok: true, stored: 0 }, origin);

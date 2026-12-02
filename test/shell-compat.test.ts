@@ -89,12 +89,12 @@ function fixture() {
   doc.addEventListener('keydown', event => { if (event.key === 'Escape') doc.querySelector('[data-model-picker-view]')?.remove(); });
   win.eval(fiberSource); win.eval(domSource);
   let serial = 0;
-  const ask = (source = 'clf-fiber-ask') => new Promise<any>((resolve, reject) => {
+  const ask = (source = 'clf-fiber-ask', traceShellRequests = false) => new Promise<any>((resolve, reject) => {
     const nonce = `shell-${++serial}`, expected = source.replace('-ask', '-reply');
     const timer = setTimeout(() => { win.removeEventListener('message', receive as any); reject(new Error('Missing helper reply')); }, 2500);
     const receive = (event: MessageEvent) => { if (event.data?.source !== expected || event.data.nonce !== nonce) return;
       clearTimeout(timer); win.removeEventListener('message', receive as any); resolve(event.data); };
-    win.addEventListener('message', receive as any); win.postMessage({ source, nonce }, win.location.origin);
+    win.addEventListener('message', receive as any); win.postMessage({ source, nonce, traceShellRequests }, win.location.origin);
   });
   return { api: (win as any).CLF_DOM, doc, win, entry, row, top, props, versions, selections, trigger, actions, queries, ask, chain };
 }
@@ -892,7 +892,16 @@ it('reads request metadata only for the mounted shell message ids in the exact n
     [CALL]: { id: CALL, message },
     [OTHER]: { id: OTHER, message: { ...message, id: OTHER, metadata: { request_id: 'wfr_UNSELECTED' } } }
   } } } });
-  const turn = (await f.ask()).turns[0];
+  const ordinary = await f.ask();
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = ordinary.turns[0];
+  expect(ordinary.shellRequestTraces).toBeUndefined();
+  expect(traced.turns).toEqual(ordinary.turns);
+  expect(traced.shellRequestTraces).toEqual([expect.objectContaining({
+    result: 'ok', live: 'absent', mapping: 'cache', selected: f.entry.turn.messageIds.length, currentPath: 0,
+    pathResult: 'no-live-mapping', requests: 1
+  })]);
+  expect(JSON.stringify(traced.shellRequestTraces)).not.toContain('NEVER_COPY');
   expect(turn.requests).toEqual([{ requestId: OTHER, messageId: CALL, createTime: 1700000000 }]);
   expect(turn.calls[0]).toMatchObject({ messageId: CALL, requestId: OTHER, answered: false });
   expect(JSON.stringify(turn)).not.toContain('NEVER_COPY');
@@ -1096,8 +1105,12 @@ it.each(['foreign-owner', 'missing-user', 'wrong-user', 'two-mappings', 'getter'
   } } } }, next: null };
   if (kind === 'getter') Object.defineProperty(mapping, USER, { get() { throw Error('not a published value'); } });
   if (kind === 'duplicate-selected-id') f.entry.turn.messageIds.push(CALL);
-  const turn = (await f.ask()).turns[0];
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = traced.turns[0];
   expect(turn).toBeDefined(); expect(turn.requests).toEqual([]); expect(turn.activities).toEqual([]);
+  if (kind === 'two-mappings') expect(traced.shellRequestTraces).toEqual([
+    expect.objectContaining({ result: 'live-mapping-rejected', live: 'multiple-mappings', requests: 0 })
+  ]);
 });
 
 it.each(['final', 'preamble', 'tools-only'])('places recorded shell tools after their user and beside the exact native response (%s)', async state => {
@@ -1185,8 +1198,12 @@ it('uses the same exact call before and after history hydration and refuses a co
   const after = (await f.ask()).turns[0];
   expect(after.calls).toEqual(before.calls); expect(after.activities).toEqual(before.activities);
   cached.message.metadata.request_id = 'wfr_conflicting_history';
-  const disputed = (await f.ask()).turns[0];
+  const traced = await f.ask('clf-fiber-ask', true);
+  const disputed = traced.turns[0];
   expect(disputed.requests).toEqual([]); expect(disputed.calls[0].requestId).toBeNull();
+  expect(traced.shellRequestTraces).toEqual([expect.objectContaining({
+    result: 'live-cache-request-id-mismatch', live: 'found', mapping: 'live', requests: 0
+  })]);
   expect(mapping[CALL].message.metadata.request_id).toBe(OTHER);
 });
 
@@ -1239,9 +1256,13 @@ it.each(['unselected-source', 'wrong-tool', 'wrong-server', 'wrong-role', 'confl
   if (scenario === 'wrong-role') mapping[CALL].message.author.role = 'user';
   if (scenario === 'conflicting-request') mapping[resultId].message.metadata.request_id = 'wfr_conflicting_result';
   if (scenario === 'duplicate-source') f.entry.turn.items[1].items.push({ ...step, callId: OTHER });
-  const turn = (await f.ask()).turns[0];
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = traced.turns[0];
   expect(turn.calls.every((call: any) => call.requestId === null)).toBe(true);
   expect(turn.requests.some((request: any) => request.requestId === OTHER)).toBe(false);
+  if (scenario === 'conflicting-request') expect(traced.shellRequestTraces).toEqual([
+    expect.objectContaining({ result: 'invocation-result-request-id-mismatch', mapping: 'cache', requests: 0 })
+  ]);
 });
 it.each(['duplicate-cache', 'conflicting-conversation', 'duplicate-id', 'unavailable-cache'])('keeps the transcript without ambiguous optional request metadata (%s)', async kind => {
   const f = fixture();
@@ -1253,8 +1274,12 @@ it.each(['duplicate-cache', 'conflicting-conversation', 'duplicate-id', 'unavail
   if (kind === 'conflicting-conversation') query.state.data.conversation_id = OTHER;
   if (kind === 'duplicate-id') f.entry.turn.messageIds.push(CALL);
   if (kind === 'unavailable-cache') f.top.memoizedProps.client.getQueryCache = () => { throw new Error('retired'); };
-  const turn = (await f.ask()).turns[0];
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = traced.turns[0];
   expect(turn.requests).toEqual([]); expect(turn.messages).toHaveLength(2); expect(turn.endMessageId).toBeNull();
+  if (kind === 'unavailable-cache') expect(traced.shellRequestTraces).toEqual([
+    expect.objectContaining({ result: 'no-mapping', live: 'absent', mapping: 'absent', requests: 0 })
+  ]);
 });
 it('recognizes the shell recipient spelling without admitting similarly named connectors', async () => {
   const f = fixture(), step = f.entry.turn.items[1].items[1];

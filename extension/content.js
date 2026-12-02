@@ -3944,6 +3944,7 @@
   const stopTurnTraces = new Map();
   let stopTurnTraceSelector = '';
   const lastFiberScanTraces = new Map();
+  const lastShellRequestTraces = new Map();
   const sightingsReported = new Set();
   /** Exact request ids the app has ACKed as owned by a concrete conversation. */
   const requestOwnersConfirmed = new Map();
@@ -4544,6 +4545,8 @@
   function askFiber() {
     if (fiberAsking) return fiberAsking;
     const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const traceShellRequests = Boolean(conversationId &&
+      (stopTurnTraceSelector === '1' || stopTurnTraceSelector === conversationId));
     fiberAsking = new Promise((resolve) => {
       let done = false;
       const finish = (rows) => {
@@ -4570,7 +4573,9 @@
             if (turn) turns.push(turn);
           }
         }
-        if (!Array.isArray(data.rows)) return finish({ rows: new Map(), turns, scanToken: data.scanToken });
+        const shellRequestTraces = traceShellRequests && Array.isArray(data.shellRequestTraces)
+          ? data.shellRequestTraces.slice(-16) : [];
+        if (!Array.isArray(data.rows)) return finish({ rows: new Map(), turns, scanToken: data.scanToken, shellRequestTraces });
         const rows = new Map();
         for (const raw of data.rows.slice(0, FIBER_MAX_ROWS)) {
           const row = readDescriptor(raw);
@@ -4580,12 +4585,13 @@
           else rows.set(row.index, row);
         }
         for (const [index, row] of rows) if (row === null) rows.delete(index);
-        finish({ rows, turns, scanToken: data.scanToken });
+        finish({ rows, turns, scanToken: data.scanToken, shellRequestTraces });
       };
       window.addEventListener('message', onMessage);
       setTimeout(() => finish(null), FIBER_TIMEOUT_MS);
       try {
-        window.postMessage({ source: FIBER_ASK, nonce, apps: CLF_DOM.connectorNames(), appIds: CLF_DOM.connectorApps() }, location.origin);
+        window.postMessage({ source: FIBER_ASK, nonce, apps: CLF_DOM.connectorNames(), appIds: CLF_DOM.connectorApps(),
+          ...(traceShellRequests ? { traceShellRequests: true } : {}) }, location.origin);
       } catch {
         finish(null);
       }
@@ -4843,6 +4849,18 @@
     if (askedConversation && CLF_DOM.conversationId() !== askedConversation) {
       traceScan('route-changed', answer);
       return false;
+    }
+    for (const trace of answer.shellRequestTraces) {
+      if (!trace || typeof trace.turnId !== 'string' || !/^[a-z0-9_-]{1,80}$/i.test(trace.turnId) ||
+          ![trace.result, trace.live, trace.mapping, trace.pathResult].every(value => typeof value === 'string' && /^[a-z-]{1,65}$/.test(value)) ||
+          ![trace.selected, trace.currentPath, trace.requests].every(value => Number.isInteger(value) && value >= -1 && value <= 9999)) continue;
+      const shellRequestTrace = `pageTurn=${trace.turnId} result=${trace.result} live=${trace.live} mapping=${trace.mapping} ` +
+        `selected=${trace.selected} currentPath=${trace.currentPath} pathResult=${trace.pathResult} requests=${trace.requests}`;
+      const key = `${askedConversation}/${askedEpoch}/${trace.turnId}`;
+      if (lastShellRequestTraces.get(key) === shellRequestTrace) continue;
+      lastShellRequestTraces.set(key, shellRequestTrace);
+      if (lastShellRequestTraces.size > 64) lastShellRequestTraces.delete(lastShellRequestTraces.keys().next().value);
+      emit({ kind: 'request_trace', shellRequestTrace });
     }
     const concreteConversation = (value) =>
       typeof value === 'string' && /^[0-9a-f-]{8,64}$/i.test(value) ? value : null;

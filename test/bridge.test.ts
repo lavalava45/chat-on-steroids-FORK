@@ -20867,19 +20867,23 @@ describe('connector identity through the bridge', () => {
     expect(await findSessionByConversation(conversationId)).toBeNull();
   });
 
-  it('logs opted-in empty Fiber scans without creating a transcript', async () => {
+  it('logs opted-in Fiber scan and shell metadata diagnostics without creating a transcript', async () => {
     await pair();
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000c1d4';
     const logger = await import('../src/main/logger.js');
     const info = vi.spyOn(logger, 'logInfo');
     const scan = 'empty generating=0 startedGenerating=0 turns=0 ownedPageTurn=0 activeLocalTurnId=none activeTurnIndex=-1';
+    const shell = 'pageTurn=test-turn result=no-mapping live=absent mapping=absent selected=3 currentPath=-1 pathResult=not-checked requests=0';
     vi.stubEnv('COS_TRACE_STOP_TURN', conversationId);
     try {
       const reply = await request('POST', '/events', { body: { conversationId,
-        events: [{ kind: 'request_trace', fiberScan: scan }, { kind: 'request_trace', fiberScan: 'invalid' }] } });
+        events: [{ kind: 'request_trace', fiberScan: scan, shellRequestTrace: shell },
+          { kind: 'request_trace', fiberScan: 'invalid', shellRequestTrace: 'invalid' }] } });
       expect(reply.body).toMatchObject({ ok: true, stored: 0 });
       expect(info.mock.calls.map(([line]) => line).filter(line => line.includes('fiber-scan/')))
         .toEqual([`stop-turn trace - chat=${conversationId} fiber-scan/empty: ${scan}`]);
+      expect(info.mock.calls.map(([line]) => line).filter(line => line.includes('shell-request/')))
+        .toEqual([`stop-turn trace - chat=${conversationId} shell-request/test-turn: ${shell}`]);
       expect(await findSessionByConversation(conversationId)).toBeNull();
     } finally {
       vi.unstubAllEnvs();

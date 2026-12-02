@@ -1916,10 +1916,13 @@
    * query (144961 / QH.C). Read published React values, never invoke store actions
    * or enumerate cached branches. The mounted owner and exact user id fence this
    * optional source before any message metadata can leave the helper. */
-  function shellLiveMapping(fiber, entry) {
+  function shellLiveMapping(fiber, entry, trace) {
     const user = entry.turn.items.find(item => item?.type === 'user-message');
     const userId = str(user?.messageId) || str(user?.serverMessageId);
-    if (!userId) return null;
+    if (!userId) {
+      if (trace) trace.live = 'no-user-id';
+      return null;
+    }
     const snapshots = new Map();
     const inspected = new WeakSet();
     const value = (object, key) => object && typeof object === 'object'
@@ -1952,51 +1955,72 @@
         for (const item of row) { if (--remaining < 0) break; inspect(item); }
       }
     }
+    if (trace) trace.live = conflict ? 'conflicting-current-node' : snapshots.size > 1 ? 'multiple-mappings' :
+      remaining <= 0 ? 'inspection-budget' : snapshots.size === 1 ? 'found' : 'absent';
     return conflict || snapshots.size > 1 || remaining <= 0 ? false : snapshots.values().next().value || null;
   }
   /** The renderer publishes its chosen current_node together with the very same
    * turn object. Follow parent links back to that turn's actual user, never pick
    * a child or import another branch. Untyped early messages contribute ids only. */
-  function shellCurrentPath(snapshot, entry) {
-    if (snapshot?.renderedTurns.at(-1)?.turn !== entry.turn) return [];
+  function shellCurrentPath(snapshot, entry, trace) {
+    const reject = reason => {
+      if (trace) trace.pathResult = reason;
+      return [];
+    };
+    if (snapshot?.renderedTurns.at(-1)?.turn !== entry.turn) return reject(snapshot ? 'not-latest' : 'no-live-mapping');
     const mapping = snapshot.renderedConversation.mapping, ids = [], seen = new Set();
     let id = snapshot.renderedConversation.current_node;
     for (let at = 0; at < MAX_ROWS && typeof id === 'string' && id.length <= MAX_TEXT && !seen.has(id); at++) {
       const node = Object.getOwnPropertyDescriptor(mapping, id)?.value, message = node?.message;
-      if (node?.id !== id || message?.id !== id) return [];
+      if (node?.id !== id || message?.id !== id) return reject('node-mismatch');
       seen.add(id); ids.push(id);
       if (message.author?.role === 'user') {
         const user = entry.turn.items.find(item => item?.type === 'user-message');
-        return id === (user?.messageId || user?.serverMessageId) && entry.turn.messageIds.every(value => seen.has(value))
-          ? ids.reverse() : [];
+        if (id !== (user?.messageId || user?.serverMessageId)) return reject('wrong-opening-user');
+        if (!entry.turn.messageIds.every(value => seen.has(value))) return reject('selected-off-path');
+        if (trace) trace.pathResult = 'ok';
+        return ids.reverse();
       }
       id = node.parent;
     }
-    return [];
+    return reject('no-opening-user');
   }
   /** #318 identified the history cache. Both sources project only explicitly named
    * messages. Typed public items own presentation; cache text cannot supply a final. */
-  function shellRequestMetadata(fiber, queries, shell, conversation, sightings = []) {
-    if (conversation.conflict) return [];
+  function shellRequestMetadata(fiber, queries, shell, conversation, sightings = [], trace) {
+    const reject = reason => {
+      if (trace) trace.result = reason;
+      return [];
+    };
     const entry = shell.entry;
     const ids = entry.turn.messageIds;
-    if (!Array.isArray(ids) || ids.length > MAX_ROWS || new Set(ids).size !== ids.length) return [];
+    if (trace && Array.isArray(ids)) trace.selected = Math.min(ids.length, 9999);
+    if (conversation.conflict) return reject('conversation-conflict');
+    if (!Array.isArray(ids)) return reject('selected-not-array');
+    if (ids.length > MAX_ROWS) return reject('selected-over-limit');
+    if (new Set(ids).size !== ids.length) return reject('duplicate-selected-id');
     let live;
-    try { live = shellLiveMapping(fiber, entry); } catch { return []; }
-    if (live === false) return [];
+    try { live = shellLiveMapping(fiber, entry, trace); } catch {
+      if (trace) trace.live = 'exception';
+      return reject('live-mapping-exception');
+    }
+    if (live === false) return reject('live-mapping-rejected');
     // A freshly submitted shell exchange can still carry only its provisional
     // local-chatgpt id while the page route already names the real conversation.
     // The mounted live mapping is independently fenced by this exact entry, turn
     // object and user message id, so retain its request metadata during that gap.
     // Cache metadata still requires the concrete server conversation join below.
-    if (!conversation.conversationId && !live) return [];
+    if (!conversation.conversationId && !live) return reject('no-conversation-or-live-mapping');
     const matches = conversation.conversationId ? queries.filter(query => Array.isArray(query?.queryKey) && query.queryKey.length === 2 &&
       query.queryKey[0] === 'chatgpt-conversation' && query.queryKey[1] === conversation.conversationId) : [];
-    if (matches.length > 1) return [];
+    if (matches.length > 1) return reject('multiple-cache-queries');
     const data = matches[0]?.state?.data;
-    if (data?.conversation_id && data.conversation_id !== conversation.conversationId) return [];
-    const mapping = live?.renderedConversation?.mapping || data?.mapping;
-    if (!mapping || typeof mapping !== 'object') return [];
+    if (data?.conversation_id && data.conversation_id !== conversation.conversationId) return reject('cache-conversation-mismatch');
+    const liveMapping = live?.renderedConversation?.mapping;
+    const mapping = liveMapping || data?.mapping;
+    if (trace) trace.mapping = !mapping || typeof mapping !== 'object' ? 'absent' :
+      (liveMapping ? 'live' : 'cache');
+    if (!mapping || typeof mapping !== 'object') return reject('no-mapping');
     const out = [];
     const publicBudget = { remaining: MAX_TURN_TEXT };
     const selected = new Set(ids);
@@ -2033,20 +2057,23 @@
             toolName(path) !== call.tool) continue;
         for (const key of ['request_id', 'working_turn_id', 'turn_exchange_id']) {
           const a = str(invocation.metadata?.[key]), b = str(result.metadata?.[key]);
-          if (a && b && a !== b) return [];
+          if (a && b && a !== b) return reject(`invocation-result-${key.replaceAll('_', '-')}-mismatch`);
         }
         invocationIds.add(call.messageId);
       }
       reference.metadataId = reference.id;
     }
-    for (const id of new Set([...ids, ...invocationIds, ...shellCurrentPath(live, entry)])) {
+    const currentPath = shellCurrentPath(live, entry, trace);
+    if (trace) trace.currentPath = currentPath.length;
+    for (const id of new Set([...ids, ...invocationIds, ...currentPath])) {
       if (typeof id !== 'string' || !id || id.length > MAX_TEXT || !own.call(mapping, id)) continue;
       const node = Object.getOwnPropertyDescriptor(mapping, id)?.value, message = node?.message;
       if (node?.id !== id || message?.id !== id) continue;
       // The stripped entries below carry no app identity; read it here, ids only (sightingsOf).
       for (const sighting of sightingsOf([message])) if (sightings.length < 50 && !sightings.some(prior => prior.requestId === sighting.requestId && prior.appId === sighting.appId)) sightings.push(sighting);
       const request = str(message.metadata?.request_id), cached = data?.mapping?.[id]?.message;
-      if (live && cached?.id === id && request && cached.metadata?.request_id && cached.metadata.request_id !== request) return [];
+      if (live && cached?.id === id && request && cached.metadata?.request_id && cached.metadata.request_id !== request)
+        return reject('live-cache-request-id-mismatch');
       const publicMessage = selected.has(id) && message.author?.role === 'assistant' && !hiddenMessage(message) &&
         message.metadata?.is_visually_hidden_reasoning_group !== true && message.metadata?.summary_type !== 'raw_cot';
       const thought = publicMessage && thoughtMessage(message) && Array.isArray(message.content.thoughts)
@@ -2063,6 +2090,10 @@
     // the result rows of this turn's own request ids anywhere in the mapping; bounded, ids only.
     const turnRequests = new Set();
     for (const entry of out) if (entry.metadata.request_id) turnRequests.add(entry.metadata.request_id);
+    if (trace) {
+      trace.requests = turnRequests.size;
+      trace.result = 'ok';
+    }
     if (turnRequests.size && sightings.length < 50) {
       const known = new Set(sightings.map(sighting => `${sighting.requestId} ${sighting.appId}`));
       let visited = 0;
@@ -2485,7 +2516,7 @@
     return false;
   }
 
-  function turnsOf(scanToken) {
+  function turnsOf(scanToken, shellRequestTraces) {
     const out = [];
     let sections;
     try {
@@ -2570,7 +2601,13 @@
         const queries = shell ? shellQueries(fiber) : [];
         const conversation = shell ? shellConversation(queries, shell.entry.conversationId, conversationEvidenceOf(fiber)) : conversationEvidenceOf(fiber);
         const shellSightings = [];
-        const metadata = shell ? shellRequestMetadata(fiber, queries, shell, conversation, shellSightings) : messages;
+        let shellTrace;
+        if (shell && shellRequestTraces) {
+          shellTrace = { turnId: shell.entry.id, result: 'interrupted', live: 'not-checked', mapping: 'not-checked',
+            selected: -1, currentPath: -1, pathResult: 'not-checked', requests: 0 };
+          shellRequestTraces.push(shellTrace);
+        }
+        const metadata = shell ? shellRequestMetadata(fiber, queries, shell, conversation, shellSightings, shellTrace) : messages;
         const requests = requestIdsOf(metadata);
         if (shell) for (const call of calls) {
           const invocation = metadata.find(message => message.id === call.messageId);
@@ -2784,7 +2821,7 @@
    * agree on which descriptor belongs to which row without relying on both querying the
    * DOM at the same instant — React can re-render between the two.
    */
-  function scan(nonce) {
+  function scan(nonce, traceShellRequests) {
     // The existing scan also refreshes mounted-picker evidence; no new poll timer.
     try { pickerSnapshot(); } catch { /* An unknown picker cannot affect recording. */ }
     try { temporaryModeSnapshot(); } catch { /* Unknown mode leaves no stamp, never a false one. */ }
@@ -2794,6 +2831,7 @@
     // A stamp from scan N is therefore unusable against descriptors from scan N+1 even when
     // React leaves the old DOM node mounted and both scans happen to use index 0.
     const scanToken = nonce;
+    const shellRequestTraces = traceShellRequests ? [] : undefined;
     const rows = [];
     let turns = [];
     let scanOk = true;
@@ -2827,12 +2865,12 @@
     }
     // Row stamps must exist before native activity projection excludes connectors.
     try {
-      turns = turnsOf(scanToken);
+      turns = turnsOf(scanToken, shellRequestTraces);
     } catch {
       turns = [];
       scanOk = false;
     }
-    post({ source: REPLY, nonce, scanToken, v: VERSION, scanOk, rows, turns }, location.origin);
+    post({ source: REPLY, nonce, scanToken, v: VERSION, scanOk, rows, turns, shellRequestTraces }, location.origin);
   }
 
   /**
@@ -3290,7 +3328,7 @@
       return;
     }
     try {
-      scan(nonce);
+      scan(nonce, data.traceShellRequests === true);
     } catch {
       try {
         post({ source: REPLY, nonce, scanToken: nonce, v: VERSION, scanOk: false, rows: [], turns: [] }, location.origin);

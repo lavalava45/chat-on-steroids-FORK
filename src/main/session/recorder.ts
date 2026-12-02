@@ -2355,6 +2355,8 @@ export interface ChatObservation {
   traces?: import('./request-trace.js').RequestTrace[];
   /** request_trace only: diagnostic scan state, never used for attribution. */
   fiberScan?: string;
+  /** request_trace only: bounded MAIN-world shell extraction diagnostics. */
+  shellRequestTrace?: string;
   /** Current native selection evidence, not a historical message or requested worker model. */
   model?: string;
   reasoningEffort?: import('../../shared/session.js').ReasoningEffort;
