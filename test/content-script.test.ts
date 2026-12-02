@@ -15372,6 +15372,45 @@ describe('evidence from the page context', () => {
     ]);
   });
 
+  it('upgrades a stream-only conversation ACK only when the active Fiber exchange names the same request', async () => {
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const requestId = 'wfr_stream_only_turn_proof';
+    live = await nonProHarness(undefined, {
+      correlate: message => ({ ok: true, data: { conversationId, confirmed: message.calls.map((call: any) => call.requestId) } }),
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, stopTurnTrace: '1' } })
+    });
+    await live.hook.pullActivity();
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'active-stream-proof', []);
+    live.hook.observe();
+    await settle();
+    const started = emitted(live.sent, 'turn_start')[0]?.event.turnId;
+    expect(started).toBeTruthy();
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com',
+      data: { type: 'cos-request-origin', conversationId, requestIds: [requestId] }
+    }));
+    await settle();
+    const evidence = () => emitted(live!.sent, 'tool_evidence').map(row => row.event)
+      .filter(row => row.calls.some((call: any) => call.requestId === requestId));
+    const turn = { turnId: 'active-stream-proof', calls: [], requests: [],
+      messages: [{ role: 'assistant', messageId: 'interim', rawMessageId: 'interim', rawText: 'Working.' }] };
+    await bindFiberTurns([{ section, turn }]);
+    await live.hook.flush();
+    expect(live.sent.filter(message => message.type === 'correlate')).toEqual([
+      expect.objectContaining({ conversationId, calls: [expect.objectContaining({ requestId })] })
+    ]);
+    expect(emitted(live.sent, 'request_trace').map(row => row.event.fiberScan))
+      .toContainEqual(expect.stringContaining(`ownedPageTurn=1 activeLocalTurnId=${started} activeTurnIndex=0`));
+    expect(evidence()).toEqual([]);
+
+    await bindFiberTurns([{ section, turn: { ...turn, requests: [{ requestId }] } }]);
+    await live.hook.flush();
+    expect(evidence()).toEqual([expect.objectContaining({ turnId: started,
+      calls: [expect.objectContaining({ requestId })] })]);
+    expect(live.sent.filter(message => message.type === 'correlate')).toHaveLength(1);
+  });
+
   it('sends one request id once when it arrives both as a labelled row and as a bare sighting', async () => {
     const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const requestId = 'wfr_both_views';
