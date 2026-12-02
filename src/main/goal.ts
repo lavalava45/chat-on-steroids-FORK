@@ -2491,7 +2491,13 @@ async function run(draft: GoalDraft): Promise<void> {
   if (!draft.objective && (messages.length === 0 || !messages.some((message) => message.role === 'user'))) {
     return settle(draft, 'failed', 'no_conversation');
   }
-  const guardState = await guardStateForGoalTurn(draft.sessionId, draft.conversationId, draft.turnId);
+  // Draft identity may be a canonical reply alias or a synthetic silence ticket.
+  // Resolve the exact source before inspecting tool receipts; never borrow the latest turn.
+  const obligation = goalReplies.get(draft.conversationId);
+  const evidenceTurn = await goalReplySourceTurn(draft.sessionId,
+    obligation?.sessionId === draft.sessionId && obligation.turnId === draft.turnId
+      ? obligation.silenceSourceTurnId ?? draft.turnId : draft.turnId);
+  const guardState = evidenceTurn ? await guardStateForGoalTurn(draft.sessionId, draft.conversationId, evidenceTurn) : null;
   if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
 
   // The step reviewer's answer for this step (#1832): a blocking finding pauses Goal; any other goes

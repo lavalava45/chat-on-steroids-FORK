@@ -95,11 +95,16 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
     // Only a reconnect starts the pattern; a second channel opening alongside leaves it as it is.
     if (close) { entry.quiet = true; entry.saidAt = now; }
   };
-  // One explicit, bounded user request. Receipts are counts only, tied to the
+  // One explicit, bounded user request per host. Receipts are counts only, tied to the
   // exact authenticated sockets and nonce; they grant no delivery authority.
-  let resyncFlight: { id: string; waiting: Set<WebSocket>; reported: Map<WebSocket, Set<number>>; result: ChatResyncResult; finish: () => void; promise: Promise<ChatResyncResult> } | null = null;
+  const resyncFlights = new Map<WakeHost, { id: string; waiting: Set<WebSocket>; reported: Map<WebSocket, Set<number>>; result: ChatResyncResult; finish: () => void; promise: Promise<ChatResyncResult> }>();
+  const resyncFor = (client: WebSocket) => {
+    const host = hosts.get(client);
+    return host ? resyncFlights.get(host) : undefined;
+  };
   const resync = (host: WakeHost): Promise<ChatResyncResult> => {
-    if (resyncFlight) return resyncFlight.promise;
+    const active = resyncFlights.get(host);
+    if (active) return active.promise;
     const waiting = new Set([...authorized].filter(([client, seen]) => client.readyState === WebSocket.OPEN &&
       client.bufferedAmount < 1024 && Date.now() - seen <= 45000 && hosts.get(client) === host).map(([client]) => client));
     const result: ChatResyncResult = { browsers: waiting.size, responded: 0, tabs: 0, confirmed: 0 };
@@ -108,12 +113,12 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
     let resolve!: (value: ChatResyncResult) => void;
     const promise = new Promise<ChatResyncResult>(done => { resolve = done; });
     const finish = () => {
-      if (resyncFlight?.id !== id) return;
-      clearTimeout(timer); resyncFlight = null; resolve({ ...result });
+      if (resyncFlights.get(host)?.id !== id) return;
+      clearTimeout(timer); resyncFlights.delete(host); resolve({ ...result });
     };
     const timer = setTimeout(finish, 12_000);
     timer.unref?.();
-    resyncFlight = { id, waiting, reported: new Map(), result, finish, promise };
+    resyncFlights.set(host, { id, waiting, reported: new Map(), result, finish, promise });
     for (const client of waiting) client.send('chat-resync-v2:' + id);
     return promise;
   };
@@ -140,7 +145,7 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
           } else browserClosed(named(client));
           changed();
         }
-        const sync = resyncFlight;
+        const sync = resyncFor(client);
         if (sync?.waiting.delete(client) && sync.waiting.size === 0) sync.finish();
         hosts.delete(client);
         dropped.delete(client);
@@ -153,7 +158,7 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
           else {
             const detail = /^chat-resync-detail:([a-f0-9-]{36}):([0-9]{1,12}):([a-z0-9-]{8,64}):(confirmed|discarded|frozen|loading|wrong-document|bridge-unavailable|no-session|fiber-unavailable|journal-pending|recorder-error|recorder-unavailable|deadline)$/i.exec(message);
             if (detail) {
-              const sync = resyncFlight;
+              const sync = resyncFor(client);
               if (!sync || sync.id !== detail[1] || !sync.waiting.has(client)) return;
               const reported = sync.reported.get(client) ?? new Set<number>();
               sync.reported.set(client, reported);
@@ -165,7 +170,7 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
             }
             const receipt = /^chat-resync(?:-v2)?:([a-f0-9-]{36}):(unavailable|[0-9]{1,5}:[0-9]{1,5})$/i.exec(message);
             if (!receipt) { client.terminate(); return; }
-            const sync = resyncFlight;
+            const sync = resyncFor(client);
             if (!sync || sync.id !== receipt[1] || !sync.waiting.has(client)) return;
             if (receipt[2] !== 'unavailable') {
               const [tabs, confirmed] = receipt[2]!.split(':').map(Number) as [number, number];
@@ -212,7 +217,7 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
   heartbeat.unref();
   const revoke = () => {
     epoch++;
-    resyncFlight?.finish();
+    for (const flight of resyncFlights.values()) flight.finish();
     const had = authorized.size > 0;
     for (const client of sockets.clients) client.terminate();
     authorized.clear();

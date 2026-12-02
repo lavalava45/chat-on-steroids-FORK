@@ -278,7 +278,8 @@ const PROJECT_SAFE_CORE_TOOLS = new Set([
   'find',
   'update_plan',
   'agents',
-  'session_finish'
+  'session_finish',
+  'session_stop_status'
 ]);
 const PROJECT_SAFE_DESKTOP_TOOLS = new Set([
   ...WINDOWS_COMPUTER_READ_METHODS,

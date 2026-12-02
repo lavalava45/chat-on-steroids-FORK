@@ -935,7 +935,7 @@ type InputCommitOptions = { notify?: boolean };
 /** The native ChatGPT Queue button promises After turn, not the desktop's
  * optional Astra Session-finish transport. It also may be clicked just after
  * a turn settles, before the user notices that the answer has finished. */
-type InputEnqueueOptions = InputCommitOptions & { nativeBrowserQueue?: boolean };
+type InputEnqueueOptions = InputCommitOptions & { nativeBrowserQueue?: string };
 async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
@@ -1171,23 +1171,26 @@ export function fileRotationInput(sessionId: string, turnId: string): Promise<In
  */
 export function fileRotationContinueAfterStop(sessionId: string, turnId: string, expectedConversationId: string,
   stillOwed: () => boolean = () => true): Promise<InputEntry | null> {
-  return withSessionMutationFence(sessionId, session => serial(async () => {
-    if (session.conversationId !== expectedConversationId || !stillOwed()) return null;
+  // Take the outbox lock first, as native queue admission does. Never wait for
+  // it from inside the session fence: another input may be reading the journal.
+  return serial(async () => {
     const current = await load();
-    if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
-    if (session.conversationId !== expectedConversationId || session.activeTurnId || isChatBlocked(expectedConversationId) || !stillOwed()) return null;
-    const now = Date.now();
-    const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
-      authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
-      queuedTurn: { conversationId: expectedConversationId, turnId }, state: 'queued', owner: null, createdAt: now,
-      conversationId: expectedConversationId };
-    if (!stillOwed()) return null;
-    await commit(append(current, entry));
-    // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
-    // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
-    noteAutomaticReply(expectedConversationId, entry.text);
-    return { ...entry };
-  }));
+    return withSessionMutationFence(sessionId, async session => {
+      if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
+      if (session.conversationId !== expectedConversationId || session.activeTurnId || isChatBlocked(expectedConversationId) || !stillOwed()) return null;
+      const now = Date.now();
+      const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
+        authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
+        queuedTurn: { conversationId: expectedConversationId, turnId }, state: 'queued', owner: null, createdAt: now,
+        conversationId: expectedConversationId };
+      if (!stillOwed()) return null;
+      await commit(append(current, entry));
+      // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
+      // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
+      noteAutomaticReply(expectedConversationId, entry.text);
+      return { ...entry };
+    });
+  });
 }
 
 /**
@@ -1238,8 +1241,17 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       throw new Error('Keep the complete plan below 12,000 characters');
     const current = await load();
     assertSessionNotRemoving(localId, 'enqueue input');
+    const expectedChat = options.nativeBrowserQueue;
+    const assertNativeOwner = (session: Readonly<SessionSummary> | null) => {
+      if (expectedChat && (!session || session.conversationId !== expectedChat ||
+          session.origin?.kind === 'worker' || isChatBlocked(expectedChat)))
+        throw new Error('This chat changed while queuing the message; refresh and try again');
+    };
+    const nativeSession = expectedChat && input.sessionId ? await getSession(input.sessionId) : null;
+    assertNativeOwner(nativeSession);
     const prior = current.find((entry) => entry.id === input.id);
     if (prior) {
+      if (expectedChat && prior.conversationId !== expectedChat) throw new Error('Message id belongs to another conversation');
       const comparablePrior = { ...prior, sessionId: prior.opening ? prior.requestedSessionId ?? null : prior.sessionId,
         mode: scheduled ? 'auto' as const : prior.requestedMode ?? prior.mode };
       if (scheduled) {
@@ -1251,7 +1263,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       if (!terminal(prior)) await materializeOpening(prior);
       return { ...prior };
     }
-    const requestedSession = input.sessionId ? await getSession(input.sessionId) : null;
+    const requestedSession = expectedChat ? nativeSession : input.sessionId ? await getSession(input.sessionId) : null;
     if (input.afterGoal && (input.mode !== 'after-turn' || !requestedSession?.conversationId ||
         requestedSession.origin?.kind === 'worker' || !goalArmedFor(requestedSession.conversationId) ||
         goalSwitchFor(requestedSession.conversationId).mode !== 'goal'))
@@ -1390,7 +1402,24 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // checkpoint atomically; no composer text or first-send receipt owns its life.
     if (entry.mode === 'finish') next = materializeStages(next, entry);
     assertSessionNotRemoving(localId, 'enqueue input');
-    await commit(next, options);
+    if (expectedChat) {
+      // Preparation above reads the journal, so acquire the session fence only
+      // at publication. Both the validation and durable outbox write precede
+      // any competing rebind. Already admitted rows may follow the session.
+      if (!input.sessionId || entry.conversationId !== expectedChat) throw new Error('This chat changed while queuing the message');
+      await withSessionMutationFence(input.sessionId, async session => {
+        assertSessionNotRemoving(localId, 'enqueue input');
+        assertNativeOwner(session);
+        if (await conversationWasSuperseded(expectedChat) ||
+            (await findSessionByConversation(expectedChat, { requireUnique: true }))?.id !== session.id)
+          throw new Error('This chat is no longer uniquely attached');
+        assertSessionNotRemoving(localId, 'enqueue input');
+        assertNativeOwner(session);
+        if (input.afterGoal && (!goalArmedFor(expectedChat) || goalSwitchFor(expectedChat).mode !== 'goal'))
+          throw new Error('After Goal completion requires an existing chat with Goal enabled');
+        await commit(next, options);
+      });
+    } else await commit(next, options);
     try { await materializeOpening(entry); }
     catch (error) {
       const failed = { ...entry, error: ('Local chat setup failed: ' + (error as Error).message).slice(0, 200) };

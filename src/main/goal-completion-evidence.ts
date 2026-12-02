@@ -7,6 +7,7 @@
  * itself proof that the user's WHOLE task is complete.
  */
 import type { SessionEvent } from '../shared/session.js';
+import { parsePatchText } from './codex/apply-patch/parser.js';
 
 export type GoalCompletionState = 'work_remaining' | 'blocked' | null;
 type ToolEvent = Extract<SessionEvent, { kind: 'tool_call' }>;
@@ -109,12 +110,37 @@ function coreExecutionStatus(call: ToolEvent['call']): 'failed' | 'passed' | nul
   return null;
 }
 
+/** A changed context can repair a rejected preflight without changing the intended
+ * edit. Keep every changed line, operation, absolute path, move destination and
+ * explicit hunk anchor; never equate two arbitrary patches to the same file. */
+function nativePatchIdentity(args: ToolEvent['call']['args']): { exact: string; edit: string } | null {
+  if (args.truncated) return null;
+  try {
+    const { patch } = JSON.parse(args.text);
+    if (typeof patch !== 'string') return null;
+    const parsed = parsePatchText(patch, 'strict');
+    const absolute = (target: string) => /^(?:[a-zA-Z]:[\\/]|\/)/.test(target);
+    if (parsed.environmentId !== null || !parsed.hunks.length || parsed.hunks.some(hunk =>
+      !absolute(hunk.path) || (hunk.kind === 'update_file' && hunk.movePath !== null && !absolute(hunk.movePath)))) return null;
+    const edit = parsed.hunks.map(hunk => hunk.kind !== 'update_file' ? hunk : {
+      ...hunk, chunks: hunk.chunks.map(chunk => {
+        const oldContext = new Set(chunk.contextLineIndices.map(([old]) => old));
+        const newContext = new Set(chunk.contextLineIndices.map(([, next]) => next));
+        return { anchor: chunk.changeContext, eof: chunk.isEndOfFile,
+          old: chunk.oldLines.filter((_, index) => !oldContext.has(index)),
+          next: chunk.newLines.filter((_, index) => !newContext.has(index)) };
+      })
+    });
+    return { exact: patch, edit: JSON.stringify(edit) };
+  } catch { return null; }
+}
+
 export function nativeGoalCompletionEvidence(
   events: readonly ToolEvent[], conversationId: string, turnId: string
 ): GoalCompletionState {
   if (!conversationId || !turnId) return null;
   const tests = new Map<string, 'failed' | 'passed'>();
-  const patches = new Map<string, 'blocked' | 'passed'>();
+  const patches = new Map<string, { preflightEdit: string | null }>();
   for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
     const call = event.call;
     if (event.source !== 'mcp' || event.turnId !== turnId || call.conversationId !== conversationId ||
@@ -128,23 +154,25 @@ export function nativeGoalCompletionEvidence(
       // A missing/relative directory cannot prove that a later pass tested the same repository.
       if (status) tests.set(JSON.stringify([command.command, command.directory ?? event.seq]), status);
     } else if (call.tool === 'apply_patch') {
-      // Only an exact, complete patch with absolute targets can clear its own failure.
-      // An unrelated success or an unknown relative workspace proves nothing.
-      let key = 'unknown:' + event.seq;
-      if (!call.args.truncated) {
-        try {
-          const args = JSON.parse(call.args.text);
-          const patch = typeof args.patch === 'string' ? args.patch : '';
-          const targets = [...patch.matchAll(/^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/gm)].map(match => match[1]!.trim());
-          if (targets.length && targets.every(target => /^(?:[a-zA-Z]:[\\/]|\/)/.test(target))) key = patch;
-        } catch { /* unknown patch identity remains distinct */ }
-      }
+      const identity = nativePatchIdentity(call.args);
+      const key = identity?.exact ?? 'unknown:' + event.seq;
       if (call.outcome === 'tool_rejected' || call.outcome === 'tool_execution_error' || call.outcome === 'tool_internal_error') {
-        patches.set(key, 'blocked');
-      } else if (call.outcome === 'ok') patches.set(key, 'passed');
+        // Only the Core handler's complete pre-execution verification refusal
+        // permits changed-context reconciliation. Other failures may have mutated
+        // files, and retain the exact-patch-only rule.
+        const preflight = call.outcome === 'tool_rejected' && !call.result.truncated &&
+          call.result.text.startsWith('apply_patch verification failed:');
+        const previous = patches.get(key);
+        patches.set(key, { preflightEdit: preflight && (!previous || previous.preflightEdit !== null) ? identity?.edit ?? null : null });
+      } else if (call.outcome === 'ok' && identity) {
+        patches.delete(key);
+        for (const [failedKey, failure] of patches) {
+          if (failure.preflightEdit === identity.edit) patches.delete(failedKey);
+        }
+      }
     }
   }
-  if ([...patches.values()].includes('blocked')) return 'blocked';
+  if (patches.size) return 'blocked';
   return [...tests.values()].includes('failed') ? 'work_remaining' : null;
 }
 

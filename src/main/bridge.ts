@@ -4013,7 +4013,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         id, sessionId: session.id, projectId: session.projectId ?? null, text,
         mode: 'after-turn', ...(afterGoal ? { afterGoal: true as const } : {}),
         dueAt: dueAt as number, model: null, reasoningEffort: null
-      }, undefined, { nativeBrowserQueue: true });
+      }, undefined, { nativeBrowserQueue: chatId });
       wakeBrowserWork();
       return json(res, 200, { ok: true, id: accepted.id, state: accepted.state }, origin);
     } catch (error) {

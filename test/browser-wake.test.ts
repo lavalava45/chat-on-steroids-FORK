@@ -186,6 +186,27 @@ describe('authenticated wake-only browser transport', () => {
     expect(h.bridge.connected('browser')).toBe(true);
   });
 
+  it('keeps simultaneous resync requests for browser and cos independent', async () => {
+    const h = await setup();
+    const browser = h.client(undefined, 'browser'), cos = h.client(undefined, 'cos');
+    for (const peer of [browser, cos]) {
+      if (peer.readyState !== WebSocket.OPEN) await once(peer, 'open');
+      const ready = once(peer, 'message'); peer.send('paired'); await ready;
+    }
+    const browserRequest = once(browser, 'message'), cosRequest = once(cos, 'message');
+    const browserResult = h.bridge.resync('browser'), cosResult = h.bridge.resync('cos');
+    expect(browserResult).not.toBe(cosResult);
+    expect(h.bridge.resync('cos')).toBe(cosResult);
+    const browserTopic = String((await browserRequest)[0]), cosTopic = String((await cosRequest)[0]);
+    expect(browserTopic).not.toBe(cosTopic);
+    cos.send(browserTopic + ':99:64');
+    browser.send(cosTopic + ':99:64');
+    cos.send(cosTopic + ':4:3');
+    expect(await cosResult).toEqual({ browsers: 1, responded: 1, tabs: 4, confirmed: 3 });
+    browser.send(browserTopic + ':2:1');
+    expect(await browserResult).toEqual({ browsers: 1, responded: 1, tabs: 2, confirmed: 1 });
+  });
+
   it('reports a disconnected or unavailable resync inventory as unconfirmed, never as a successful empty scan', async () => {
     const h = await setup();
     expect(await h.bridge.resync('browser')).toEqual({ browsers: 0, responded: 0, tabs: 0, confirmed: 0 });

@@ -51,5 +51,14 @@ grant completion or start tools; it can only contradict automatic Goal STOP.
   turn requires an explicitly designed durable scoped ledger.
 - The Finish path and normal Goal draft path use the same evidence gate.
 
+The fork's native Core receipts are handled separately from adapters. Goal
+resolves reply aliases and matching silence obligations to their exact source
+turn. A later successful `apply_patch` may reconcile a complete, recorded
+pre-execution verification refusal if the intended edits are identical (absolute
+targets, operations, changed lines, move destinations and hunk anchors), even
+when surrounding context was corrected. Uncertain execution failures require
+the existing exact-patch reconciliation; unrelated success, ambiguous paths or
+incomplete receipts do not clear them. No receipt authorizes a new mutation.
+
 See `test/goal-completion-evidence.test.ts` for a concrete, fake build-check
 adapter and negative provenance, malformed-receipt, and blocked-work scenarios.

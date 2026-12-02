@@ -1190,6 +1190,32 @@ describe('the reply', () => {
     expect(goal.goalOutcomeFor(id)).toBeNull();
   });
 
+  it.each(['reply', 'silence'] as const)('checks native completion evidence against the exact source of a canonical %s id', async kind => {
+    const id = `c-native-${kind}-alias`, turnId = `g-native-${kind}-alias`;
+    const sessionId = await seed(id);
+    const args = JSON.stringify({ cmd: 'npm test', workdir: '/repo' });
+    await appendEvent(sessionId, {
+      time: 1200, source: 'mcp', kind: 'tool_call', turnId,
+      call: { callId: 'native-failed-test', tool: 'exec_command', requestId: 'native-exact-request',
+        conversationId: id, attribution: 'request_id', attributionMethod: 'request_id',
+        args: { text: args, chars: args.length, truncated: false },
+        result: { text: 'failed', chars: 6, truncated: false },
+        outcome: 'process_exit_nonzero', durationMs: 2, summary: { kind: 'other', title: 'Test failed', tone: 'neutral' } }
+    });
+    await appendEvent(sessionId, { time: 1300, source: 'extension', kind: 'assistant_message', turnId,
+      messageId: 'native-reply-final', final: true, message: { text: 'Done', chars: 4, truncated: false } });
+    const draftTurnId = kind === 'reply' ? 'reply:native-reply-final' : 'g-native-silence-ticket';
+    if (kind === 'silence') {
+      const eventSeq = (await readRecentEvents(sessionId, 1))[0]!.seq;
+      await goal.acceptGoalReplyNow({ conversationId: id, sessionId, replyId: 'silence:native', turnId: draftTurnId, silenceSourceTurnId: turnId, eventSeq, blocked: false });
+      expect(goal.goalPendingReplyFor(id)?.turnId).toBe(draftTurnId);
+    }
+    globalThis.fetch = vi.fn(async () => decision('stop'));
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId: draftTurnId });
+    expect(await settled(id)).toMatchObject({ stage: 'failed', error: 'goal_completion_evidence_unresolved' });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
   // #2286: the run is over when the helper says the goal is met, so the app can let go of the session's browser tabs.
   it('tells the app which session reached its goal, once, and not when it sends a message', async () => {
     const reached: Array<string | undefined> = [];

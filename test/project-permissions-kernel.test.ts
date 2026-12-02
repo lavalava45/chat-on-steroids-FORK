@@ -98,6 +98,15 @@ it('still allows Core reads and the Plugins surface for the restricted project',
   expect(plugin).toHaveBeenCalledOnce();
 });
 
+it('allows the read-only Stop authority check without granting mutation rights', async () => {
+  const status = vi.fn(async () => ok('status'));
+  expect((await dispatch('session_stop_status', {}, null, 'request-a', 'core', status)).isError).not.toBe(true);
+  expect(status).toHaveBeenCalledOnce();
+  const mutate = vi.fn(async () => ok('mutated'));
+  expect((await dispatch('apply_patch', {}, null, 'request-a', 'core', mutate)).isError).toBe(true);
+  expect(mutate).not.toHaveBeenCalled();
+});
+
 it('allows inherited local operations despite old mirror metadata and never reads its catalog', async () => {
   fixture.localMode = 'inherit';
   const run = vi.fn(async () => ok('ran'));

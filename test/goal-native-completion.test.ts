@@ -10,7 +10,7 @@ function receipt(command: string | null, outcome: ToolOutcome, options: {
   seq?: number; tool?: string; chat?: string | null; turn?: string; requestId?: string | null;
   source?: string; attribution?: string; attributionMethod?: string;
   argsTruncated?: boolean; resultTruncated?: boolean;
-  cmds?: string[]; process?: ToolEvent['call']['process']; workdir?: string | null; patch?: string;
+  cmds?: string[]; process?: ToolEvent['call']['process']; workdir?: string | null; patch?: string; resultText?: string;
 } = {}): ToolEvent {
   const args = JSON.stringify(command === null ? { patch: options.patch ?? '*** Begin Patch\n*** Add File: /repo/a.txt\n+x\n*** End Patch' } : options.cmds ? { cmds: options.cmds } : { cmd: command, workdir: options.workdir === undefined ? '/repo' : options.workdir });
   return {
@@ -23,7 +23,7 @@ function receipt(command: string | null, outcome: ToolOutcome, options: {
       attribution: options.attribution ?? 'request_id',
       attributionMethod: options.attributionMethod ?? 'request_id',
       args: { text: args, truncated: options.argsTruncated ?? false, chars: args.length },
-      result: { text: 'test output is not trusted evidence', truncated: options.resultTruncated ?? false, chars: 35 },
+      result: { text: options.resultText ?? 'test output is not trusted evidence', truncated: options.resultTruncated ?? false, chars: (options.resultText ?? 'test output is not trusted evidence').length },
       outcome, durationMs: 12,
       summary: { title: 'Native command', tone: 'neutral' },
       ...(options.process ? { process: options.process } : {})
@@ -102,6 +102,16 @@ describe('Core-native Goal completion check', () => {
     expect(nativeGoalCompletionEvidence([good, bad], CHAT, TURN)).toBeNull();
     expect(nativeGoalCompletionEvidence([bad, receipt(null, 'ok', { tool: 'apply_patch', seq: 3, patch: '*** Begin Patch\n*** Add File: /repo/b.txt\n+y\n*** End Patch' })], CHAT, TURN)).toBe('blocked');
     expect(nativeGoalCompletionEvidence([receipt(null, 'tool_rejected', { tool: 'mcp__Plugins__apply_patch' })], CHAT, TURN)).toBeNull();
+  });
+
+  it('clears a rejected patch verification when corrected context applies the same intended change', () => {
+    const patch = (context: string, replacement = 'new') => `*** Begin Patch\n*** Update File: /repo/a.txt\n@@\n ${context}\n-old\n+${replacement}\n*** End Patch`;
+    const failed = receipt(null, 'tool_rejected', { tool: 'apply_patch', patch: patch('stale context'), resultText: 'apply_patch verification failed: expected lines not found', seq: 1 });
+    const fixed = receipt(null, 'ok', { tool: 'apply_patch', patch: patch('actual context'), seq: 2 });
+    expect(nativeGoalCompletionEvidence([failed, fixed], CHAT, TURN)).toBeNull();
+    expect(nativeGoalCompletionEvidence([failed, receipt(null, 'ok', { tool: 'apply_patch', patch: patch('actual context', 'unrelated'), seq: 2 })], CHAT, TURN)).toBe('blocked');
+    expect(nativeGoalCompletionEvidence([receipt(null, 'tool_execution_error', { tool: 'apply_patch', patch: patch('stale context'), seq: 1 }), fixed], CHAT, TURN)).toBe('blocked');
+    expect(nativeGoalCompletionEvidence([receipt(null, 'tool_rejected', { tool: 'apply_patch', patch: patch('stale context'), resultTruncated: true, resultText: 'apply_patch verification failed: incomplete', seq: 1 }), fixed], CHAT, TURN)).toBe('blocked');
   });
 
   it('never promotes a failed test into proof of completion and never exposes its output to the helper', () => {

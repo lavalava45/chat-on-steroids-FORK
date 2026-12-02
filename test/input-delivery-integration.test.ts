@@ -42,7 +42,7 @@ const { bridgePort, startBridge, stopBridge, stopRecoverySweepTimerForTests, set
 const input = await import('../src/main/session/input.js');
 const logger = await import('../src/main/logger.js');
 const goal = await import('../src/main/goal.js');
-const { makeTempDir, removeTempDir } = await import('./helpers.js');
+const { makeTempDir, removeTempDir, faultGate } = await import('./helpers.js');
 let directory: string;
 let bearer: string;
 const pushed = vi.fn();
@@ -92,6 +92,55 @@ it('queues from the native browser composer using the same durable outbox and id
   });
   expect((await post('/input/queue', { ...payload, text: 'A different task' })).status).toBe(409);
   expect((await post('/input/queue', { ...payload, conversationId: randomUUID() })).status).toBe(409);
+});
+
+it('rejects a stale native queue request when its session rebinds before enqueue admission', async () => {
+  const a = randomUUID(), b = randomUUID(), id = randomUUID();
+  const session = await createSession({ title: 'Native queue rebind', conversationId: a });
+  const store = await import('../src/main/session/store.js');
+  const original = store.conversationWasSuperseded;
+  const lookup = vi.spyOn(store, 'conversationWasSuperseded').mockImplementation(async chat => {
+    const superseded = await original(chat);
+    if (chat === a && !superseded) {
+      lookup.mockRestore();
+      expect(await rebindSession(session.id, a, b)).toBe(true);
+    }
+    return superseded;
+  });
+  try {
+    const result = await post('/input/queue', { id, conversationId: a, text: 'Old browser intent', delivery: 'after-turn', dueAt: Date.now() });
+    expect(result.status).toBe(409);
+    expect((await input.listInputs()).some(row => row.id === id)).toBe(false);
+  } finally { lookup.mockRestore(); }
+});
+
+it('serializes native queue publication with a rebind during its durable write', async () => {
+  const a = randomUUID(), b = randomUUID(), id = randomUUID();
+  const session = await createSession({ title: 'Queue publication fence', conversationId: a });
+  const gate = faultGate();
+  const original = fs.rename.bind(fs);
+  const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (path.basename(String(to)) === 'session-input.json') await gate.hold();
+    return original(from, to);
+  });
+  const payload = { id, conversationId: a, text: 'Before rebind', delivery: 'after-turn', dueAt: Date.now() };
+  const enqueue = post('/input/queue', payload);
+  let move: Promise<boolean> | undefined;
+  try {
+    await gate.entered;
+    move = rebindSession(session.id, a, b);
+    const early = await Promise.race([move.then(() => 'moved'), new Promise<string>(resolve => setTimeout(() => resolve('waiting'), 50))]);
+    expect(early).toBe('waiting');
+    expect((await getSession(session.id))?.conversationId).toBe(a);
+  } finally {
+    gate.release();
+    rename.mockRestore();
+    await Promise.allSettled([enqueue, move]);
+  }
+  expect((await enqueue).status).toBe(200);
+  expect(await move).toBe(true);
+  expect((await input.listInputs()).filter(row => row.id === id)).toHaveLength(1);
+  expect((await post('/input/queue', payload)).status).toBe(409);
 });
 
 it('keeps native After turn as a browser queue on active GPT-6 Pro instead of silently converting it into Session finish', async () => {
