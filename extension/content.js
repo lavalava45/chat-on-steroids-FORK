@@ -3943,6 +3943,7 @@
   const callsReported = new Map();
   const stopTurnTraces = new Map();
   let stopTurnTraceSelector = '';
+  const lastFiberScanTraces = new Map();
   const sightingsReported = new Set();
   /** Exact request ids the app has ACKed as owned by a concrete conversation. */
   const requestOwnersConfirmed = new Map();
@@ -4779,12 +4780,27 @@
     // evidence under the old id is how the first turn of chat B was durably filed into chat
     // A. A fresh, never-bound composer still scans normally because `conversationId` is null.
     const routeConversation = CLF_DOM.conversationId();
-    if (conversationId && routeConversation !== conversationId) return false;
+    const askedConversation = conversationId;
+    const askedEpoch = epoch;
+    const startedGenerating = generating;
+    const traceScan = (phase, answer = null, owned = false, local = null, activeIndex = -1) => {
+      if (!alive || !askedConversation || conversationId !== askedConversation || epoch !== askedEpoch ||
+          (stopTurnTraceSelector !== '1' && stopTurnTraceSelector !== askedConversation)) return;
+      const fiberScan = `${phase} generating=${Number(generating)} startedGenerating=${Number(startedGenerating)} ` +
+        `turns=${answer?.turns.length ?? 'none'} ownedPageTurn=${Number(owned)} ` +
+        `activeLocalTurnId=${local || 'none'} activeTurnIndex=${activeIndex}`;
+      const signature = `${askedConversation}/${askedEpoch}/${fiberScan}`;
+      if (lastFiberScanTraces.get(phase) === signature) return;
+      lastFiberScanTraces.set(phase, signature);
+      emit({ kind: 'request_trace', fiberScan });
+    };
+    if (askedConversation && routeConversation !== askedConversation) {
+      traceScan('route-mismatch');
+      return false;
+    }
     // The page-context round-trip can settle after ChatGPT navigates this tab. Capture the
     // logical chat before crossing that async boundary so an answer read from chat A can
     // never be emitted under chat B's conversation id.
-    const askedEpoch = epoch;
-    const askedConversation = conversationId;
     // A page-model scan belongs to the generation that requested it, not to whichever one is
     // current when its asynchronous reply returns. Live 2026-08-31: an old final answered after
     // a follow-up had opened the next generation; reading mutable `generating`/`turnId` below
@@ -4804,6 +4820,7 @@
       const repair = await repairFiberReader();
       if (repair && repair.ok === true) answer = await askFiber();
       if (answer === null) {
+        traceScan('helper-unavailable');
         if (!alive || epoch !== askedEpoch || conversationId !== askedConversation ||
             (askedConversation && CLF_DOM.conversationId() !== askedConversation)) return false;
         // `unknown_message` is compatibility with an older service worker during extension
@@ -4823,7 +4840,10 @@
     // The route can move before observe() has had a chance to update our local conversation
     // state. Epoch/conversation checks alone therefore are not enough: in that window they
     // still both say A while the Fiber tree already belongs to B.
-    if (askedConversation && CLF_DOM.conversationId() !== askedConversation) return false;
+    if (askedConversation && CLF_DOM.conversationId() !== askedConversation) {
+      traceScan('route-changed', answer);
+      return false;
+    }
     const concreteConversation = (value) =>
       typeof value === 'string' && /^[0-9a-f-]{8,64}$/i.test(value) ? value : null;
     // Capture the one page turn this document owns before filtering by Fiber's own conversation
@@ -4850,6 +4870,8 @@
       const candidates = answer.turns.filter(turn => turn.turnId === ownedPageTurnId);
       if (candidates.length === 1) ownedPageTurn = candidates[0];
     }
+    traceScan('helper-replied', answer, Boolean(ownedPageTurn), exactOwner?.localTurnId,
+      ownedPageTurn && exactOwner?.localTurnId ? answer.turns.indexOf(ownedPageTurn) : -1);
     // A destination Resume has a second exact owner that is even more fundamental than this
     // document's local generation: the *durably accepted* continuation marker and the answer
     // turn it opened. Resolve and commit that relation before filtering foreign Fiber ids. The
@@ -4872,7 +4894,10 @@
         const reconciliation = presentationOnly ? null : reconcileContinuationMarkers([resumeEntry]);
         if (reconciliation) await reconciliation;
         if (epoch !== askedEpoch || conversationId !== askedConversation) return false;
-        if (askedConversation && CLF_DOM.conversationId() !== askedConversation) return false;
+        if (askedConversation && CLF_DOM.conversationId() !== askedConversation) {
+          traceScan('route-changed', answer, Boolean(ownedPageTurn), exactOwner?.localTurnId);
+          return false;
+        }
         if (reconciledContinuations.get(resumeProof) === 'committed') committedResumeOwner = resumeEntry[1];
       }
     }
@@ -4951,7 +4976,10 @@
     // observation. A previously recorded request id can resolve settledTurnOwner() and make an
     // old final look activeNow/Goal-eligible even though no generation is open. Stop after the
     // same route/epoch-validated Fiber snapshot has updated presentation identity.
-    if (presentationOnly) return true;
+    if (presentationOnly) {
+      traceScan('presentation-only', answer, Boolean(ownedPageTurn), exactOwner?.localTurnId);
+      return true;
+    }
     CLF_DOM.presentUserPrompts?.(message => userMessageSource(message)?.text ?? null);
     for (const check of pageViewChecks) void check();
     completeDesktopDecision();
@@ -4978,6 +5006,7 @@
     }
     const activeTurnIndex =
       ownedPageTurn && activeLocalTurnId ? answer.turns.indexOf(ownedPageTurn) : -1;
+    traceScan(answer.turns.length ? 'readable' : 'empty', answer, Boolean(ownedPageTurn), activeLocalTurnId, activeTurnIndex);
     if (askedConversation) {
       // Ownership evidence is no longer gated on `activeTurnIndex`.
       //

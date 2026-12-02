@@ -2353,6 +2353,8 @@ export interface ChatObservation {
   apps?: import('../connector-identity.js').AppSighting[];
   /** request_trace only: where the page's stream named request ids (request-trace.ts, #1752). */
   traces?: import('./request-trace.js').RequestTrace[];
+  /** request_trace only: diagnostic scan state, never used for attribution. */
+  fiberScan?: string;
   /** Current native selection evidence, not a historical message or requested worker model. */
   model?: string;
   reasoningEffort?: import('../../shared/session.js').ReasoningEffort;

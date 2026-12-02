@@ -20866,6 +20866,26 @@ describe('connector identity through the bridge', () => {
     await request('POST', '/events', { body: { conversationId, events: [{ kind: 'app_sightings', time: Date.now(), apps: [] }] } });
     expect(await findSessionByConversation(conversationId)).toBeNull();
   });
+
+  it('logs opted-in empty Fiber scans without creating a transcript', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000c1d4';
+    const logger = await import('../src/main/logger.js');
+    const info = vi.spyOn(logger, 'logInfo');
+    const scan = 'empty generating=0 startedGenerating=0 turns=0 ownedPageTurn=0 activeLocalTurnId=none activeTurnIndex=-1';
+    vi.stubEnv('COS_TRACE_STOP_TURN', conversationId);
+    try {
+      const reply = await request('POST', '/events', { body: { conversationId,
+        events: [{ kind: 'request_trace', fiberScan: scan }, { kind: 'request_trace', fiberScan: 'invalid' }] } });
+      expect(reply.body).toMatchObject({ ok: true, stored: 0 });
+      expect(info.mock.calls.map(([line]) => line).filter(line => line.includes('fiber-scan/')))
+        .toEqual([`stop-turn trace - chat=${conversationId} fiber-scan/empty: ${scan}`]);
+      expect(await findSessionByConversation(conversationId)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      info.mockRestore();
+    }
+  });
 });
 
 /** #1176: a new CoS project's native ChatGPT Project, and its new chats only in that Project. */
