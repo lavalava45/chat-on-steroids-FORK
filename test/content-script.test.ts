@@ -129,6 +129,8 @@ interface Hook {
   maybeSendGoalReply(): Promise<void>;
   /** How long a finished turn must hold still before the loop believes it. */
   GOAL_STABLE_MS: number;
+  /** The production deadline for stopping a turn or waiting for the source editor. */
+  INTERRUPT_WAIT_MS: number;
   emit(observation: Record<string, unknown>): void;
   flush(): Promise<void>;
   observe(): void;
@@ -220,7 +222,8 @@ async function harness(
   replies: Record<string, (message: Record<string, any>) => unknown> = {},
   before: (document: Document, dom: JSDOM) => void = () => undefined,
   confirmedNonPro = false,
-  holdSendDeadline = false
+  holdSendDeadline = false,
+  pluginSettings: Map<string, boolean> | null = null
 ): Promise<Harness> {
   const dom = new JSDOM(PAGE, { url, runScripts: 'outside-only', pretendToBeVisual: true });
   const window = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
@@ -311,6 +314,15 @@ async function harness(
       }
     },
     storage: {
+      ...(pluginSettings ? { local: {
+        async get(keys: string | string[]) {
+          const wanted = Array.isArray(keys) ? keys : [keys];
+          return Object.fromEntries(wanted.filter(key => pluginSettings.has(key)).map(key => [key, pluginSettings.get(key)]));
+        },
+        async set(values: Record<string, boolean>) {
+          for (const [key, value] of Object.entries(values)) pluginSettings.set(key, value);
+        }
+      } } : {}),
       onChanged: {
         addListener(listener: (changes: Record<string, any>, areaName: string) => void) {
           storageListeners.add(listener);
@@ -458,6 +470,269 @@ afterEach(() => {
   live = null;
 });
 
+describe('native ChatGPT Queue composer', () => {
+  const chat = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  it('shows the actual queued messages, edits, changes order and cancels without native Send', async () => {
+    const first = '11111111-2222-4333-8444-555555555555', second = '66666666-7777-4888-8999-000000000000';
+    let rows = [
+      { id: first, text: 'First instruction', delivery: 'after-turn', state: 'queued' },
+      { id: second, text: 'Wait for the whole Goal', delivery: 'after-goal', state: 'queued' }
+    ];
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_manage: message => {
+        if (message.action === 'list') return { ok: true, data: { ok: true, count: rows.length, items: rows } };
+        if (message.action === 'edit') rows = rows.map(row => row.id === message.id ? { ...row, text: message.text } : row);
+        if (message.action === 'cancel') rows = rows.filter(row => row.id !== message.id);
+        if (message.action === 'reorder') rows = (message.ids as string[]).map(id => rows.find(row => row.id === id)!);
+        return { ok: true, data: { ok: true } };
+      }
+    });
+    await settle(80);
+    live.hook.injectControl();
+    const list = live.document.querySelector<HTMLButtonElement>('.clf-queue-list-button')!;
+    await settle(100);
+    expect(list.textContent).toBe('Queue (2)');
+    const nativeSend = vi.fn();
+    live.document.querySelector('[data-testid="send-button"]')?.addEventListener('click', nativeSend);
+    list.click(); await settle(90);
+    expect(live.document.querySelector('.clf-queue-panel')?.textContent).toContain('First instruction');
+    expect(live.document.querySelector('.clf-queue-panel')?.textContent).toContain('After Goal');
+    const row = () => live!.document.querySelectorAll<HTMLElement>('.clf-queue-panel-item');
+    const action = (index: number, name: string) =>
+      [...row()[index]!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === name)!;
+    action(0, 'Edit').click();
+    const field = row()[0]!.querySelector<HTMLTextAreaElement>('textarea')!;
+    field.value = 'Revised instruction';
+    field.dispatchEvent(new live.window.InputEvent('input', { bubbles: true }));
+    action(0, 'Save').click(); await settle(90);
+    expect(rows[0]!.text).toBe('Revised instruction');
+    action(0, '↓').click(); await settle(90);
+    expect(rows[0]!.id).toBe(second);
+    action(0, 'Remove').click(); await settle(90);
+    expect(rows.map(item => item.id)).toEqual([first]);
+    expect(list.textContent).toBe('Queue (1)');
+    expect(nativeSend).not.toHaveBeenCalled();
+  });
+
+  it('queues a typed follow-up without native Send or Stop and clears only the accepted draft', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, id: message.id, state: 'queued' } })
+    });
+    await settle();
+    live.hook.injectControl();
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'Run this after the current answer';
+    box.dispatchEvent(new live.window.InputEvent('input', { bubbles: true }));
+    live.hook.injectControl();
+    const queue = live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!;
+    expect(queue.disabled).toBe(false);
+    const sentNative = vi.fn();
+    live.document.querySelector('[data-testid="send-button"]')?.addEventListener('click', sentNative);
+    live.document.querySelector('[data-testid="stop-button"]')?.addEventListener('click', sentNative);
+    queue.click();
+    await settle(150);
+    expect(live.sent.filter(message => message.type === 'queue_input')).toEqual([
+      expect.objectContaining({ conversationId: chat, text: 'Run this after the current answer', delivery: 'after-turn' })
+    ]);
+    expect(sentNative).not.toHaveBeenCalled();
+    expect(box.textContent?.trim()).toBe('');
+    expect(live.document.querySelector('.clf-queue-notice')?.textContent).toContain('Queued');
+  });
+
+  it('preserves the Ask ChatGPT selection and the follow-up together when queued', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, id: message.id, state: 'queued' } })
+    });
+    await settle();
+    const reply = live.document.createElement('section');
+    reply.setAttribute('data-message-author-role', 'assistant');
+    reply.innerHTML = '<div class="markdown"><p>This feature keeps background tabs awake.</p></div>';
+    live.document.querySelector('main')!.append(reply);
+    const paragraph = reply.querySelector('p')!;
+    const range = live.document.createRange();
+    range.selectNodeContents(paragraph);
+    const selection = live.window.getSelection()!;
+    selection.removeAllRanges(); selection.addRange(range);
+    live.document.dispatchEvent(new live.window.Event('selectionchange'));
+    const ask = live.document.createElement('button');
+    ask.type = 'button'; ask.textContent = 'Ask ChatGPT';
+    live.document.body.append(ask);
+    ask.click();
+    ask.remove(); selection.removeAllRanges();
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'Does this also work with queued responses?';
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(150);
+    expect(live.sent.filter(message => message.type === 'queue_input')).toEqual([
+      expect.objectContaining({ conversationId: chat,
+        text: '> This feature keeps background tabs awake.\n\nDoes this also work with queued responses?' })
+    ]);
+    expect(box.textContent).toBe('');
+    expect(live.document.querySelector('.clf-queue-notice')?.textContent).toContain('quotation');
+  });
+
+  it('reads a visible native quotation preview and keeps it as text when the Ask click was missed', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, state: 'queued', id: message.id } })
+    });
+    await settle();
+    const form = live.document.querySelector('form')!;
+    const quote = live.document.createElement('div');
+    quote.setAttribute('data-testid', 'quoted-selection');
+    quote.textContent = 'I will preserve this exact quoted passage.';
+    form.prepend(quote);
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'Please clarify.';
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(150);
+    expect(live.sent.filter(message => message.type === 'queue_input')).toEqual([
+      expect.objectContaining({ text: '> I will preserve this exact quoted passage.\n\nPlease clarify.' })
+    ]);
+    // The provider owns the context chip. We never delete it by guessing a dismiss button.
+    expect(quote.isConnected).toBe(true);
+    expect(box.textContent).toBe('');
+  });
+
+  it.each(['app-reference', 'reference-controls', 'hidden-quote-control'])('queues an ordinary draft despite unrelated composer chrome (%s)', async kind => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, state: 'queued', id: message.id } })
+    });
+    await settle();
+    const form = live.document.querySelector('form')!;
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    if (kind === 'app-reference') {
+      // App mention UI is not a selected passage from an assistant reply.
+      const wrapper = live.document.createElement('div');
+      wrapper.setAttribute('data-testid', 'app-reference');
+      wrapper.innerHTML = '<span app-mention-path="app://asdk_app_plugins" data-testid="reference-icon"></span>';
+      form.prepend(wrapper);
+      box.innerHTML = '<span app-mention-path="app://asdk_app_plugins">Chat On Steroids Plugins</span> 11. Show the active input method only.';
+    } else if (kind === 'reference-controls') {
+      form.insertAdjacentHTML('afterbegin', '<div data-testid="reference-container"></div><button type="button" aria-label="Remove app reference">Remove</button><button type="button" data-testid="quote-action" aria-label="Quote">Quote</button>');
+      box.textContent = '11. Show the active input method only.';
+    } else {
+      form.insertAdjacentHTML('afterbegin', '<div hidden><button type="button" aria-label="Remove quote">Remove</button></div>');
+      box.textContent = '11. Show the active input method only.';
+    }
+    const authored = box.textContent!.trim();
+    live.hook.injectControl();
+    const native = watchSend(live.document);
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(150);
+    expect(live.sent.filter(message => message.type === 'queue_input')).toEqual([
+      expect.objectContaining({ conversationId: chat, text: authored, delivery: 'after-turn' })
+    ]);
+    expect(native()).toBe(0);
+    expect(box.textContent?.trim()).toBe('');
+  });
+
+  it('keeps a real quote beside unrelated app-reference controls', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, state: 'queued', id: message.id } })
+    });
+    await settle();
+    const form = live.document.querySelector('form')!;
+    form.insertAdjacentHTML('afterbegin', '<div data-testid="app-reference"></div><div data-testid="quoted-selection"><span>Preserve this passage.</span><button type="button" aria-label="Remove quote">Remove</button></div>');
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'Clarify.';
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(150);
+    expect(live.sent.filter(message => message.type === 'queue_input')).toEqual([
+      expect.objectContaining({ text: '> Preserve this passage.\n\nClarify.' })
+    ]);
+    expect(form.querySelector('[data-testid="quoted-selection"]')).not.toBeNull();
+  });
+
+  it.each(['Remove quote', 'Удалить цитату'])('keeps the draft when only a visible quotation removal control remains (%s)', async label => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, state: 'queued', id: message.id } })
+    });
+    await settle();
+    const form = live.document.querySelector('form')!;
+    const button = live.document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('aria-label', label);
+    form.prepend(button);
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'Explain the passage.';
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(80);
+    expect(live.sent.some(message => message.type === 'queue_input')).toBe(false);
+    expect(box.textContent).toBe('Explain the passage.');
+    expect(live.document.querySelector('.clf-queue-notice')?.textContent).toContain('was not queued');
+  });
+
+  it('fails closed instead of silently queuing only the question for an unreadable quote', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, state: 'queued', id: message.id } })
+    });
+    await settle();
+    const quote = live.document.createElement('blockquote');
+    live.document.querySelector('form')!.prepend(quote);
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'What does that mean?';
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(80);
+    expect(live.sent.some(message => message.type === 'queue_input')).toBe(false);
+    expect(box.textContent).toBe('What does that mean?');
+    expect(live.document.querySelector('.clf-queue-notice')?.textContent).toContain('was not queued');
+  });
+
+  it('keeps the draft and request id on queue failure, then retries without duplicating the task', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: () => ({ ok: false, error: 'temporary_connection_failure' })
+    });
+    await settle();
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'Unsent queued task';
+    live.hook.injectControl();
+    const queue = live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!;
+    queue.click(); await settle(150);
+    expect(box.textContent).toBe('Unsent queued task');
+    const first = live.sent.filter(message => message.type === 'queue_input');
+    expect(first).toHaveLength(1);
+    queue.click(); await settle(150);
+    expect(live.sent.filter(message => message.type === 'queue_input').map(message => message.id))
+      .toEqual([first[0]!.id, first[0]!.id]);
+    expect(box.textContent).toBe('Unsent queued task');
+  });
+
+  it('preserves a user-edited draft when the queue receipt arrives later', async () => {
+    let accept!: (value: unknown) => void;
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: () => new Promise(resolve => { accept = resolve; })
+    });
+    await settle();
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'First queued text';
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(100);
+    expect(live.sent.filter(message => message.type === 'queue_input')).toHaveLength(1);
+    box.textContent = 'An independent newer draft';
+    box.dispatchEvent(new live.window.InputEvent('input', { bubbles: true }));
+    accept({ ok: true, data: { ok: true, state: 'queued' } });
+    await settle(100);
+    expect(box.textContent).toBe('An independent newer draft');
+    expect(live.document.querySelector('.clf-queue-notice')?.textContent).toContain('preserved');
+  });
+
+  it('disables after-Goal queuing while there is no armed Goal', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`);
+    await settle();
+    live.document.querySelector<HTMLElement>('#prompt-textarea')!.textContent = 'Wait for Goal';
+    live.hook.injectControl();
+    const mode = live.document.querySelector<HTMLSelectElement>('.clf-queue-mode')!;
+    mode.value = 'after-goal';
+    mode.dispatchEvent(new live.window.Event('change', { bubbles: true }));
+    expect(live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.disabled).toBe(true);
+  });
+});
 /**
  * 2026-10-30: ChatGPT showed an announcement ("Premium seats just got better") over a fresh chat. Its
  * modal hid the message box, so Compact & Resume gave up and a worker could not choose its model.
@@ -838,7 +1113,9 @@ describe('desktop input delivery and helper ownership', () => {
   // Send for the continue. The page declines at once, in the app's words, so the call held for it
   // answers now instead of waiting out the hold, and a later tool result tries again.
   it('declines an automatic continue at once when ChatGPT offers only Stop', async () => {
-    const { ROTATION_DECLINED } = await import('../src/main/session/input.js');
+    // Assert the wire contract without initializing the server in the DOM harness.
+    // The server-side rotation tests independently exercise the matching decline.
+    const ROTATION_DECLINED = 'Fresh-turn continue declined: no Send while ChatGPT works.';
     let directTurn: { id: string; startedAt: number };
     live = await nonProHarness(`https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => {
@@ -858,7 +1135,8 @@ describe('desktop input delivery and helper ownership', () => {
     // Its own text does not stay behind in ChatGPT's box.
     expect(live.document.querySelector('#prompt-textarea')!.textContent!.trim()).toBe('');
   });
-  it('clears its own automatic continue when the Send it clicked did not take it', async () => {
+  it.each(['same editor', 'remounted editor', 'remounted form', 'edited remount', 'whitespace edit', 'attachment', 'other chat'] as const)(
+    'clears its own automatic continue when the Send it clicked did not take it (%s)', async shape => {
     // 2.1.40 release round, Windows: a rotation fired right after a tool result while the model
     // was already finishing. Its Send click delivered nothing, the receipt could not be confirmed,
     // and the continue was left in ChatGPT's composer, so the person's next message failed on "an
@@ -883,6 +1161,19 @@ describe('desktop input delivery and helper ownership', () => {
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
       stopGenerating(live!.document);
       userTurn(live!.document, 'question-redrawn', 'The original question of this chat.');
+      if (shape !== 'same editor') {
+        const editor = live!.document.querySelector('#prompt-textarea')!;
+        const replacement = editor.cloneNode(true) as Element;
+        if (shape === 'edited remount') replacement.textContent = 'My own follow-up';
+        if (shape === 'whitespace edit') replacement.textContent = text.replace(' ', '  ');
+        if (shape === 'remounted form') {
+          const form = editor.closest('form')!;
+          const next = form.cloneNode(true) as Element;
+          form.replaceWith(next);
+        } else editor.replaceWith(replacement);
+        if (shape === 'attachment') (live!.window as any).CLF_DOM.hasComposerAttachments = () => true;
+        if (shape === 'other chat') live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatB}` });
+      }
     });
     const held = live.window.setTimeout;
     live.window.setTimeout = ((fn: () => void, ms?: number) =>
@@ -892,7 +1183,12 @@ describe('desktop input delivery and helper ownership', () => {
     expect(result).toEqual({ ok: false });
     // Still reported as uncertain, never resent, but no longer left in the person's composer.
     expect(live.sent.filter(message => message.fail).map(message => message.error)).toEqual(['Native Send receipt was not confirmed.']);
-    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe('');
+    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe(
+      shape === 'same editor' || shape === 'remounted editor' || shape === 'remounted form' ? '' : shape === 'edited remount' ? 'My own follow-up'
+        : shape === 'whitespace edit' ? text.replace(' ', '  ') : text);
+    if (shape === 'remounted editor') {
+      expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA })).not.toMatchObject({ why: 'draft' });
+    }
   });
 
   it('sends a message into the running turn while one of its calls is still running (#1231)', async () => {
@@ -2569,6 +2865,46 @@ describe('desktop input delivery and helper ownership', () => {
       { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
       { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
     ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'goal' }],
+    ['opt-in keeps Goal on Core even when ordinary Core mentions are disabled', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'goal', mentionCore: false }],
+    ['opt-in keeps Loop on Core even when ordinary Core mentions are disabled', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'loop', mentionCore: false }],
+    ['opt-in keeps Goal finish on Core even when ordinary Core mentions are disabled', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run', mentionCore: false }],
+    ['opt-in keeps recovery on Core even when ordinary Core mentions are disabled', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { recovery: true, mentionCore: false }],
+    ['opt-in keeps rotation on Core even when ordinary Core mentions are disabled', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { purpose: 'rotation', mentionCore: false }],
+    ['Core opt-out does not remove Core from Goal automation', false, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'goal', mentionCore: false }],
+    ['exact input picture suppression never drops Core from Goal-owned work', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'goal', inputCoreMention: false }],
+    ['exact input picture suppression never drops Core from Loop-owned work', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'loop', inputCoreMention: false }],
+    ['exact input picture suppression never drops Core from finish-owner work', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run', inputCoreMention: false }],
+    ['exact input picture suppression still leaves ordinary picture sends without an app', true, [
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], null, { inputCoreMention: false }],
     // Live 2026-10-16: every ordinary message the app sends carries automation 'off'. Read as "an
     // automated send", it kept Core on all of them and the option never took effect.
     ['opt-in selects Plugins for an ordinary message with automation off', true, [
@@ -2585,7 +2921,10 @@ describe('desktop input delivery and helper ownership', () => {
         core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
         userAnchors: [], mentionCore: (extra as { mentionCore?: boolean }).mentionCore ?? true, mentionPlugins: preferPlugins } }),
-      desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed(Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'mentionCore'))) } })
+      desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed({
+        ...Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'mentionCore' && key !== 'inputCoreMention')),
+        ...((extra as { inputCoreMention?: boolean }).inputCoreMention === false ? { coreMention: false } : {})
+      }) } })
     });
     await live.hook.pullActivity(); await settle();
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
@@ -2602,6 +2941,269 @@ describe('desktop input delivery and helper ownership', () => {
     adapter.send = (options: { mention?: unknown }) => { mentions.push(options.mention ?? null); return send({ ...options, mention: null }); };
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: true });
     expect(mentions).toEqual([expected]);
+  });
+
+  it.each(['goal', 'loop'] as const)('keeps Core on an automated %s follow-up when Plugins is preferred', async mode => {
+    const core = { path: 'app://asdk_app_own_core', name: 'Chat On Steroids Core (Windows)' };
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
+        core: core.name, desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
+        userAnchors: [], mentionCore: true, mentionPlugins: true } }),
+      desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true }
+        : { input: claimed({ finishOwner: { turnId: 'source-turn', periodic: false, mode } }) } })
+    });
+    await live.hook.pullActivity(); await settle();
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: {
+        type: 'cos-core-mention', pluginList: true, candidates: [core,
+          { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_own_plugins' }]
+      }
+    }));
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      userTurn(live!.document, 'goal-loop-mention-user', text, { sent: false });
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+    });
+    const adapter = (live.window as any).CLF_DOM, send = adapter.send;
+    const mentions: unknown[] = [];
+    adapter.send = (options: { mention?: unknown }) => {
+      mentions.push(options.mention ?? null); return send({ ...options, mention: null });
+    };
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: true });
+    expect(mentions).toEqual([core]);
+  });
+
+  it('uses the proven Plugins App ID after a rename and ignores a foreign same-name app', async () => {
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
+        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)',
+        plugins: 'Chat On Steroids Plugins (Windows)' }, connectorApps: {
+        core: [], desktop: [], plugins: [{ appId: 'asdk_app_own_plugins', linkId: 'link_local', name: 'Renamed art tools' }]
+      } }),
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
+        userAnchors: [], mentionCore: true, mentionPlugins: true } }),
+      desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
+    });
+    await live.hook.pullActivity(); await settle();
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: {
+        type: 'cos-core-mention', pluginList: true, candidates: [
+          { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_foreign' },
+          { name: 'Renamed art tools', path: 'app://asdk_app_own_plugins' }
+        ]
+      }
+    }));
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      userTurn(live!.document, 'renamed-plugins-user', text, { sent: false });
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+    });
+    const adapter = (live.window as any).CLF_DOM, send = adapter.send;
+    const mentions: unknown[] = [];
+    adapter.send = (options: { mention?: unknown }) => {
+      mentions.push(options.mention ?? null); return send({ ...options, mention: null });
+    };
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: true });
+    expect(mentions).toEqual([{ path: 'app://asdk_app_own_plugins', name: 'Renamed art tools' }]);
+  });
+
+  it.each([
+    ['no native hints after a reload', null, true],
+    ['an incomplete list containing only Core', [
+      { name: 'Chat On Steroids Core', path: 'app://asdk_app_own_core' }
+    ], true],
+    ['a complete native list missing Plugins', [], false],
+    ['a conflicting same-name native candidate', [
+      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_foreign' }
+    ], false],
+    ['an ambiguous same-name native candidate', [
+      { name: 'Chat On Steroids Plugins', path: null }
+    ], false]
+  ] as const)('uses verified local Plugins identity for manual drafts with %s', async (_case, candidates, enabled) => {
+    const pluginsId = 'asdk_app_verified_plugins';
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      status: () => ({ connected: true, paired: true, port: 8765, pending: 0,
+        connectorNames: { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop',
+          plugins: 'Chat On Steroids Plugins' },
+        connectorApps: { core: [{ appId: 'asdk_app_own_core', name: 'Chat On Steroids Core' }],
+          desktop: [], plugins: [{ appId: pluginsId, name: 'Chat On Steroids Plugins' }] } })
+    });
+    await settle();
+    live.hook.injectControl();
+    if (candidates) {
+      live.window.dispatchEvent(new live.window.MessageEvent('message', {
+        source: live.window as unknown as Window, origin: 'https://chatgpt.com',
+        data: { type: 'cos-core-mention', candidates: [...candidates], pluginList: candidates.length === 0 }
+      }));
+    }
+    await settle();
+    const button = live.document.querySelector<HTMLButtonElement>('.clf-manual-plugins')!;
+    expect(button.disabled).toBe(!enabled);
+    if (!enabled) return;
+    button.click();
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'т';
+    box.dispatchEvent(new live.window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    await settle();
+    expect(box.querySelector('[app-mention-path]')?.getAttribute('app-mention-path')).toBe(`app://${pluginsId}`);
+    const withoutChip = box.cloneNode(true) as HTMLElement;
+    withoutChip.querySelector('[app-mention-path]')?.remove();
+    expect(withoutChip.textContent?.trim()).toBe('т');
+  });
+
+  it('never unlocks manual Plugins without surface-specific proof, even when Core saw that ID', async () => {
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      status: () => ({ connected: true, paired: true, port: 8765, pending: 0,
+        connectorNames: { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop',
+          plugins: 'Chat On Steroids Plugins' },
+        connectorApps: { core: [{ appId: 'asdk_app_historical', name: 'Chat On Steroids Plugins' }],
+          desktop: [], plugins: [] } })
+    });
+    await settle();
+    live.hook.injectControl();
+    expect(live.document.querySelector<HTMLButtonElement>('.clf-manual-plugins')!.disabled).toBe(true);
+  });
+
+  it('retains its verified Plugins identity when native hints later arrive with stale cross-surface sightings', async () => {
+    const localCore = 'asdk_app_verified_core';
+    const localPlugins = 'asdk_app_verified_plugins';
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      status: () => ({ connected: true, paired: true, port: 8765, pending: 0,
+        connectorNames: { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop',
+          plugins: 'Chat On Steroids Plugins' },
+        // A real local 2.1.35 userData history can include both IDs in both
+        // surfaces, because earlier request sightings were cross-attributed.
+        connectorApps: {
+          core: [{ appId: localCore, name: 'Chat On Steroids Core' },
+            { appId: localPlugins, name: 'Chat On Steroids Plugins' }],
+          desktop: [],
+          plugins: [{ appId: localPlugins, name: 'Chat On Steroids Plugins' },
+            { appId: localCore, name: 'Chat On Steroids Core' }]
+        }
+      })
+    });
+    await settle();
+    live.hook.injectControl();
+    const button = live.document.querySelector<HTMLButtonElement>('.clf-manual-plugins')!;
+    expect(button.disabled).toBe(false);
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: {
+        type: 'cos-core-mention', pluginList: true, candidates: [
+          { name: 'Chat On Steroids Core', path: `app://${localCore}` },
+          { name: 'Chat On Steroids Plugins', path: `app://${localPlugins}` }
+        ]
+      }
+    }));
+    await settle();
+    expect(button.disabled).toBe(false);
+    button.click();
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    // The first keystroke must not divide a word into "т @Plugins о".
+    box.textContent = 'т';
+    box.focus();
+    const selection = live.document.getSelection()!;
+    const caret = live.document.createRange();
+    caret.selectNodeContents(box);
+    caret.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(caret);
+    box.dispatchEvent(new live.window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    await settle();
+    expect(box.firstChild?.nodeType).toBe(1);
+    expect(box.querySelector('[app-mention-path]')?.getAttribute('app-mention-path')).toBe(`app://${localPlugins}`);
+    const continuation = live.document.createTextNode('о');
+    selection.getRangeAt(0).insertNode(continuation);
+    const withoutChip = box.cloneNode(true) as HTMLElement;
+    withoutChip.querySelector('[app-mention-path]')?.remove();
+    expect(withoutChip.textContent?.trim()).toBe('то');
+  });
+
+  it('opts in only for this chat and adds visible Plugins to manual drafts, never Send', async () => {
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
+        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)',
+        plugins: 'Chat On Steroids Plugins (Windows)' } })
+    });
+    await settle();
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    const sent: unknown[] = [];
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => sent.push('sent'));
+    const plugin = () => live!.document.querySelector<HTMLButtonElement>('.clf-manual-plugins')!;
+    live.hook.injectControl();
+    expect(plugin().getAttribute('aria-pressed')).toBe('false');
+    box.textContent = 'Please continue painting';
+    box.dispatchEvent(new live.window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    await settle();
+    expect(box.querySelector('[app-mention-path]')).toBeNull();
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com',
+      data: { type: 'cos-core-mention', pluginList: true, candidates: [
+        { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other' },
+        { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_painter' }
+      ] }
+    }));
+    live.hook.injectControl();
+    plugin().click();
+    expect(plugin().getAttribute('aria-pressed')).toBe('true');
+    expect(box.querySelector('[app-mention-path]')?.getAttribute('app-mention-path')).toBe('app://asdk_app_painter');
+    expect(sent).toHaveLength(0);
+    // Removing the token from an existing draft is the human's decision.
+    box.querySelector('[app-mention-path]')?.remove();
+    box.textContent = 'I intentionally removed the token';
+    box.dispatchEvent(new live.window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    await settle();
+    expect(box.querySelector('[app-mention-path]')).toBeNull();
+    // Once the old draft is gone, a fresh manual draft gets one visible token.
+    box.replaceChildren();
+    live.hook.injectControl();
+    box.textContent = 'Next painting pass';
+    box.dispatchEvent(new live.window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    await settle();
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+    expect(sent).toHaveLength(0);
+    // An unrelated conversation has never opted in.
+    live.dom.reconfigure({ url: 'https://chatgpt.com/c/bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee' });
+    live.hook.observe();
+    live.hook.injectControl();
+    expect(plugin().getAttribute('aria-pressed')).toBe('false');
+  });
+  it('restores the explicit Plugins opt-in in the same chat after reopening but not in other chats', async () => {
+    const settings = new Map<string, boolean>();
+    const connector = () => ({ connected: true, paired: true, port: 8765, pending: 0,
+      connectorNames: { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop',
+        plugins: 'Chat On Steroids Plugins' } });
+    live = await harness(`https://chatgpt.com/c/${chatA}`, { status: connector }, undefined, false, false, settings);
+    await settle();
+    const hints = { type: 'cos-core-mention', pluginList: true,
+      candidates: [{ name: 'Chat On Steroids Plugins', path: 'app://asdk_app_localonly' }] };
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: hints
+    }));
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-manual-plugins')!.click();
+    await settle();
+    expect(settings.get(`cosManualPlugins:${chatA}`)).toBe(true);
+    live.close();
+    live = await harness(`https://chatgpt.com/c/${chatA}`, { status: connector }, undefined, false, false, settings);
+    await settle();
+    live.hook.injectControl();
+    expect(live.document.querySelector('.clf-manual-plugins')?.getAttribute('aria-pressed')).toBe('true');
+    const editor = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    expect(editor.querySelector('[app-mention-path]')).toBeNull();
+    // The persisted opt-in does not forge an app id across reloads: the new page
+    // needs fresh provider hint evidence before it can insert anything.
+    editor.textContent = 'Draft before system hints';
+    editor.dispatchEvent(new live.window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    await settle();
+    expect(editor.querySelector('[app-mention-path]')).toBeNull();
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: hints
+    }));
+    editor.textContent = 'Draft after new system hints';
+    editor.dispatchEvent(new live.window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    await settle();
+    expect(editor.querySelector('[app-mention-path]')?.getAttribute('app-mention-path')).toBe('app://asdk_app_localonly');
   });
 
   it.each([
@@ -11784,6 +12386,50 @@ describe('a content script reloaded into a turn already in flight', () => {
     expect(order.indexOf('bind')).toBeLessThan(order.indexOf('events'));
   });
 
+  it('allows browser recovery after the bridge expires an unattributed-tool hold', async () => {
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    live = await harness(`https://chatgpt.com/c/${conversationId}`, {
+      activity: () => activity({ activeTurnId: 'g-old-run-0-4', pendingTools: 1, pendingOwnTools: 0 })
+    }, midTurn);
+    live.hook.observe();
+    await settle();
+    await live.hook.pullActivity();
+    await settle();
+
+    // The total count still includes the anonymous call for compaction's machine-settle
+    // barrier. Only the browser repair uses the bridge's bounded, chat-aware hold.
+    const check = await live.runtimeMessage({ type: 'clf-repair-check', conversationId, recoveryToolHold: false });
+    expect(check).toMatchObject({ safe: true });
+  });
+
+  it('keeps this chat\'s exact tool call as a page veto after the unknown-call grace expires', async () => {
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    live = await harness(`https://chatgpt.com/c/${conversationId}`, {
+      activity: () => activity({ activeTurnId: 'g-old-run-0-4', pendingTools: 1, pendingOwnTools: 1 })
+    }, midTurn);
+    live.hook.observe();
+    await settle();
+    await live.hook.pullActivity();
+    await settle();
+
+    const check = await live.runtimeMessage({ type: 'clf-repair-check', conversationId, recoveryToolHold: false });
+    expect(check).toMatchObject({ safe: false, why: 'tool-running' });
+  });
+
+  it('keeps the total pendingTools veto when an older bridge omits the ownership fields', async () => {
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    live = await harness(`https://chatgpt.com/c/${conversationId}`, {
+      activity: () => activity({ activeTurnId: 'g-old-run-0-4', pendingTools: 1 })
+    }, midTurn);
+    live.hook.observe();
+    await settle();
+    await live.hook.pullActivity();
+    await settle();
+
+    const check = await live.runtimeMessage({ type: 'clf-repair-check', conversationId });
+    expect(check).toMatchObject({ safe: false, why: 'tool-running' });
+  });
+
   it('does not take an adopted turn\'s existing tool calls for new progress after a reload (#1086)', async () => {
     // 2.1.27, live: after the prime's turn, every Goal pickup reloaded the chat and was then refused
     // with "the page showed a new tool call" for seven minutes. The reloaded page's first look at the
@@ -16403,6 +17049,172 @@ describe('the Compact & resume control', () => {
     expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('clear the message box');
   });
 
+  it('sends an automatic handoff once after its permitted editor remounts', async () => {
+    const prompt = 'write the automatic handoff brief';
+    let restoreEditor = () => {};
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          const detached = live!.document.querySelector('#prompt-textarea') as HTMLElement;
+          const marker = live!.document.createComment('editor remount');
+          restoreEditor = () => marker.replaceWith(detached);
+          expect(detached.textContent).toContain(prompt);
+          detached.replaceWith(marker);
+          return { ok: true, data: { allowed: true } };
+        }
+        if (message.sourceLost) return { ok: true, data: { aborted: true, job: null } };
+        return { ok: true, data: { started: true, token: 'audit-remount', prompt,
+          job: { sessionId: 'audit-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    // The harness normally fires all deadlines immediately. Keep only the editor
+    // wait deadline pending; let the test itself drive the DOM remount event.
+    const normalTimeout = live.window.setTimeout;
+    live.window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: any[]) =>
+      delay === live!.hook.INTERRUPT_WAIT_MS ? 0 : normalTimeout(fn, delay, ...args)) as typeof live.window.setTimeout;
+    const compacting = live.hook.startCompact(true);
+    await vi.waitFor(() => expect(live!.sent.some(m => m.sourceAttempt)).toBe(true), { timeout: 10_000 });
+    restoreEditor();
+    await compacting;
+    expect(sends()).toBe(1);
+    expect(live.sent.filter(m => m.sourceAttempt)).toHaveLength(1);
+    expect(live.sent.filter(m => m.sourceDispatch)).toHaveLength(1);
+    expect(live.sent.some(m => m.sourceLost), 'editor remount must not retire the auto ticket').toBe(false);
+  });
+  it('reclaims a pre-dispatch automatic attempt when the page reloads during the editor-remount wait', async () => {
+    const prompt = 'write the automatic handoff brief';
+    const token = 'reload-during-remount';
+    let checkpoint = 'not-attempted';
+    const sentAcrossDocuments: Array<Record<string, any>> = [];
+    const replies = {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: (message: Record<string, any>) => {
+        if (message.sourceAttempt) {
+          expect(checkpoint).toBeOneOf(['not-attempted', 'attempted-unresolved']);
+          checkpoint = 'attempted-unresolved';
+          if (sentAcrossDocuments.filter(m => m.sourceAttempt).length === 0) {
+            live!.document.querySelector('#prompt-textarea')!.remove();
+          }
+          sentAcrossDocuments.push(message);
+          return { ok: true, data: { allowed: true, checkpoint: { state: checkpoint, messageId: null } } };
+        }
+        if (message.sourceDispatch) {
+          expect(checkpoint).toBe('attempted-unresolved');
+          checkpoint = 'dispatched-unresolved';
+          sentAcrossDocuments.push(message);
+          return { ok: true, data: { armed: true } };
+        }
+        if (message.sourceLost) sentAcrossDocuments.push(message);
+        return { ok: true, data: { started: true, token, prompt,
+          sourceSend: { state: checkpoint, messageId: null },
+          job: { sessionId: 'reload-session', stage: 'handoff-pending', automatic: true, busy: true,
+            sourceSend: { state: checkpoint, messageId: null }, handoffId: null, error: null } } };
+      }
+    };
+    live = await harness(undefined, replies);
+    live.hook.injectControl();
+    // Keep the editor-remount deadline pending until the first document disappears.
+    const first = live;
+    const originalTimeout = first.window.setTimeout;
+    first.window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: any[]) =>
+      delay === first.hook.INTERRUPT_WAIT_MS ? 0 : originalTimeout(fn, delay, ...args)) as typeof first.window.setTimeout;
+    void first.hook.startCompact(true);
+    await vi.waitFor(() => expect(sentAcrossDocuments.filter(m => m.sourceAttempt)).toHaveLength(1), { timeout: 10_000 });
+    expect(checkpoint).toBe('attempted-unresolved');
+    expect(first.sent.some(m => m.sourceDispatch || m.sourceLost)).toBe(false);
+    first.close();
+
+    // The next document sees the durable WAL checkpoint, not an already-dispatched Send.
+    live = await harness(undefined, replies);
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    await live.hook.startCompact(true);
+    expect(sentAcrossDocuments.filter(m => m.sourceAttempt)).toHaveLength(2);
+    expect(sentAcrossDocuments.filter(m => m.sourceDispatch)).toHaveLength(1);
+    expect(sentAcrossDocuments.some(m => m.sourceLost)).toBe(false);
+    expect(checkpoint).toBe('dispatched-unresolved');
+    expect(sends()).toBe(1);
+  });
+  it('preserves a user-edited draft after the permitted automatic handoff editor remounts', async () => {
+    const prompt = 'write the automatic handoff brief';
+    let restoreEditor = () => {};
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          const detached = live!.document.querySelector('#prompt-textarea') as HTMLElement;
+          const marker = live!.document.createComment('editor remount');
+          detached.replaceWith(marker);
+          restoreEditor = () => { detached.textContent = 'my changed draft'; marker.replaceWith(detached); };
+          return { ok: true, data: { allowed: true } };
+        }
+        if (message.sourceLost) return { ok: true, data: { aborted: true, job: null } };
+        return { ok: true, data: { started: true, token: 'edited-remount', prompt,
+          job: { sessionId: 'edited-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    const normalTimeout = live.window.setTimeout;
+    live.window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: any[]) =>
+      delay === live!.hook.INTERRUPT_WAIT_MS ? 0 : normalTimeout(fn, delay, ...args)) as typeof live.window.setTimeout;
+    const compacting = live.hook.startCompact(true);
+    await vi.waitFor(() => expect(live!.sent.some(m => m.sourceAttempt)).toBe(true), { timeout: 10_000 });
+    restoreEditor();
+    await compacting;
+    expect(composerText(live.document)).toBe('my changed draft');
+    expect(sends()).toBe(0);
+    expect(live.sent.some(m => m.sourceDispatch)).toBe(false);
+    expect(live.sent.filter(m => m.sourceLost)).toHaveLength(1);
+  });
+
+  it('keeps a pre-dispatch automatic ticket recoverable when the claimed editor never remounts', async () => {
+    const prompt = 'write the automatic handoff brief';
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          live!.document.querySelector('#prompt-textarea')!.remove();
+          return { ok: true, data: { allowed: true } };
+        }
+        return { ok: true, data: { started: true, token: 'missing-remount', prompt,
+          job: { sessionId: 'missing-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    await live.hook.startCompact(true);
+    expect(sends()).toBe(0);
+    expect(live.sent.some(m => m.sourceDispatch)).toBe(false);
+    expect(live.sent.some(m => m.sourceLost)).toBe(false);
+    expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('message box changed');
+  });
+  it('does not insert an old handoff into a different chat after a source navigation', async () => {
+    const prompt = 'write the automatic handoff brief';
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
+      compact: message => {
+        if (message.sourceAttempt) {
+          live!.dom.reconfigure({ url: 'https://chatgpt.com/c/cccccccc-dddd-eeee-ffff-aaaaaaaaaaaa' });
+          const editor = live!.document.querySelector('#prompt-textarea')!;
+          editor.replaceWith(live!.document.createElement('div'));
+          return { ok: true, data: { allowed: true } };
+        }
+        return { ok: true, data: { started: true, token: 'navigated-remount', prompt,
+          job: { sessionId: 'navigated-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    live.hook.injectControl();
+    const sends = watchSend(live.document);
+    await live.hook.startCompact(true);
+    expect(sends()).toBe(0);
+    expect(live.sent.some(m => m.sourceAttempt)).toBe(true);
+    expect(live.sent.some(m => m.sourceDispatch)).toBe(false);
+    expect(live.document.body.textContent).not.toContain(prompt);
+  });
   it('keeps an automatic ticket recoverable when the composer itself is transiently missing', async () => {
     const automaticJob = {
       sessionId: 's-auto-missing-composer',
@@ -22613,6 +23425,34 @@ describe('the goal loop', () => {
     expect(acks(live)).toHaveLength(0);
   });
 
+  it('fork lifecycle: a native Stop while a Goal continuation is prepared never dispatches that old text', async () => {
+    let draft: ReturnType<typeof readyDraft> | null = null;
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => feed(draft)()
+    }, () => undefined, false, true);
+    const button = live.document.querySelector<HTMLButtonElement>('[data-testid="send-button"]')!;
+    button.disabled = true;
+    const sends = watchSend(live.document);
+    draft = readyDraft('Old automatic continuation');
+    const pulling = live.hook.pullActivity();
+    await settle();
+    expect(composerText(live.document)).toBe('Old automatic continuation');
+    // Native work resumed before the delayed Send, then the person pressed Stop.
+    // Leave the app feed stale until the prepared send is checked.
+    startGenerating(live.document); live.hook.observe(); await settle();
+    const stop = live.document.querySelector('[data-testid="stop-button"]')!;
+    expect(stop).not.toBeNull();
+    live.trustedClick(stop);
+    stopGenerating(live.document);
+    live.hook.observe();
+    button.disabled = false;
+    await pulling; await settle();
+    expect(sends()).toBe(0);
+    expect(acks(live).filter(row => row.nativeBusy !== true)).toHaveLength(0);
+    expect(composerText(live.document)).not.toContain('Old automatic continuation');
+  });
+
   it.each(['off', 'new-token', 'editor', 'queue'])('rechecks the exact Goal authority when delayed Send becomes ready (%s)', async change => {
     let draft: ReturnType<typeof readyDraft> | null = null, enabled = true, queuePending = false;
     live = await harness(`https://chatgpt.com/c/${CHAT}`, {
@@ -24613,6 +25453,54 @@ describe('the goal loop', () => {
    * on again behind the control that had just turned it off. The typed sentence is kept
    * throughout — Off makes Save inert, it does not throw the writing away.
    */
+  it.each([false, true])('ignores a named save reply from a previous visit (failure=%s)', async failed => {
+    const other = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+    const replies: Array<(value: unknown) => void> = [];
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: message => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null,
+        goal: { enabled: false, own: true, mode: 'goal', hasKey: true, model: MODEL,
+          objective: message.conversationId === CHAT ? 'Task A' : 'Task B', blocked: '', objectiveSavePending: true } } }),
+      goal_objective: () => new Promise(resolve => replies.push(resolve))
+    });
+    const save = () => live!.document.querySelector('.clf-menu-goal-save') as HTMLButtonElement;
+    const edit = async (text: string) => {
+      await live!.hook.pullActivity();
+      live!.hook.injectControl();
+      if (!(live!.document.querySelector('[data-clf-goal-input]'))) {
+        const link = live!.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement;
+        link.click();
+      }
+      const box = live!.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
+      box.value = text;
+      box.dispatchEvent(new live!.window.Event('input', { bubbles: true }));
+      expect(save().disabled).toBe(false);
+      save().click();
+      await settle();
+    };
+    await live.hook.pullActivity();
+    live.hook.injectControl();
+    live.hook.toggleMenu();
+    await edit('New task A');
+    expect(replies).toHaveLength(1);
+    live.dom.reconfigure({ url: `https://chatgpt.com/c/${other}` });
+    live.hook.observe();
+    await settle();
+    await edit('New task B');
+    expect(replies).toHaveLength(2);
+    replies[0]!(failed ? { ok: false, error: 'old save failed' } : { ok: true, data: { enabled: true, mode: 'goal', objective: 'New task A' } });
+    await settle();
+    const currentEditor = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement | null;
+    expect(currentEditor, 'the old save must not close the new chat editor').not.toBeNull();
+    expect(currentEditor?.value).toBe('New task B');
+    expect(save().disabled).toBe(true);
+    expect(live.document.body.textContent).not.toContain('old save failed');
+    expect(live.sent.filter(message => message.type === 'goal_draft' && message.conversationId === other)).toHaveLength(0);
+    replies[1]!({ ok: false, error: 'current save failed' });
+    await settle();
+    expect(save().disabled).toBe(false);
+  });
+
   it('follows the mode slider with an open editor, and will not save into Off', async () => {
     let enabled = true;
     let mode = 'goal';
@@ -24910,6 +25798,85 @@ describe('the goal loop', () => {
      * answer, or the Off somebody just chose would leave the loop running with no control left
      * anywhere in the sheet that claimed to have stopped it.
      */
+    it.each(['already Off', 'same chat', 'other chat', 'newer pending save', 'completed own save', 'stop during refresh', 'busy settings'])('reconciles a slow named save (%s)', async scenario => {
+      let finishSave!: (reply: unknown) => void;
+      let finishSetting: ((reply: unknown) => void) | undefined;
+      let pending = scenario === 'already Off', objective = 'old task', stopOnRead = false;
+      const clickOff = () => (live!.document.querySelector('.clf-menu-mode-option[data-clf-mode="off"]') as HTMLButtonElement).click();
+      live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+        ...goalReplies(),
+        activity: () => {
+          if (stopOnRead) { stopOnRead = false; clickOff(); }
+          return { ok: true, data: {
+            entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null,
+            context: { auto: false, threshold: 300_000, warn: 300_000, limit: 400_000 },
+            goal: { enabled: !pending, own: true, mode: 'goal', hasKey: true,
+              model: MODEL, objective, blocked: '', objectiveSavePending: pending }
+          } };
+        }
+      });
+      live.reply.set('goal_objective', () => new Promise(resolve => { finishSave = resolve; }));
+      if (scenario === 'other chat') live.reply.set('settings_set', () =>
+        finishSetting ? { ok: true, data: {} } : new Promise(resolve => { finishSetting = resolve; }));
+      await live.hook.pullActivity();
+      live.hook.injectControl();
+      live.hook.toggleMenu();
+      if (pending) {
+        expect(live.document.querySelector('.clf-menu-mode-option[data-clf-mode="off"]')?.getAttribute('aria-checked')).toBe('true');
+        clickOff(); await settle();
+        expect(live.sent.filter(m => m.type === 'settings_set')).toEqual([expect.objectContaining({ goal: false, conversationId: CHAT })]);
+        return;
+      }
+      (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
+      const input = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
+      input.value = 'new task';
+      input.dispatchEvent(new live.window.Event('input', { bubbles: true }));
+      (live.document.querySelector('.clf-menu-goal-save') as HTMLButtonElement).click();
+      await settle();
+      if (scenario.endsWith('save') || scenario === 'stop during refresh') {
+        pending = true; await live.hook.pullActivity();
+        if (scenario !== 'newer pending save') { pending = false; objective = 'new task'; }
+        stopOnRead = scenario === 'stop during refresh';
+        finishSave({ ok: true, data: { objective: 'new task', enabled: true, mode: 'goal' } });
+        await settle();
+        expect(live.sent.filter(message => message.type === 'goal_draft')).toHaveLength(scenario === 'completed own save' ? 1 : 0);
+        if (scenario === 'stop during refresh') expect(live.sent.filter(message => message.type === 'settings_set')).toHaveLength(2);
+        else expect(live.document.querySelector(`.clf-menu-mode-option[data-clf-mode="${pending ? 'off' : 'goal'}"]`)?.getAttribute('aria-checked')).toBe('true');
+        return;
+      }
+      clickOff();
+      await settle();
+      expect(live.sent.filter(message => message.type === 'settings_set')).toHaveLength(1);
+      if (scenario === 'busy settings') {
+        live.reply.set('settings_set', m => typeof m.autoCompact === 'boolean' ? new Promise(resolve => { finishSetting = resolve; }) : { ok: true, data: {} });
+        (live.document.querySelector('[data-clf-row="autoCompact"]') as HTMLButtonElement).click(); await settle();
+        expect(finishSetting).toBeTypeOf('function');
+      }
+      finishSave({ ok: true, data: { objective: 'new task', enabled: true, mode: 'goal' } });
+      await settle();
+      if (scenario === 'other chat') {
+        live.dom.reconfigure({ url: 'https://chatgpt.com/c/bbbbbbbb-cccc-dddd-eeee-ffffffffffff' });
+        live.hook.observe(); await settle();
+      }
+      finishSetting?.({ ok: true, data: {} }); await settle();
+      expect(live.sent.filter(message => message.type === 'settings_set' && typeof message.goal === 'boolean')).toEqual([
+        expect.objectContaining({ conversationId: CHAT, goal: false }),
+        ...(scenario === 'other chat' ? [] : [expect.objectContaining({ conversationId: CHAT, goal: false })])
+      ]);
+      expect(live.sent.filter(message => message.type === 'goal_draft')).toHaveLength(0);
+    });
+    it('offers a safe named retry from Off only for an interrupted objective save', async () => {
+      await open();
+      const held = { enabled: false, own: true, mode: 'loop', hasKey: true, model: MODEL,
+        objective: 'Finish the report', blocked: '', objectiveSavePending: true };
+      const view = sheet(held);
+      expect(view.mode!.value).toBe('off');
+      expect(view.objective).toMatchObject({ savable: true, mode: 'loop', driving: 'loop' });
+      expect(view.objective.actions[0]).toMatchObject({ disabled: false, mode: 'loop' });
+      expect(sheet({ ...held, objectiveSavePending: false }).objective.savable).toBe(false);
+      expect(sheet({ ...held, blocked: 'worker' }).objective.available).toBe(false);
+    });
+
     it('lets a chat that answered for itself sit at Off with its task still written down', async () => {
       await open();
       const carried = {
@@ -26778,6 +27745,52 @@ describe('edit and resubmit (#365)', () => {
     expect(await live!.runtimeMessage(offer())).toEqual({ ok: false });
     expect(claims).toEqual([]);
     expect(openQuestionEdit).not.toHaveBeenCalled();
+  });
+});
+
+describe('manual chat resync', () => {
+  it('refuses a foreign conversation and never manufactures a session when the app has none', async () => {
+    const id = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const other = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const live = await harness('https://chatgpt.com/c/' + id, {
+      activity: () => ({ ok: true, data: { sessionId: null, stream: [], userAnchors: [] } })
+    });
+    try {
+      const count = live.sent.filter(row => row.type === 'activity').length;
+      expect(await live.runtimeMessage({ type: 'clf-chat-resync', conversationId: other })).toEqual({ ok: false, reason: 'wrong-document' });
+      expect(live.sent.filter(row => row.type === 'activity')).toHaveLength(count);
+      expect(await live.runtimeMessage({ type: 'clf-chat-resync', conversationId: id })).toEqual({ ok: false, reason: 'no-session' });
+      expect(live.sent.filter(row => row.type === 'activity').length).toBeGreaterThan(count);
+    } finally { live.close(); }
+  });
+
+  it('takes a fresh recorder scan and acknowledges an existing exact session', async () => {
+    const id = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const live = await harness('https://chatgpt.com/c/' + id, {
+      activity: () => ({ ok: true, data: { sessionId: 'recorded-session', stream: [], userAnchors: [] } })
+    });
+    const window = live.window as any;
+    const instant = window.setTimeout;
+    window.setTimeout = (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms);
+    const answer = (event: any) => {
+      if (event.data?.source !== 'clf-fiber-ask') return;
+      window.dispatchEvent(new window.MessageEvent('message', { source: window, data: {
+        source: 'clf-fiber-reply', nonce: event.data.nonce, scanToken: event.data.nonce,
+        v: fiberVersion, scanOk: true, rows: [], turns: []
+      } }));
+    };
+    window.addEventListener('message', answer);
+    try {
+      const count = live.sent.filter(row => row.type === 'activity').length;
+      for (let i = 0; i < 350; i++) live.hook.emit({ kind: 'progress', text: 'resync-batch-' + i });
+      expect(await live.runtimeMessage({ type: 'clf-chat-resync', conversationId: id })).toEqual({ ok: true, conversationId: id });
+      expect(live.sent.filter(row => row.type === 'events').length).toBeGreaterThanOrEqual(2);
+      expect(live.sent.filter(row => row.type === 'activity').length).toBeGreaterThan(count);
+    } finally {
+      window.removeEventListener('message', answer);
+      window.setTimeout = instant;
+      live.close();
+    }
   });
 });
 

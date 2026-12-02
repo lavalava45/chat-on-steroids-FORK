@@ -42,7 +42,8 @@ import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from '
 import { acceptWebChatTitle, offerWebChatTitleCheck } from './web-chat-title.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage } from './session/usage.js';
-import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
+import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, completeBrowserDecision, listInputs, enqueueInput, editQueuedInput, cancelInput, reorderQueuedInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, lostBrowserOpening, queuedInputOfferBlocker, continueAsOrdinaryMessage, ownUnsentTexts, retireMismatchedRecoveryInput, withdrawOwnContinuesAfterStop, ownSentResidue, noteInputHeld } from './session/input.js';
+import { queuedFollowup } from '../shared/input.js';
 /**
  * The local bridge between the Chrome extension and this app.
  *
@@ -52,9 +53,8 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
  *
  * What keeps it safe:
  *   · 127.0.0.1 only, never 0.0.0.0
- *   · the only unauthenticated routes are /hello (a fixed identifying string) and
- *     /pair, which issues the token to a caller on 127.0.0.1 — see the route for what
- *     that deliberately does and does not buy
+ *   · the only unauthenticated routes are /hello (identification) and /pair
+ *     (a credential issued only after explicit app-side approval)
  *   · every other route needs the bearer token issued by /pair, compared in
  *     constant time, and stored encrypted rather than in config.json
  *   · the Origin must be a chrome-extension:// (or Firefox's moz-extension://) origin, so a web page cannot drive it
@@ -105,6 +105,7 @@ import {
   goalReplySourceTurn,
   consumeGoalReplyForInputNow,
   goalSwitchFor,
+  goalObjectiveSavePending,
   goalViewFor, goalOutcomeFor,
   pendingGoalReplies,
   recordGoalPickupAttemptNow,
@@ -115,6 +116,7 @@ import {
   setGoalReplyActiveNow,
   withdrawSilenceGoalReplyNow,
   setGoalObjectiveNow,
+  beginNamedGoalSave, commitNamedGoalSave, namedGoalSaveCurrent,
   setGoalSwitchNow,
   startGoalDraft,
   onGoalChange
@@ -127,11 +129,11 @@ import {
   closeConversation,
   liveConversations,
   noteChatOrigin,
+  notifyChanged,
   onNonExtensionSessionChange,
   recordAgentMessage,
   recordChatObservations,
   recordRequestEvidence,
-  notifyChanged,
   recordNote,
   recordProgress,
   ResumeDestinationPendingError,
@@ -151,6 +153,7 @@ import {
   conversationWasSuperseded,
   findSessionByConversation,
   getSession,
+  markHostStopRequestedTurn,
   readSessionPlan,
   readSessionUserRequests,
   indexedSessions,
@@ -375,6 +378,26 @@ const COMMANDS_STATE = 'bridge-commands';
 const BROWSER_DISCONNECTED = '!browser-disconnected';
 let browserCredentialEpoch = 0;
 let browserCredentialQueue: Promise<void> = Promise.resolve();
+type BrowserPairingApprover = (origin: string | null, reconnect: boolean) => Promise<boolean>;
+let browserPairingApprover: BrowserPairingApprover | null = null;
+let pendingBrowserPairing: Promise<boolean> | null = null;
+
+/** Supplied only by the trusted main-process UI; never by a bridge request or extension header. */
+export function setBrowserPairingApprover(approver: BrowserPairingApprover | null): void {
+  browserPairingApprover = approver;
+}
+
+async function approveBrowserPairing(origin: string | null, reconnect: boolean, epoch: number): Promise<boolean> {
+  if (!browserPairingApprover) return false;
+  // No second caller, even one claiming the same Origin, may piggyback on
+  // another request's consent. Extensions serialize their own pairing calls.
+  if (pendingBrowserPairing) return false;
+  const approved = Promise.resolve().then(() => browserPairingApprover?.(origin, reconnect) ?? false)
+    .then(result => result === true, () => false);
+  pendingBrowserPairing = approved;
+  try { return await approved && epoch === browserCredentialEpoch; }
+  finally { if (pendingBrowserPairing === approved) pendingBrowserPairing = null; }
+}
 function withBrowserCredentials<T>(operation: () => Promise<T>): Promise<T> {
   const work = browserCredentialQueue.then(operation, operation);
   browserCredentialQueue = work.then(() => undefined, () => undefined);
@@ -606,6 +629,8 @@ interface CommandReceipt {
   committed: boolean;
   error: string | null;
   completedAt: number;
+  /** Durable Stop identity, retained after the browser ACK retires its command. */
+  stopTurn?: { sessionId: string; turnId: string };
 }
 
 interface DurableCommandRecord {
@@ -1344,6 +1369,15 @@ export function browserPresent(): boolean {
 /** Recent HTTP presence cannot prove that an explicit desktop send can wake Chrome now. */
 export function browserWakeConnected(): boolean { return browserWake?.connected() === true; }
 
+/** Explicit refresh: only the selected paired browser, never a synthetic turn end. */
+export async function resyncBrowserChats() {
+  const host = getConfig().ui.chatBrowser === 'cos' ? 'cos' : 'browser';
+  const result: import('./browser-wake.js').ChatResyncResult = await (browserWake?.resync(host) ?? Promise.resolve({ browsers: 0, responded: 0, tabs: 0, confirmed: 0 }));
+  logInfo(`bridge: manual chat resync confirmed ${result.confirmed}/${result.tabs} tabs, ${result.responded}/${result.browsers} browser inventories`);
+  for (const detail of result.details ?? []) logInfo(`bridge: chat resync tab ${detail.tabId} / ${detail.conversationId}: ${detail.reason}`);
+  return result;
+}
+
 const ACTIVITY_WAKE_INTERVAL_MS = 200;
 const ACTIVITY_STREAM_WAKE_CAP = 64;
 const ACTIVITY_DISCRETE_WAKE_CAP = 256;
@@ -1691,14 +1725,11 @@ function noteBrowserSeen(req: http.IncomingMessage): boolean {
 }
 
 /**
- * Forgets the token, so the next browser to ask gets a new one.
- *
- * The only remaining manual step in the extension's lifecycle, and it is a revocation
- * rather than a setup: there is nothing to press to connect.
+ * Revokes every browser credential; reconnecting requires a new app-side approval.
  */
 export async function unpair(): Promise<void> {
   // Clearing the credential is ambiguous: it is also what a fresh install or repaired
-  // secrets store looks like, and those are intentionally allowed to provision silently.
+  // secrets store looks like. Explicit revocation remains durable.
   // This impossible-as-a-token sentinel preserves the user's explicit intent across both
   // the extension's next poll and an app restart.
   ++browserCredentialEpoch;
@@ -1762,8 +1793,9 @@ function originOf(req: http.IncomingMessage): {
 } {
   const origin = req.headers.origin;
   if (typeof origin !== 'string' || origin === '') return { ok: true, origin: null };
+  if (/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return { ok: true, origin };
   // Firefox add-ons have their own extension scheme; a web page can no more forge it than Chrome's.
-  if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) return { ok: true, origin };
+  if (/^moz-extension:\/\/[0-9a-f-]{36}$/i.test(origin)) return { ok: true, origin };
   return { ok: false, origin: null };
 }
 
@@ -2560,6 +2592,7 @@ export type SessionControlsView = {
   loopAfterTurn?: boolean;
   proLoopDelivery?: boolean;
   objective: string;
+  objectiveSavePending?: boolean;
   activeTurnId: string | null;
   /**
    * A turn this chat's page still holds open although the app no longer counts it as work (its
@@ -2642,7 +2675,6 @@ export function sessionHoldsTurn(session: SessionSummary): boolean {
 }
 export async function sessionControlsFor(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
-  const control = goalSwitchFor(id);
   const blocked = goalBlockReason(id);
   const session = await getSession(sessionId);
   if (session?.conversationId !== id) throw new Error('conversation_changed');
@@ -2664,6 +2696,10 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
   const userRequests = await userRequestViews(sessionId);
   const finishWaiting = await sessionFinishWaiting(sessionId, activeTurnId, id);
   const recovery = await sessionRecoveryCountdowns(sessionId, id);
+  const goalWait = blocked || !goalActiveFor(id) ? null : draft ? draftReviewWait(id, draft.stage)
+    : await goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined);
+  const lastSummary = await stuckSummaryOffer(sessionId, session);
+  const control = goalSwitchFor(id);
   return { sessionId, plan, userRequests, conversationId: id, activeTurnId, heldTurnId, finishHeld,
     recovery,
     queueAtFinish: !blocked && inputPolicy.queueAtFinish, canInject: !blocked && inputPolicy.canInject,
@@ -2671,15 +2707,15 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     finishGoalDraft: getSessionFinishDraft(sessionId, activeTurnId),
     finishWaiting,
     goalDraft: draft ? { stage: draft.stage, model: draft.model, text: draft.text.slice(-8000), error: draft.error } : null,
-    goalWait: blocked || !goalActiveFor(id) ? null : draft ? draftReviewWait(id, draft.stage)
-      : await goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined),
+    goalWait,
     stopPending: commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === activeTurnId),
     objective: goalObjectiveFor(id),
+    ...(goalObjectiveSavePending(id) ? { objectiveSavePending: true } : {}),
     loopAfterTurn: control.afterTurn,
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session), pageless: pagelessChats.has(id) };
+    blocked, job: resumeJobFor(sessionId), lastSummary, pageless: pagelessChats.has(id) };
 }
 
 /**
@@ -2847,6 +2883,16 @@ async function stuckSummaryOffer(sessionId: string, session: SessionSummary): Pr
   const source = saved.provenance?.sourceConversationId;
   return { handoffId: saved.id, createdAt: saved.createdAt, earlierChat: !!source && source !== session.conversationId };
 }
+/** Stop intent remains authoritative even after the native browser ACK retires its command. */
+export function hostStopRequestedFor(sessionId: string, turnId: string): boolean {
+  return commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === turnId) ||
+    commandReceipts.some(r => r.stopTurn?.sessionId === sessionId && r.stopTurn.turnId === turnId);
+}
+const hostStopListeners = new Set<(sessionId: string, turnId: string) => void>();
+export function onHostStopRequested(listener: (sessionId: string, turnId: string) => void): () => void {
+  hostStopListeners.add(listener);
+  return () => { hostStopListeners.delete(listener); };
+}
 /** One absolute budget includes opening an absent tab and native hydration. */
 export const STOP_COMMAND_TIMEOUT_MS = 120_000;
 async function stopUserAnchor(sessionId: string, turnId: string): Promise<string | undefined> {
@@ -3001,10 +3047,14 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     if (!commands.includes(command) || (command.claimedAt === null && !await persistCommandLease(command, null, Date.now())))
       throw new Error('stop_request_not_durable');
     await assertCurrent();
+    if (!await markHostStopRequestedTurn(sessionId, id, expectedTurnId)) throw new Error('stop_turn_changed_before_commit');
     await releaseSessionFinish(sessionId, expectedTurnId, 'stop');
     await assertCurrent();
   } catch (error) { retire(command, 'stop request could not be saved or its turn changed'); throw error; }
   armDeadline(command);
+  for (const listener of hostStopListeners) {
+    try { listener(sessionId, expectedTurnId); } catch { /* Observers cannot change Stop ownership. */ }
+  }
   await revokeSilenceInputs(sessionId);
   endActivity(id);
   repairsInFlight.delete(id);
@@ -3082,41 +3132,59 @@ async function pendingStopCommands(): Promise<Array<{ id: string; conversationId
   return pending;
 }
 /** Switch activation cannot spend a live generation or silence-recovery window. */
-function activateConversationGoalReply(id: string, active: boolean): Promise<boolean> {
+function activateConversationGoalReply(id: string, active: boolean, stagedToken?: string, owns = () => true): Promise<boolean> {
+  if (!owns()) { logInfo(`goal: ${id} switch receipt superseded`); return Promise.resolve(false); }
   const grant = activeUntil.get(id);
   const idle = (silenceSourceTurnId?: string) => {
+    if (stagedToken && observationWritesInFlight) throw new Error('observation write in flight');
     const live = liveConversations().find(row => row.conversationId === id);
-    return activeUntil.get(id) === grant && runningToolCalls(id) === 0 &&
+    return owns() && activeUntil.get(id) === grant && runningToolCalls(id) === 0 &&
       (!chatIsWorking(id) || (!!silenceSourceTurnId && live?.activeTurnId === silenceSourceTurnId)) &&
       observationWritesInFlight === 0 && (!grant || grant.until <= Date.now());
   };
-  return setGoalReplyActiveNow(id, active, idle);
+  return setGoalReplyActiveNow(id, active, idle, stagedToken);
 }
 
-/** Both UIs write the existing objective/switch/ticket authorities in the same order. */
+/** Both UIs keep a named save paused until its objective and ticket are durable. */
 async function saveConversationObjective(id: string, text: string, named: 'goal' | 'loop' | null,
   assertCurrent: () => Promise<void> = async () => undefined, from = 'the ChatGPT page') {
   await assertCurrent();
   if (goalWorkerChat(id)) throw new Error('goal_worker_chat');
   if (text.trim() && await conversationWasSuperseded(id)) throw new Error('conversation_superseded');
   if (text.trim() && isChatBlocked(id)) throw new Error('chat_blocked');
-  let chatSwitch: { enabled: boolean; mode: 'goal' | 'loop' } | null = null;
+  let staged: string | undefined;
+  const on = text.trim().length > 0;
+  const durable = async <T>(part: 'switch' | 'objective' | 'ticket', write: Promise<T>): Promise<T> => {
+    try { return await write; } catch (error) {
+      if (!named && part === 'objective') throw error;
+      logWarn(`goal: ${id} ${part} was not accepted: ${(error as Error).message}`);
+      throw new Error(`goal_${part}_not_durable`);
+    }
+  };
   if (named) {
     const held = goalSwitchFor(id);
-    const on = text.trim().length > 0;
     const which = on ? named : held.enabled ? held.mode : named;
     await assertCurrent();
-    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`); }
-    catch { throw new Error('goal_switch_not_durable'); }
+    staged = await durable('switch', beginNamedGoalSave(id, which));
   }
-  await assertCurrent();
-  const objective = await setGoalObjectiveNow(id, text);
-  await assertCurrent();
-  try {
-    await activateConversationGoalReply(id,
-      goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)));
+  const assertSaveCurrent = async () => {
+    await assertCurrent();
+    if (staged && (await conversationWasSuperseded(id) || !namedGoalSaveCurrent(id, staged) || goalWorkerChat(id) || (on && isChatBlocked(id)))) {
+      logInfo(`goal: ${id} named objective save superseded or fenced`);
+      throw new Error('conversation_changed');
+    }
+  };
+  await assertSaveCurrent();
+  const objective = await durable('objective', setGoalObjectiveNow(id, text, staged));
+  await assertSaveCurrent();
+  await durable('ticket', (async () => {
+    const active = (staged ? on && !goalFencedChat(id) : goalActiveFor(id)) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id));
+    await assertSaveCurrent();
+    await activateConversationGoalReply(id, active, staged);
     forgetGoalWatch(id);
-  } catch { throw new Error('goal_ticket_not_durable'); }
+  })());
+  await assertSaveCurrent();
+  const chatSwitch = staged ? await durable('switch', commitNamedGoalSave(id, staged, on, from)) : null;
   notifyBrowserActivity(id);
   changed();
   return { objective, ...(chatSwitch ? { enabled: chatSwitch.enabled, own: true, mode: chatSwitch.mode } : {}) };
@@ -3204,17 +3272,19 @@ export async function setSessionAutomation(sessionId: string, automation: Sessio
   const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
   const wasOn = goalSwitchFor(id).enabled;
   // The existing reply setter retires drafts and durably closes the pickup for Off.
-  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from);
-  if (!loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
+  let owns = () => false;
+  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from, check => { owns = check; });
+  if (owns() && !loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
   const keyPresent = held.enabled && await goalKeyPresent(mode);
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
   const live = goalSwitchFor(id);
   await activateConversationGoalReply(id, held.enabled && live.enabled && live.mode === held.mode && !goalBlockReason(id)
-    && getConfig().sessions.record && keyPresent);
+    && getConfig().sessions.record && keyPresent, undefined, owns);
+  if (!owns()) return sessionControlsFor(sessionId);
   forgetGoalWatch(id);
   notifyBrowserActivity(id);
   changed();
-  for (const listener of automationListeners) { try { listener(sessionId, automation !== 'off', from); } catch { /* a listener never fails a switch */ } }
+  for (const listener of automationListeners) { try { listener(sessionId, held.enabled && goalSwitchFor(id).enabled, from); } catch { /* a listener never fails a switch */ } }
   if (automation === 'off' && wasOn) void releaseTabsOfEndedRun(sessionId, `Goal or Loop was turned off${from ? ` by ${from}` : ''}`);
   return sessionControlsFor(sessionId);
 }
@@ -3452,28 +3522,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         origin
       );
     }
-    // Silent provisioning on loopback.
-    //
-    // There used to be a six-digit code here, so the user had to be looking at the app
-    // before a browser could attach. In practice both halves are the same person on the
-    // same machine, installed together, and the code was a step that failed far more
-    // often than it protected anything — the app was unreachable and the user was typing
-    // numbers. The bearer token is still real and still required on every other route; it
-    // is simply issued to whoever asks on 127.0.0.1 rather than to whoever can read the
-    // window. What that gives up is stated plainly: any program already running as this
-    // user can obtain the token, and with it read recorded ChatGPT activity and queue an
-    // "open a fresh chat" command. It can still not read a file, run anything, or change
-    // a permission — the bridge has no route that does. A web page cannot: originOf
-    // refuses anything that is not a chrome-extension:// origin, above.
-    // Automatic provisioning joins the current connection generation. Multiple
-    // browser profiles must not continually revoke each other. Legacy pairing and
-    // explicit reconnect still rotate the token; Disconnect revokes every profile.
-    const reuse = !reconnect && Boolean(body && typeof body === 'object' && !Array.isArray(body) &&
-      (body as Record<string, unknown>)['reuse'] === true);
+    // Neither a Chrome-extension Origin nor loopback access authenticates the caller.
+    // Reuse and reconnect are untrusted request flags, not user consent. Existing
+    // browser profiles keep working with their stored bearer token; a new caller
+    // must be approved in the app before it receives even an existing shared token.
+    if (!await approveBrowserPairing(origin, reconnect, credentialEpoch)) {
+      return json(res, 403, { error: 'pairing_approval_required' }, origin);
+    }
+    if (res.destroyed) return;
     const provisioned = await withBrowserCredentials(async () => {
       const stored = await getSecret('bridgeToken');
       if (credentialEpoch !== browserCredentialEpoch || (stored === BROWSER_DISCONNECTED && !reconnect)) return null;
-      const reused = reuse && !!stored && stored !== BROWSER_DISCONNECTED;
+      // Do not rotate other profiles out when a newly approved profile joins.
+      // A deliberate Disconnect, by contrast, always rotates the credential.
+      const reused = !!stored && stored !== BROWSER_DISCONNECTED;
       const token = reused ? stored : randomBytes(32).toString('base64url');
       if (!reused) await setSecret('bridgeToken', token);
       if (credentialEpoch !== browserCredentialEpoch) return null;
@@ -3762,7 +3824,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
+    if (repairHeld) await noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -3925,6 +3987,96 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     } catch { return json(res, 400, { error: 'invalid_usage' }, origin); }
   }
 
+  // A click in the native ChatGPT composer is still admitted by the same durable COS
+  // outbox as desktop messages. The background worker verifies the exact tab/document
+  // before forwarding; the bridge independently resolves the chat to one local session.
+  if (route === '/input/queue' && req.method === 'POST') {
+    let raw: unknown;
+    try { raw = await readBody(req, 24 * 1024); }
+    catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return json(res, 400, { error: 'bad_request' }, origin);
+    const body = raw as Record<string, unknown>;
+    const chatId = conversationId(body.conversationId);
+    const id = typeof body.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.id) ? body.id : null;
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const dueAt = body.dueAt;
+    const afterGoal = body.afterGoal === true;
+    if (!chatId || !id || !text || text.length > MAX_CHATGPT_MESSAGE_CHARS ||
+        !Number.isSafeInteger(dueAt) || (dueAt as number) <= 0 || !['after-turn', 'after-goal'].includes(String(body.delivery)) ||
+        afterGoal !== (body.delivery === 'after-goal'))
+      return json(res, 400, { error: 'invalid_queued_input' }, origin);
+    const session = await findSessionByConversation(chatId, { requireUnique: true });
+    if (!session || session.origin?.kind === 'worker' || isChatBlocked(chatId) || await conversationWasSuperseded(chatId))
+      return json(res, 409, { error: 'chat_unavailable' }, origin);
+    try {
+      const accepted = await enqueueInput({
+        id, sessionId: session.id, projectId: session.projectId ?? null, text,
+        mode: 'after-turn', ...(afterGoal ? { afterGoal: true as const } : {}),
+        dueAt: dueAt as number, model: null, reasoningEffort: null
+      }, undefined, { nativeBrowserQueue: true });
+      wakeBrowserWork();
+      return json(res, 200, { ok: true, id: accepted.id, state: accepted.state }, origin);
+    } catch (error) {
+      return json(res, 409, { error: 'queue_rejected', message: String(error instanceof Error ? error.message : error).slice(0, 180) }, origin);
+    }
+  }
+  // A ChatGPT tab may inspect and manage only the pending tickets of its exact,
+  // currently bound COS session. The extension checks the owning document again;
+  // the bridge repeats the identity and state checks and all writes use the
+  // outbox's serialized edit/cancel/reorder transactions.
+  if (route === '/input/queue-manage' && req.method === 'POST') {
+    let raw: unknown;
+    try { raw = await readBody(req, 24 * 1024); }
+    catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return json(res, 400, { error: 'bad_request' }, origin);
+    const body = raw as Record<string, unknown>;
+    const chatId = conversationId(body.conversationId);
+    const action = body.action;
+    if (!chatId || !['list', 'edit', 'cancel', 'reorder'].includes(String(action)))
+      return json(res, 400, { error: 'invalid_queue_action' }, origin);
+    const session = await findSessionByConversation(chatId, { requireUnique: true });
+    if (!session || session.conversationId !== chatId || session.origin?.kind === 'worker' ||
+        isChatBlocked(chatId) || await conversationWasSuperseded(chatId))
+      return json(res, 409, { error: 'chat_unavailable' }, origin);
+    const rows = await listInputs();
+    const owned = (row: (typeof rows)[number]): boolean =>
+      row.sessionId === session.id && (row.conversationId === chatId ||
+        (row.state === 'queued' && !!row.conversationId && session.chatIds.includes(row.conversationId))) && queuedFollowup(row) &&
+      !row.recovery && !row.finishOwner && !row.stages?.length;
+    const waiting = rows.filter(row => owned(row) && ['queued', 'browser'].includes(row.state))
+      .sort((a, b) => (a.queueOrder ?? Number.MAX_SAFE_INTEGER) - (b.queueOrder ?? Number.MAX_SAFE_INTEGER) ||
+        a.createdAt - b.createdAt);
+    if (action === 'list') return json(res, 200, { ok: true, count: waiting.length,
+      items: waiting.slice(0, 100).map(row => ({
+        id: row.id, text: row.text, delivery: row.afterGoal ? 'after-goal' : 'after-turn',
+        state: row.state
+      })) }, origin);
+    const id = typeof body.id === 'string' && /^[a-f0-9-]{36}$/i.test(body.id) ? body.id : '';
+    const current = rows.find(row => row.id === id && owned(row) && row.state === 'queued');
+    if (action === 'reorder') {
+      const ids = body.ids;
+      const mutable = rows.filter(row => row.sessionId === session.id && queuedFollowup(row) &&
+        !row.recovery && row.state === 'queued');
+      if (!Array.isArray(ids) || !ids.length || ids.length !== mutable.length ||
+          ids.some(item => typeof item !== 'string') || !mutable.every(owned) ||
+          new Set(ids).size !== ids.length || !mutable.every(row => ids.includes(row.id)))
+        return json(res, 409, { error: 'queue_changed' }, origin);
+      const ok = await reorderQueuedInputs(session.id, ids, chatId);
+      return json(res, ok ? 200 : 409, { ok, ...(ok ? {} : { error: 'queue_changed' }) }, origin);
+    }
+    if (!current) return json(res, 409, { error: 'queue_changed' }, origin);
+    if (action === 'cancel') {
+      const ok = await cancelInput(id, chatId);
+      return json(res, ok ? 200 : 409, { ok, ...(ok ? {} : { error: 'queue_changed' }) }, origin);
+    }
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!text || text.length > MAX_CHATGPT_MESSAGE_CHARS)
+      return json(res, 400, { error: 'invalid_queue_text' }, origin);
+    try {
+      const ok = await editQueuedInput(id, text, undefined, chatId);
+      return json(res, ok ? 200 : 409, { ok, ...(ok ? {} : { error: 'queue_changed' }) }, origin);
+    } catch { return json(res, 409, { error: 'queue_edit_refused' }, origin); }
+  }
   if (route === '/input/opening-unavailable' && req.method === 'POST') {
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) ||
@@ -4127,9 +4279,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       !stopRequestedFor(conversationId) && await attributionRepairAllowed(repair, session) &&
       await assistantRepairCurrent(conversationId, repair) && await silenceRepairCurrent(conversationId, repair) &&
       compactionRepairCurrent(conversationId, repair);
+    const recoveryToolHold = browserRecoveryToolHold(conversationId, repair);
     // An observation still publishing can revoke this handout. Refuse this
     // claim transiently; the same unclaimed token remains eligible to be checked.
-    const allowed = current && observationWritesInFlight === 0 && repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed;
+    const allowed = current && !recoveryToolHold && observationWritesInFlight === 0 &&
+      repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed;
     if (!allowed) {
       // The page is there and asked: this offer is not one nobody picked up (#1922). Say why it
       // was refused, once a minute per chat and reason, so "never asked" and "refused" differ.
@@ -4153,7 +4307,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (repair.attribution && repair.attribution.incident.firstAttemptAt === null)
         repair.attribution.incident.firstAttemptAt = Date.now();
     }
-    return json(res, 200, { allowed }, origin);
+    return json(res, 200, { allowed, recoveryToolHold }, origin);
   }
 
   if (route === '/correlations' && req.method === 'POST') {
@@ -4597,6 +4751,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // This chat's own goal, and never a worker's: the loop is off there whatever is
       // stored, and reporting one would let the page offer to drive a chat the prime owns.
       objective: superseded || goalWorkerChat(id) ? '' : goalObjectiveFor(id),
+      ...(!superseded && !goalWorkerChat(id) && goalObjectiveSavePending(id) ? { objectiveSavePending: true } : {}),
       // Why the switch is drawn off when the user did not turn it off. Without this the
       // menu says "Goal off" in a worker chat and looks like a setting that failed to save.
       // 'blocked' is the user's own block from the app, which suspends the loop with the
@@ -4635,6 +4790,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           bootstrapMessageId: null,
           nextSince: Number.isFinite(since) ? Math.max(0, since) : 0,
           job: null,
+          // Keep the tool-ownership contract identical when the durable session has no live
+          // recorder attachment. The page may still be handed a repair for this conversation.
+          pendingTools: runningToolCalls(id),
+          pendingOwnTools: runningToolProgress(id)?.count ?? 0,
           progress: conversationProgress(id),
           goal: await goalView(),
           ...await historyRetryView(id, astraSession?.id ?? null),
@@ -4934,6 +5093,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // REQUEST_ID_GRACE_MS to file its history cannot change the workspace and must not add
         // a cross-chat 15-second tax to the machine-settle barrier.
         pendingTools: runningToolCalls(live.conversationId),
+        // Exact ownership is the page's final local veto if a new call starts after the repair handout.
+        pendingOwnTools: runningToolProgress(live.conversationId)?.count ?? 0,
         // Results this app has fully sent to ChatGPT in the open turn, at least SENT_RESULT_GRACE_MS ago.
         // ChatGPT's page no longer sees a running turn's results, so the compaction barrier falls
         // back to this when the page can see none at all (#1643 follow-up).
@@ -5813,8 +5974,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         goal: scoped ? config.goal : applyGoalSwitch(config.goal, which, goal ?? loop)
       };
     });
+    let owns = () => false;
     const chatSwitch = scoped
-      ? await setGoalSwitchNow(settingsConversation as string, which as 'goal' | 'loop', (goal ?? loop) as boolean, undefined, 'the ChatGPT page')
+      ? await setGoalSwitchNow(settingsConversation as string, which as 'goal' | 'loop', (goal ?? loop) as boolean, undefined, 'the ChatGPT page', check => { owns = check; })
       : null;
     if (auto === false) {
       try {
@@ -5833,11 +5995,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // `chatSwitch.mode === which` also covers retrying the same POST after the ticket write
       // failed but the separate switch file landed. The second request must repair the ticket
       // instead of deciding there is no transition left to perform.
-      if (before !== null && !chatSwitch.enabled) {
+      if (owns() && before !== null && !chatSwitch.enabled) {
         // The page turned a running Goal or Loop off: the run is over, so its tab claims go too (#2286).
         void (async () => {
           const owner = await findSessionByConversation(settingsConversation as string, { requireUnique: true });
-          if (owner) await releaseTabsOfEndedRun(owner.id, 'Goal or Loop was turned off by the ChatGPT page');
+          if (owner && owns()) await releaseTabsOfEndedRun(owner.id, 'Goal or Loop was turned off by the ChatGPT page');
         })();
       }
       if (before !== (chatSwitch.enabled ? chatSwitch.mode : null) || chatSwitch.mode === which) {
@@ -5847,9 +6009,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // On (including Goal <-> Loop) re-arms the latest stable final under the new mode.
           await activateConversationGoalReply(
             chatId,
-            chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode))
+            chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode)), undefined, owns
           );
-          forgetGoalWatch(chatId);
+          if (owns()) forgetGoalWatch(chatId);
         } catch (err) {
           logWarn(`bridge: Goal ticket for ${chatId} did not follow its switch — ${err instanceof Error ? err.message : String(err)}`);
           return json(res, 503, { error: 'goal_ticket_not_durable', retryable: true }, origin);
@@ -5881,6 +6043,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // on the same frame — the next poll is a second away and the Off it just chose would
           // read as an inherited one until then.
           own: chatSwitch !== null,
+          ...(scoped && goalObjectiveSavePending(settingsConversation as string) ? { objectiveSavePending: true } : {}),
           mode: chatSwitch ? chatSwitch.mode : next.goal.mode,
           ...goalProgressFor(chatSwitch ? chatSwitch.mode : next.goal.mode),
           hasKey: await goalKeyPresent(chatSwitch ? chatSwitch.mode : next.goal.mode)
@@ -6312,7 +6475,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!client || conversation !== ownedCommand.spec.conversationId || body.turnId !== ownedCommand.spec.turnId)
         return json(res, 409, { error: 'stop_identity_changed' }, origin);
       const receipt: CommandReceipt = { id, client, conversationId: conversation, outcome: status === 'sent' ? 'committed' : 'terminal-failure',
-        committed: status === 'sent', error: status === 'sent' ? null : error || 'native_stop_unavailable', completedAt: Date.now() };
+        committed: status === 'sent', error: status === 'sent' ? null : error || 'native_stop_unavailable', completedAt: Date.now(),
+        stopTurn: { sessionId: ownedCommand.spec.sessionId, turnId: ownedCommand.spec.turnId } };
       if (!await finalizeCommand(ownedCommand, receipt)) return json(res, 503, { error: 'command_receipt_not_durable' }, origin);
       changed();
       return json(res, 200, receiptReply(receipt), origin);
@@ -9335,6 +9499,32 @@ interface Repair {
 const TURN_SCOPED_REPAIRS: ReadonlySet<Repair['reason']> = new Set(['unattributed', 'assistant-error']);
 
 const repairsInFlight = new Map<string, Repair>();
+const repairUnknownToolHold = new WeakMap<Repair, number>();
+
+/**
+ * Whether a handed browser repair must still wait for local tool execution.
+ *
+ * The ordinary `pendingTools` count deliberately includes calls whose chat is not proven yet;
+ * that is correct for compaction, but it used to let an unrelated anonymous call hold a page
+ * reload forever. Exact calls of this chat and approval cards still hold without a deadline.
+ * Unknown calls get the same three-minute grace as silence recovery. An unattributed incident
+ * already owns its opening timestamp, so its later handout does not restart that budget.
+ */
+function browserRecoveryToolHold(conversationId: string, repair: Repair): boolean {
+  if (repairsInFlight.get(conversationId) !== repair || repair.state !== 'handed') return false;
+  if (approvalCardWaiting(conversationId) || runningToolProgress(conversationId)) return true;
+  if (runningToolCalls(conversationId) === 0) return false;
+
+  const grant = repair.silenceGrant ?? activeUntil.get(conversationId);
+  const grantSince = grant?.sessionId === repair.sessionId ? unknownCallHold.get(grant) : undefined;
+  const incidentSince = repair.reason === 'unattributed' ? repair.attribution?.incident.startedAt : undefined;
+  const since = grantSince ?? incidentSince ?? repairUnknownToolHold.get(repair) ?? Date.now();
+  repairUnknownToolHold.set(repair, since);
+  // Share the same per-grant clock with the Continue outbox and silence watchdog.
+  if (grant?.sessionId === repair.sessionId && !unknownCallHold.has(grant)) unknownCallHold.set(grant, since);
+  return Date.now() - since < UNKNOWN_CALL_HOLD_MS;
+}
+
 /** Exact provider Retry-After deadline for conversation-history reads. It delays browser recovery; it never creates one. */
 const providerHistoryBackoffUntil = new Map<string, number>();
 /*
@@ -9505,7 +9695,7 @@ async function silenceRepairCurrent(conversationId: string, repair: Repair): Pro
     return !!watch && !!pickup && pickup.replyId === watch.replyId &&
       Date.now() >= pickup.listenUntil && Date.now() < watch.expiresAt &&
       (!pickup.queued ? !goalDraftBusy(conversationId) : true) &&
-      runningToolCalls(conversationId) === 0 && !continuationForSession(repair.sessionId) &&
+      !browserRecoveryToolHold(conversationId, repair) && !continuationForSession(repair.sessionId) &&
       pickupWatch.get(conversationId) === watch && repairsInFlight.get(conversationId) === repair;
   }
   if (repair.reason !== 'silence' || repair.state === 'done') return true;
@@ -9513,7 +9703,7 @@ async function silenceRepairCurrent(conversationId: string, repair: Repair): Pro
   const current = () => !!grant?.turnId && activeUntil.get(conversationId) === grant &&
     repairsInFlight.get(conversationId) === repair && !stopRequestedFor(conversationId) &&
     !isChatBlocked(conversationId) && !continuationForSession(repair.sessionId) &&
-    !silenceHeldByCalls(conversationId, grant);
+    !silenceHeldByCalls(conversationId, grant, Date.now(), true);
   if (!current()) return false;
   return await silenceSourceCurrent(conversationId, grant!) && current();
 }
@@ -10013,7 +10203,8 @@ function queueBrowserRecovery(
  */
 const owedContinueDeps: OwedDeps = {
   now: () => Date.now(),
-  file: (sessionId, turnId) => fileRotationContinueAfterStop(sessionId, turnId),
+  file: (sessionId, turnId, conversationId, stillOwed) =>
+    fileRotationContinueAfterStop(sessionId, turnId, conversationId, stillOwed),
   state: async (sessionId, conversationId, since) => {
     const session = await getSession(sessionId);
     if (!session || session.conversationId !== conversationId) return 'gone';
@@ -10165,7 +10356,7 @@ async function noteRecoveryObservations(
     // Owed from here until it is sent: a page that refuses it before Send, or a stopped request that keeps
     // working, no longer leaves the chat idle (#2131).
     noteOwedContinue(conversationId, sessionId, fencedTurn, owedContinueDeps);
-    void fileRotationContinueAfterStop(sessionId, fencedTurn).then(row => {
+    void fileRotationContinueAfterStop(sessionId, fencedTurn, conversationId).then(row => {
       logInfo(row ? `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; continuing in a fresh turn`
         : `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; a message was already waiting, so it goes instead of the continue`);
       changed();
@@ -12045,6 +12236,8 @@ async function takePendingRepairs(
     ownSent?: Array<{ text: string; messageId: string }>;
     /** Raise the tab (or open the chat in front) before acting: a background tab is throttled. */
     focus: boolean;
+    /** Exact chat work or the bounded grace for a call whose owner is not yet known. */
+    recoveryToolHold: boolean;
     requiresClaim?: boolean;
     /** A silence repair whose confirmation files an automatic Continue, so an error page may be kept. */
     continueFollows?: boolean;
@@ -12145,6 +12338,7 @@ async function takePendingRepairs(
       {
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
+          recoveryToolHold: browserRecoveryToolHold(conversationId, repair),
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
           ...(repair.reason === 'silence' && recoveryInputAllowed(repair.sessionId, conversationId) ? { continueFollows: true } : {}) });
@@ -12299,7 +12493,7 @@ const repairHoldsLogged = new Set<string>();
  * pass. That is correct, but it used to be silent: a chat could show "Reload pending…" for as long
  * as the page stayed busy, and the log only proved that repairs were handed out (#820).
  */
-function noteRepairHeld(token: string, why: string | null): void {
+async function noteRepairHeld(token: string, why: string | null): Promise<void> {
   const reason = why && Object.hasOwn(REPAIR_HOLD_REASONS, why) ? why : 'unknown';
   const held = [...repairsInFlight].find(([, repair]) => repair.token === token);
   if (!held) return;
@@ -12312,6 +12506,16 @@ function noteRepairHeld(token: string, why: string | null): void {
   if (repairHoldsLogged.size > 500) for (const old of [...repairHoldsLogged].slice(0, 100)) repairHoldsLogged.delete(old);
   const [conversationId, repair] = held;
   logInfo(`bridge: the page held the ${repair.reason} repair for ${conversationId}: ${REPAIR_HOLD_REASONS[reason] ?? 'it gave no reason'}`);
+  // Silence repairs already re-offer their unclaimed token. Keep that authority
+  // and budget unchanged, but make a real draft veto visible instead of claiming
+  // that a reload is in progress for hours. The page still checks the draft
+  // again before every action; no draft or uncertain Send is overridden here.
+  if (reason === 'draft' && repair.reason === 'silence' && repair.state === 'handed' && !repair.claimed) {
+    await updateRepairProgress(conversationId, repair,
+      `Reload deferred: ${REPAIR_HOLD_REASONS[reason]}; COS will retry when safe.`);
+    if (repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed)
+      noticeChatStopped('Recovery slowed', 'A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.', repair.sessionId);
+  }
 }
 
 /** The page removed this app's own already-sent message from the message box before the repair (#2074). */
@@ -13362,7 +13566,9 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
     outcome: raw.outcome,
     committed: raw.committed,
     error: typeof raw.error === 'string' ? raw.error.slice(0, 200) : null,
-    completedAt: Number(raw.completedAt)
+    completedAt: Number(raw.completedAt),
+    ...(raw.stopTurn && typeof raw.stopTurn.sessionId === 'string' && typeof raw.stopTurn.turnId === 'string' ?
+      { stopTurn: { sessionId: raw.stopTurn.sessionId, turnId: raw.stopTurn.turnId } } : {})
   };
 }
 
@@ -13756,6 +13962,7 @@ export function resetBridgeForTests(): void {
   externalExtension = null;
   cosExtensionSeenAt = null;
   resetBrowserProofForTests();
+  pendingBrowserPairing = null;
   announcedExtensions.clear();
   extensionBuildSeenAt.clear();
   versionWarned = false;

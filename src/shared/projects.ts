@@ -1,5 +1,7 @@
 export const PROJECT_COLORS = ['blue', 'green', 'amber', 'purple', 'rose', 'teal'] as const;
 export type ProjectColor = typeof PROJECT_COLORS[number];
+export const PROJECT_PERMISSION_MODES = ['inherit', 'read-plus-plugins'] as const;
+export type ProjectPermissionMode = typeof PROJECT_PERMISSION_MODES[number];
 
 /** Explicit local folder selection. The project grants no filesystem permission. */
 export interface LocalProject {
@@ -10,6 +12,14 @@ export interface LocalProject {
   remote?: import('./types.js').RemoteFolder;
   /** Optional presentation-only sidebar accent. Never changes workspace or permission semantics. */
   color?: ProjectColor;
+  /**
+   * Optional per-project model capability restriction.
+   *
+   * Absence means inherit the app-wide permissions. read-plus-plugins is deliberately
+   * restrict-only: it never enables a globally-disabled capability, it only blocks local
+   * mutation/command/Desktop-input tools while leaving external Plugins available.
+   */
+  permissionMode?: Exclude<ProjectPermissionMode, 'inherit'>;
   createdAt: number;
   /** Removed sidebar group; existing conversations and queued work retain their folder. */
   ungrouped?: boolean;

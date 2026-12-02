@@ -7,7 +7,7 @@ import { getConfig } from './config.js';
 import { notePluginInstalled, connectorTunnelKey } from './connector-proof.js';
 import { surfaceDefinition } from './mcp/surfaces.js';
 import { APP_VERSION } from './version.js';
-import { PLUGIN_MAX_TOOLS } from './plugins/exposure.js';
+import { PLUGIN_DISCOVERY_MAX_TOOLS, PLUGIN_DISCOVERY_MAX_BYTES } from './plugins/exposure.js';
 import type { PluginPublication, PluginRefreshRequest, PluginRefreshStatus, PluginSurface, PluginToolSchema } from '../shared/plugin-refresh.js';
 
 const app = z.string().regex(/^asdk_app_[a-zA-Z0-9_-]{1,160}$/);
@@ -174,7 +174,9 @@ const hash = (value: unknown) => createHash('sha256').update(canonical(value)).d
 const declaration = (tools: PluginToolSchema[]) => tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })).sort((a, b) => a.name.localeCompare(b.name));
 function recognizable(tools: unknown, surface: PluginSurface = 'core'): tools is PluginToolSchema[] {
   // The registrar can append one local exec tool to the bounded upstream catalog.
-  if (!Array.isArray(tools) || (!tools.length && surface !== 'plugins') || tools.length > (surface === 'plugins' ? PLUGIN_MAX_TOOLS + 1 : OWN_CONNECTOR_MAX_TOOLS) || JSON.stringify(tools).length > 300000) return false;
+  if (!Array.isArray(tools) || (!tools.length && surface !== 'plugins')
+    || tools.length > (surface === 'plugins' ? PLUGIN_DISCOVERY_MAX_TOOLS + 1 : OWN_CONNECTOR_MAX_TOOLS)
+    || Buffer.byteLength(JSON.stringify(tools)) > (surface === 'plugins' ? PLUGIN_DISCOVERY_MAX_BYTES : 300000)) return false;
   if (tools.some(tool => !tool || typeof tool.name !== 'string' || typeof tool.description !== 'string' || !tool.inputSchema || typeof tool.inputSchema !== 'object')) return false;
   return tools.every(tool => tool.inputSchema.type === 'object') && new Set(tools.map(tool => tool.name)).size === tools.length;
 }

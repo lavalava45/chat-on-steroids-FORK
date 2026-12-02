@@ -10,6 +10,7 @@ interface DomApi {
   setConnectorApps(value: { core?: Array<{ appId: string; linkId: string | null; name: string | null }> } | null): boolean;
   composer(): HTMLElement | null;
   composerText(box?: Element | null): string;
+  mentionInManualDraft(mention: { path: string; name: string }): boolean;
   composerActions(): { host: HTMLElement; before: HTMLElement | null } | null;
   generating(): boolean;
   sendButton(): HTMLButtonElement | null;
@@ -1077,6 +1078,97 @@ describe('Core app mention on app-owned sends (#861)', () => {
       range.insertNode(template.content);
       return true;
     };
+  });
+  it('prepares a visible manual draft mention without submitting anything or replacing another app', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins (Windows)' };
+    let sends = 0;
+    button.addEventListener('click', () => { sends++; });
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    expect(sends).toBe(0);
+    expect(box.textContent).toContain('Exact app prompt');
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+    expect(box.querySelector('[app-mention-path]')?.getAttribute('app-mention-path')).toBe(plugins.path);
+    expect(api.mentionInManualDraft(plugins)).toBe(false);
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+    // A user removes the token; COS never intercepts the Send control.
+    box.querySelector('[app-mention-path]')?.remove();
+    expect(sends).toBe(0);
+    const other = document.createElement('span');
+    other.setAttribute('app-mention-path', 'app://asdk_app_other_computer');
+    other.textContent = 'Another app';
+    box.append(other);
+    expect(api.mentionInManualDraft(plugins)).toBe(false);
+    expect(box.querySelector('[app-mention-path]')).toBe(other);
+    expect(sends).toBe(0);
+  });
+  it('prefixes manual Plugins before the first typed letter and keeps the caret after that letter', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins' };
+    box.textContent = 'т';
+    box.focus();
+    const selection = document.getSelection()!;
+    const initial = document.createRange();
+    initial.selectNodeContents(box);
+    initial.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(initial);
+
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    expect(box.firstChild?.nodeType).toBe(1);
+    expect((box.firstChild as Element).getAttribute('app-mention-path')).toBe(plugins.path);
+    const continuation = document.createTextNode('о');
+    const caret = selection.getRangeAt(0);
+    caret.insertNode(continuation);
+    caret.setStartAfter(continuation);
+    caret.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(caret);
+    const withoutApp = box.cloneNode(true) as HTMLElement;
+    withoutApp.querySelector('[app-mention-path]')?.remove();
+    expect(withoutApp.textContent?.trim()).toBe('то');
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+  });
+  it('does not move a manual draft caret from the middle of existing text', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins' };
+    box.textContent = 'првет';
+    box.focus();
+    const selection = document.getSelection()!;
+    const initial = document.createRange();
+    initial.setStart(box.firstChild!, 2);
+    initial.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(initial);
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    const caret = selection.getRangeAt(0);
+    caret.insertNode(document.createTextNode('и'));
+    const withoutApp = box.cloneNode(true) as HTMLElement;
+    withoutApp.querySelector('[app-mention-path]')?.remove();
+    expect(withoutApp.textContent?.trim()).toBe('привет');
+    expect(box.firstElementChild?.getAttribute('app-mention-path')).toBe(plugins.path);
+  });
+  it('keeps a manual mention inside the first rich-text paragraph', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins' };
+    box.innerHTML = '<p>т</p><p>другая строка</p>';
+    box.focus();
+    const selection = document.getSelection()!;
+    const firstParagraph = box.querySelector('p')!;
+    const initial = document.createRange();
+    initial.setStart(firstParagraph.firstChild!, 1);
+    initial.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(initial);
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    expect(box.firstElementChild?.tagName).toBe('P');
+    expect(box.firstElementChild?.firstElementChild?.getAttribute('app-mention-path')).toBe(plugins.path);
+    selection.getRangeAt(0).insertNode(document.createTextNode('о'));
+    const withoutApp = box.cloneNode(true) as HTMLElement;
+    withoutApp.querySelector('[app-mention-path]')?.remove();
+    expect(withoutApp.querySelector('p')?.textContent?.trim()).toBe('то');
+    expect(withoutApp.querySelectorAll('p')[1]?.textContent).toBe('другая строка');
+  });
+  it('rejects a malformed Plugins identity and preserves the original text', () => {
+    expect(api.mentionInManualDraft({ path: 'https://wrong.example/app', name: 'Chat On Steroids Plugins' })).toBe(false);
+    expect(box.querySelector('[app-mention-path]')).toBeNull();
+    expect(box.textContent).toBe('Exact app prompt');
   });
   // The mention waits at least one task for the editor before Send.
   async function sendMention(options: Parameters<DomApi['send']>[0] = {}) {

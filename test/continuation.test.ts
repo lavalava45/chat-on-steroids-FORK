@@ -623,6 +623,8 @@ describe('claiming', () => {
 describe('committing', () => {
   it('moves the session, its history, workspace and saved Goal objective together', async () => {
     const { sessionId, token } = await readyContinuation();
+    const movePluginOwners = vi.fn();
+    setContinuationRecoveryHooks({ movePluginOwners });
     const before = await sessionForConversation(CHAT_A);
     expect(before).toBe(sessionId);
     setWorkspaceFor(`chat:${CHAT_A}`, { virtual: '/workspace/project', real: dir });
@@ -633,7 +635,9 @@ describe('committing', () => {
     await claimContinuationNow(token, 'tab-1');
     const committedHandoffId = continuationForSession(sessionId)?.handoffId;
 
+    expect(movePluginOwners).not.toHaveBeenCalled();
     expect(await commitContinuation(token, CHAT_B)).toBe(true);
+    expect(movePluginOwners).toHaveBeenCalledExactlyOnceWith(CHAT_A, CHAT_B);
 
     const moved = await getSession(sessionId);
     expect(moved?.conversationId).toBe(CHAT_B);

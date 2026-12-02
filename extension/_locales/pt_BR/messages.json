@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "Este chat está bloqueado no app Chat On Steroids: as chamadas de ferramenta são recusadas e Goal, Loop e a compactação automática ficam desativados. Para liberar, abra o menu ⋯ deste chat na barra lateral do app e escolha “Liberar chat”."
   },
+  "content_manual_plugins_button": {
+    "message": "Plugins em mensagens manuais deste chat"
+  },
+  "content_manual_plugins_off": {
+    "message": "Ativar Plugins para mensagens manuais deste chat. O token aparecerá no rascunho. Nenhuma mensagem será enviada."
+  },
+  "content_manual_plugins_on": {
+    "message": "Plugins está ativo neste chat. Novos rascunhos manuais recebem um token visível. Clique para desativar; você pode remover um token existente."
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "O app Plugins deste computador ainda não foi confirmado no ChatGPT. Escolha no menu @ ou aguarde a lista de apps."
+  },
   "content_chat_still_opening": {
     "message": "este chat ainda está abrindo — tente novamente"
   },

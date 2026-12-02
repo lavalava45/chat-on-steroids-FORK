@@ -457,9 +457,13 @@ export async function startMcpServer(
       responses.add(res);
       const release = (): void => {
         responses.delete(res);
-        // Flush the completed response without waiting for the peer to close its
-        // half of the connection. Immediate destroy() could lose buffered bytes.
-        if (stopping && responses.size === 0) socket.destroySoon();
+        // A successful write finish means bytes reached the kernel, not that the
+        // HTTP client consumed the complete response. A forced destroySoon()
+        // here can reset an otherwise successful in-flight MCP call (Windows
+        // reports ECONNRESET). Half-close the write side instead; server.close()
+        // still waits for the peer to finish and the final-shutdown deadline
+        // remains able to force-close genuinely stuck connections.
+        if (stopping && responses.size === 0 && !socket.destroyed) socket.end();
       };
       res.once('finish', release);
       res.once('close', release);

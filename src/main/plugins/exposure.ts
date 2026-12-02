@@ -11,6 +11,13 @@ export const PLUGIN_MAX_SCHEMA_BYTES = 250000;
  */
 export const PLUGIN_DISCOVERY_MAX_TOOLS = 2048;
 export const PLUGIN_DISCOVERY_MAX_BYTES = 8 * 1024 * 1024;
+export interface PluginExposureLimits {
+  maxTools: number;
+  schemaBytes: number;
+}
+export const DEFAULT_PLUGIN_EXPOSURE_LIMITS: PluginExposureLimits = {
+  maxTools: PLUGIN_MAX_TOOLS, schemaBytes: PLUGIN_MAX_SCHEMA_BYTES,
+};
 
 export interface PluginExposureSource {
   id: string;
@@ -46,7 +53,8 @@ function withoutWidgets(tool: Tool): Tool {
 }
 
 /** One projection for discovery, UI and call ownership. Upstream names never change. */
-export function pluginExposure(sources: readonly PluginExposureSource[]): {
+export function pluginExposure(sources: readonly PluginExposureSource[],
+  limits: PluginExposureLimits = DEFAULT_PLUGIN_EXPOSURE_LIMITS): {
   tools: Tool[];
   owners: Map<string, string>;
   issues: Map<string, Map<string, string>>;
@@ -75,19 +83,30 @@ export function pluginExposure(sources: readonly PluginExposureSource[]): {
   const tools: Tool[] = [];
   const owners = new Map<string, string>();
   let bytes = 0;
-  for (const source of sources) {
-    if (!source.enabled) continue;
-    const disabled = new Set(source.disabledTools);
-    for (const tool of source.tools) {
-      if (disabled.has(tool.name) || claims.get(tool.name)!.length !== 1) continue;
+  // Allocate round-robin by installation. One broad server can no longer fill
+  // the global budget before another plugin contributes even its first tool.
+  // Preserve declaration order *within* each plugin and exact upstream names.
+  const eligible = sources.filter(source => source.enabled).map(source => ({
+    source,
+    names: source.tools.filter(tool => !source.disabledTools.includes(tool.name)
+      && claims.get(tool.name)?.length === 1),
+    at: 0,
+  }));
+  let remaining = true;
+  while (remaining) {
+    remaining = false;
+    for (const row of eligible) {
+      const tool = row.names[row.at++];
+      if (!tool) continue;
+      remaining = true;
       const published = withoutWidgets(tool);
       const size = Buffer.byteLength(JSON.stringify(published));
-      if (tools.length >= PLUGIN_MAX_TOOLS || bytes + size > PLUGIN_MAX_SCHEMA_BYTES) {
-        issue(source.id, tool.name, 'Not exposed because the Plugins connector has reached its tool or schema size limit.');
+      if (tools.length >= limits.maxTools || bytes + size > limits.schemaBytes) {
+        issue(row.source.id, tool.name, 'Not exposed because the Plugins connector has reached its tool or schema size limit.');
         continue;
       }
       tools.push(published);
-      owners.set(tool.name, source.id);
+      owners.set(tool.name, row.source.id);
       bytes += size;
     }
   }

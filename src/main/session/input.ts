@@ -11,7 +11,7 @@ import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
 import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
-import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
+import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, withSessionMutationFence, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
 import { assertSessionNotRemoving } from './removal.js';
 import { noteEditReplacement, noteEditReplacements } from './edits.js';
 import { userPromptText } from '../../shared/user-prompt.js';
@@ -26,7 +26,7 @@ import { seedBranchHistory } from './branch-history.js';
 import { DEFAULT_HELPER_CHAT_MODEL, isAstraModel, isProModel } from '../../shared/chat-models.js';
 import { inFlightToolCalls } from '../mcp/call-context.js';
 import { automaticPauseRefusal, automaticSendRefusal } from '../chats-at-once.js';
-import { automaticFinishEnabled, goalDrivingMode, consumeGoalReplyForInputNow } from '../goal.js';
+import { automaticFinishEnabled, goalDrivingMode, consumeGoalReplyForInputNow, goalCompletedAfter, goalCompletionCurrent, goalArmedFor, goalSwitchFor } from '../goal.js';
 import { finishInstruction } from '../../shared/finish.js';
 import { CONVERSATION_DELETED } from '../../shared/chat-error.js';
 import { attachmentSchema, validateInputAttachments, normalizeInputAttachments } from './input-attachments.js';
@@ -61,6 +61,8 @@ export const inputArgs = z.object({
   sessionId: z.string().min(8).max(64).nullable(),
   text: z.string().trim().min(1).max(MAX_CHATGPT_MESSAGE_CHARS),
   mode: z.enum(['auto', 'after-turn', 'finish']),
+  /** Wait for a verified, durably recorded Goal STOP instead of one completed answer. */
+  afterGoal: z.literal(true).optional(),
   afterTurn: z.boolean().optional(),
   dueAt: z.number().int().nonnegative(),
   model: z.string().max(80).nullable(),
@@ -102,6 +104,8 @@ const entrySchema = inputArgs.extend({
   silenceBoundary: z.object({ turnId: z.string().min(1).max(256), conversationId: z.string().min(1).max(256), workSeq: z.number().int().nonnegative(), acceptedAt: z.number().nonnegative().optional(), listenUntil: z.number().nonnegative().optional(), nativeBusy: z.boolean().optional() }).optional(),
   /** The active turn at admission; its final may already be waiting in the browser journal. */
   queuedTurn: z.object({ conversationId: z.string().min(1).max(256), turnId: z.string().min(1).max(256) }).optional(),
+  /** Later authored tasks wait for a fresh Goal STOP after the previous COS task was sent. */
+  afterGoalBarrierAt: z.number().int().positive().optional(),
   /** Shared unfinished-response fallback belongs to this question in every mode. */
   /** An automatic Continue the app sent on as an ordinary message (`continueAsOrdinaryMessage`). */
   continuedFrom: z.literal('recovery').optional(),
@@ -350,7 +354,22 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
 }
 /** How late a page may report a deliberate tab close after the person closed it. */
 const CLOSE_REPORT_GRACE_MS = 5_000;
+/** Waiting user intent follows the durable session; a completion and Send are still
+ * owned by its current exact frontend. A retired chat's STOP cannot release this row. */
+export function afterGoalReleased(entry: InputEntry, session: SessionSummary | null): boolean {
+  if (!entry.afterGoal) return true;
+  if (!session?.conversationId || session.id !== entry.sessionId || !entry.conversationId ||
+      (entry.conversationId !== session.conversationId && !session.chatIds?.includes(entry.conversationId))) return false;
+  const barrier = Math.max(entry.createdAt, entry.afterGoalBarrierAt ? entry.afterGoalBarrierAt + 1 : 0,
+    ...Object.values(session.retiredChatAt ?? {}));
+  const finish = session.finishTurn;
+  return goalCompletedAfter(session.conversationId, barrier, session.id) ||
+    (!!finish?.released && finish.conversationId === session.conversationId && !!finish.goalCompletion &&
+      finish.goalCompletion.at >= barrier && goalCompletionCurrent(session.conversationId, finish.goalCompletion.revision));
+}
+
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
+  if (entry.afterGoal && !afterGoalReleased(entry, entry.sessionId ? await getSession(entry.sessionId) : null)) return false;
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
@@ -913,6 +932,10 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
   });
 }
 type InputCommitOptions = { notify?: boolean };
+/** The native ChatGPT Queue button promises After turn, not the desktop's
+ * optional Astra Session-finish transport. It also may be clicked just after
+ * a turn settles, before the user notices that the answer has finished. */
+type InputEnqueueOptions = InputCommitOptions & { nativeBrowserQueue?: boolean };
 async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
@@ -1146,23 +1169,25 @@ export function fileRotationInput(sessionId: string, turnId: string): Promise<In
  * The fresh-turn continue for a turn the app stopped (`ui.rotateStopFallback`): an ordinary message,
  * sent once ChatGPT shows the stop and nothing runs. Nothing else of the person's may be waiting.
  */
-export function fileRotationContinueAfterStop(sessionId: string, turnId: string): Promise<InputEntry | null> {
-  return serial(async () => {
+export function fileRotationContinueAfterStop(sessionId: string, turnId: string, expectedConversationId: string,
+  stillOwed: () => boolean = () => true): Promise<InputEntry | null> {
+  return withSessionMutationFence(sessionId, session => serial(async () => {
+    if (session.conversationId !== expectedConversationId || !stillOwed()) return null;
     const current = await load();
     if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
-    const session = await getSession(sessionId);
-    if (!session?.conversationId || session.activeTurnId || isChatBlocked(session.conversationId)) return null;
+    if (session.conversationId !== expectedConversationId || session.activeTurnId || isChatBlocked(expectedConversationId) || !stillOwed()) return null;
     const now = Date.now();
     const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
       authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
-      queuedTurn: { conversationId: session.conversationId, turnId }, state: 'queued', owner: null, createdAt: now,
-      conversationId: session.conversationId };
+      queuedTurn: { conversationId: expectedConversationId, turnId }, state: 'queued', owner: null, createdAt: now,
+      conversationId: expectedConversationId };
+    if (!stillOwed()) return null;
     await commit(append(current, entry));
     // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
     // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
-    noteAutomaticReply(session.conversationId, entry.text);
+    noteAutomaticReply(expectedConversationId, entry.text);
     return { ...entry };
-  });
+  }));
 }
 
 /**
@@ -1195,7 +1220,7 @@ export function withdrawUnsentRotation(id: string): Promise<'queued' | 'browser'
   });
 }
 
-export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputCommitOptions = {}): Promise<InputEntry> {
+export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputEnqueueOptions = {}): Promise<InputEntry> {
   return serial(async () => {
     const input = inputArgs.parse(raw);
     const localId = input.sessionId ?? input.id;
@@ -1227,15 +1252,30 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       return { ...prior };
     }
     const requestedSession = input.sessionId ? await getSession(input.sessionId) : null;
+    if (input.afterGoal && (input.mode !== 'after-turn' || !requestedSession?.conversationId ||
+        requestedSession.origin?.kind === 'worker' || !goalArmedFor(requestedSession.conversationId) ||
+        goalSwitchFor(requestedSession.conversationId).mode !== 'goal'))
+      throw new Error('After Goal completion requires an existing chat with Goal enabled');
     // Explicit injection has its own recipient and can never spend a browser completion.
     const activity = requestedSession && input.delivery !== 'tool' && input.attachmentDelivery !== 'tool'
       ? deliveryHooks?.activity?.(requestedSession) : null;
     // Ordinary inputs can attach to an exact browser-observed turn. Scheduled
     // delivery has no tool/direct-turn route and requires a recorded boundary.
     const sourceTurn = requestedSession?.activeTurnId ?? (activity?.exact ? activity.turnId ?? null : null);
-    const queuedTurn = requestedSession?.conversationId && sourceTurn
+    let queuedTurn = requestedSession?.conversationId && sourceTurn
       ? { conversationId: requestedSession.conversationId, turnId: sourceTurn } : undefined;
     let policy = input.sessionId ? await sessionInputPolicy(input.sessionId) : null;
+    if (options.nativeBrowserQueue && input.mode === 'after-turn' && !input.afterGoal &&
+        !sourceTurn && requestedSession?.conversationId && policy?.settled && policy.browserAllowed) {
+      // A click can race the native answer's final. If the app has already
+      // confirmed that exact answer as complete, release the first queued
+      // message against it rather than waiting forever for another turn. Its
+      // durable source identity still prevents sending more than one message
+      // per completed turn, including after restart. Never invent a boundary.
+      const [end] = await readRecentEvents(input.sessionId!, 1, { kinds: ['turn_start', 'turn_end'] });
+      if (end?.kind === 'turn_end' && end.outcome === 'completed' && end.turnId)
+        queuedTurn = { conversationId: requestedSession.conversationId, turnId: end.turnId };
+    }
     // An unrecorded browser-only activity has no durable completion boundary;
     // leave it browser-only auto and wait for the idle transport fence.
     if (scheduled) input.mode = requestedSession?.activeTurnId ? 'after-turn' : 'auto';
@@ -1271,7 +1311,8 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       // Native files belong to the next browser message, never a tool-result injection.
       if (finishOwner) throw new Error('Automatic finish messages cannot attach files');
       if (input.mode === 'finish' || (input.mode === 'auto' && (policy?.canInject || policy?.directTurn))) input.mode = 'after-turn';
-    } else if (!scheduled && input.mode === 'after-turn' && policy?.queueAtFinish) input.mode = 'finish';
+    } else if (!scheduled && input.mode === 'after-turn' && !input.afterGoal && policy?.queueAtFinish &&
+               !options.nativeBrowserQueue) input.mode = 'finish';
     if (input.mode === 'finish' || input.stages?.length) {
       const session = input.sessionId ? await getSession(input.sessionId) : null;
       if ((input.mode === 'finish' && !session?.conversationId) || session?.origin?.kind === 'worker') throw new Error('Queue staged tasks in a normal chat');
@@ -1340,7 +1381,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     // User input supersedes only automatic work that has never been handed out.
     // Offered tool receipts retain their identity until a later request proves receipt.
-    const prioritized = !finishOwner ? current.map(row => row.sessionId === entry.sessionId &&
+    const prioritized = !finishOwner && !entry.afterGoal ? current.map(row => row.sessionId === entry.sessionId &&
       ((row.finishOwner && row.state === 'queued') || (row.recovery && !terminal(row) && row.sendAuthorizedAt === undefined) ||
         (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined))
       ? { ...row, state: 'cancelled' as const, error: 'Replaced by your new instruction before delivery.' } : row) : current;
@@ -1503,10 +1544,12 @@ async function publishHistory(): Promise<void> {
     catch { /* the durable delivery receipt remains; canonical retry is idempotent */ }
   }
 }
-export function cancelInput(id: string): Promise<boolean> {
+export function cancelInput(id: string, expectedConversationId?: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const selected = current.find((entry) => entry.id === id);
+    if (expectedConversationId !== undefined && (!selected?.sessionId || selected.state !== 'queued' ||
+        (await getSession(selected.sessionId))?.conversationId !== expectedConversationId || isChatBlocked(expectedConversationId))) return false;
     const found = selected && (companionOf(current, selected) ?? selected);
     if (!found || !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
     await commit(current.map((entry) => sameDelivery(found, entry) ? { ...entry, state: 'cancelled', cancelledByUser: true,
@@ -1578,9 +1621,10 @@ async function settleToolInputFromFinal(row: InputEntry): Promise<InputEntry> {
 
 /** Editing is possible only before handout. Recovery shares delivery custody,
  * but its frozen message and source never belong to the authored task order. */
-export function reorderQueuedInputs(sessionId: string, ids: string[]): Promise<boolean> {
+export function reorderQueuedInputs(sessionId: string, ids: string[], expectedConversationId?: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
+    if (expectedConversationId !== undefined && ((await getSession(sessionId))?.conversationId !== expectedConversationId || isChatBlocked(expectedConversationId))) return false;
     const queue = current.filter(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && !row.recovery && row.state === 'queued');
     // A stale snapshot must not move claimed input or omit newly queued work.
     if (!ids.length || ids.length !== queue.length || new Set(ids).size !== ids.length ||
@@ -1605,12 +1649,13 @@ export function cancelFinishInputs(periodicOnly: boolean): Promise<void> {
   });
 }
 
-export function editQueuedInput(id: string, text: string, afterTurn?: boolean): Promise<boolean> {
+export function editQueuedInput(id: string, text: string, afterTurn?: boolean, expectedConversationId?: string): Promise<boolean> {
   return serial(async () => {
     const value = inputArgs.shape.text.parse(text);
     const current = await load();
     const row = current.find(entry => entry.id === id && entry.state === 'queued' && queuedFollowup(entry) && !entry.recovery);
     if (!row) return false;
+    if (expectedConversationId !== undefined && (!row.sessionId || (await getSession(row.sessionId))?.conversationId !== expectedConversationId || isChatBlocked(expectedConversationId))) return false;
     if (current.filter(entry => !terminal(entry)).reduce((sum, entry) => sum + Buffer.byteLength(entry === row ? value : entry.text), 0) > 1024000) throw new Error('Queued messages exceed the text limit');
     await commit(current.map(entry => entry === row ? { ...row, text: value, authoredSource: 'text',
       ...(afterTurn === undefined ? {} : { afterTurn }), deliveryText: undefined, autoSkills: undefined } : entry));
@@ -1626,7 +1671,7 @@ export function editQueuedInput(id: string, text: string, afterTurn?: boolean): 
 export function sendQueuedInputNow(id: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
-    const row = current.find(entry => entry.id === id && !entry.scheduled && entry.state === 'queued' && entry.mode === 'after-turn' && queuedFollowup(entry) &&
+    const row = current.find(entry => entry.id === id && !entry.scheduled && entry.state === 'queued' && !entry.afterGoal && entry.mode === 'after-turn' && queuedFollowup(entry) &&
       !entry.recovery && !entry.finishOwner && !entry.attachments?.length && !entry.images?.length && !entry.stages?.length && !!entry.sessionId);
     if (!row) return false;
     const policy = await sessionInputPolicy(row.sessionId!);
@@ -1782,6 +1827,7 @@ export function noteInputStartupError(id: string, error: string | null): Promise
 /** The same exact source boundary must still apply at claim and final Send authorization. */
 async function eligibleStageEnd(entry: InputEntry): Promise<string | null> {
   if (!entry.sessionId) return null;
+  if (entry.afterGoal && !afterGoalReleased(entry, await getSession(entry.sessionId))) return null;
   if (entry.recovery) return await recoveryCurrent(entry) &&
     ['ready', 'resumed'].includes(entry.recovery.phase) && (entry.silenceBoundary?.listenUntil ?? 0) <= Date.now()
     ? entry.silenceBoundary!.turnId : null;
@@ -1835,6 +1881,7 @@ function queuedAfterTurn(row: InputEntry, session: SessionSummary): boolean {
   const astra = session.selectedModel?.conversationId === session.conversationId &&
     isAstraModel(session.selectedModel.model, session.selectedModel.reasoningEffort);
   return !row.scheduled && row.sessionId === session.id && (queuedFollowup(row) || (manualInput(row) && row.offeredAt === undefined)) && row.state === 'queued' && row.dueAt <= Date.now() &&
+    afterGoalReleased(row, session) &&
     (row.mode !== 'finish' || row.afterTurn === true || !astra);
 }
 export async function hasQueuedAfterTurnInput(sessionId: string): Promise<boolean> {
@@ -1891,7 +1938,9 @@ function consumedTurn(row: InputEntry, turnId: string): boolean {
 export function inputBeforeGoal(sessionId: string, sourceTurnId?: string): Promise<'queued' | 'consumed' | null> {
   return serial(async () => {
     const rows = await load();
+    const session = rows.some(row => row.sessionId === sessionId && row.afterGoal) ? await getSession(sessionId) : null;
     if (rows.some(row => row.sessionId === sessionId && row.purpose !== 'decision' &&
+      afterGoalReleased(row, session) &&
       ['queued', 'browser', 'tool'].includes(row.state))) return 'queued';
     return sourceTurnId && rows.some(row => row.sessionId === sessionId && consumedTurn(row, sourceTurnId)) ? 'consumed' : null;
   });
@@ -2806,9 +2855,18 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
       deliveredSessionId: delivered?.id ?? null, state: entry.state === 'cancelled' ? 'cancelled' : entry.purpose === 'decision' ? 'decision' : 'sent',
       ...(entry.state === 'cancelled' ? { error: 'Cancelled locally; delivery was later confirmed in ChatGPT.' } : {}),
       ...(messageId ? { messageId } : {}), deliveredAt: Date.now() };
+    // One completed Goal cannot release a whole backlog: later tasks need another
+    // verified STOP after this authored message was actually sent. Persist the barrier
+    // with the same atomic outbox receipt, including across app restart.
+    const queueOrder = ordered(current);
+    const acceptedPosition = queueOrder.findIndex(row => row.id === entry.id);
+    const laterAfterGoal = new Set(acceptedPosition < 0 ? [] : queueOrder.slice(acceptedPosition + 1)
+      .filter(row => row.sessionId === entry.sessionId && row.afterGoal && row.state === 'queued').map(row => row.id));
     await transition(current, current.map((row) => row === entry ? acknowledged : row.id === entry.companionInputId ? { ...row,
       state: acknowledged.state, error: acknowledged.error, deliveredSessionId: acknowledged.deliveredSessionId,
-      messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : row),
+      messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : laterAfterGoal.has(row.id) ? {
+        ...row, afterGoalBarrierAt: Math.max(row.afterGoalBarrierAt ?? 0, acknowledged.deliveredAt!)
+      } : row),
       entry.state !== 'cancelled' && (entry.opening || !entry.sessionId) && entry.automation && deliveredConversation && entry.purpose !== 'decision' ? [acknowledged] : [], 'after-send');
     if (entry.completedTurnId && entry.sessionId && deliveredConversation)
       await consumeGoalReplyForInputNow(deliveredConversation, entry.sessionId, entry.completedTurnId);

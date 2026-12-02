@@ -1,7 +1,8 @@
 import { toolDeclaration } from './tool-declarations.js';
+import { decideExactStopStatus, waitForStopStatusTurn } from './stop-status.js';
 import { registerPlanTool } from './plan-tool.js';
 import { registerUserRequestTools } from './user-request-tools.js';
-import { goalWorkerChat, imageExportCapable } from '../bridge.js';
+import { goalWorkerChat, hostStopRequestedFor, imageExportCapable, sessionControlsFor } from '../bridge.js';
 import { exportImage, ImageExportError } from '../image-export.js';
 import { awaitRequestCorrelation } from '../session/correlation.js';
 import { announceSessionFinish, sessionFinishDeadline } from '../session/finish.js';
@@ -148,9 +149,10 @@ import {
 } from './call-context.js';
 import {
   awaitFreshCallOrigin,
+  liveRequestTurn,
   recordAgentMessage
 } from '../session/recorder.js';
-import { findSessionByConversation, readRecentEvents } from '../session/store.js';
+import { findSessionByConversation, getSession, readRecentEvents } from '../session/store.js';
 import { requestCorrelation } from '../session/correlation.js';
 import {
   adoptAgent,
@@ -1206,6 +1208,51 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
   }
 
   // ------------------------------------------------------- plan and finish
+
+  // A host-owned read for painting preflight. An absent or stale observation is
+  // unknown, never a fabricated assertion that the user did not press Stop.
+  reg.register('session_stop_status', toolDeclaration('session_stop_status', () => ({
+    title: 'Read host Stop status',
+    description: 'Read the authoritative COS Stop/Block state for the exact caller session and turn before a guarded external mutation. Unknown means deny the mutation; a pending Stop request is not proof native generation ended. Takes no caller-supplied identity.',
+    inputSchema: z.object({}).strict(),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  })), async () => {
+    const caller = currentCaller();
+    const unknown = (reason: string, detail?: string) => {
+      const data = { state: 'unknown' as const, reason, ...(detail ? { detail } : {}), safeToMutate: false as const };
+      logInfo(`session_stop_status denied: ${reason}${detail ? ` (${detail})` : ''}`);
+      return { content: [{ type: 'text' as const, text: JSON.stringify(data) }], structuredContent: data };
+    };
+    if (!caller.sessionId || !caller.conversationId) return unknown('caller_identity_unproven',
+      !caller.sessionId && !caller.conversationId ? 'session_and_conversation_unproven' :
+      !caller.sessionId ? 'session_unproven' : 'conversation_unproven');
+    try {
+      const { sessionId, conversationId, requestId } = caller;
+      let before = await getSession(sessionId);
+      let delayedTurn: string | null = null;
+      if (requestId && before?.conversationId === conversationId && !before.activeTurnId &&
+          before.endedAt == null && before.browserRecoveryDismissedAt === undefined) {
+        delayedTurn = await waitForStopStatusTurn(() => liveRequestTurn(sessionId, conversationId, requestId));
+        if (!delayedTurn) return unknown('exact_active_turn_unproven', 'turn_not_recorded');
+        before = await getSession(sessionId);
+        if (before?.activeTurnId !== delayedTurn) return unknown('turn_changed_or_not_live', 'turn_changed');
+      }
+      if (!before || before.conversationId !== caller.conversationId || !before.activeTurnId)
+        return unknown('exact_active_turn_unproven', !before ? 'session_missing' :
+          before.conversationId !== caller.conversationId ? 'conversation_mismatch_before' : 'turn_not_recorded');
+      const controls = await sessionControlsFor(caller.sessionId);
+      const after = await getSession(caller.sessionId);
+      if (delayedTurn && requestId && liveRequestTurn(sessionId, conversationId, requestId) !== delayedTurn)
+        return unknown('turn_changed_or_not_live', 'request_turn_changed');
+      const verdict = decideExactStopStatus({ conversationId: caller.conversationId, before, after, controls,
+        hostStopRequested: hostStopRequestedFor(caller.sessionId, before.activeTurnId) });
+      if (verdict.state === 'unknown') return unknown(verdict.reason, verdict.detail);
+      const data = { state: verdict.state, sessionId: caller.sessionId, conversationId: caller.conversationId,
+        turnId: verdict.turnId, safeToMutate: verdict.safeToMutate,
+        nativeCancellationConfirmed: false };
+      return { content: [{ type: 'text' as const, text: JSON.stringify(data) }], structuredContent: data };
+    } catch { return unknown('host_state_unavailable', 'control_read_failed'); }
+  });
 
   if (reg.sessionToolsExposed) {
     registerPlanTool(reg);

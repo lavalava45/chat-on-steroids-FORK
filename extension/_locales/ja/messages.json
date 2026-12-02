@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "このチャットは Chat On Steroids アプリでブロックされています。ツール呼び出しは拒否され、ゴール、ループ、自動圧縮も無効です。解除するには、アプリのサイドバーでこのチャットの ⋯ メニューを開き、「ブロックを解除」を選んでください。"
   },
+  "content_manual_plugins_button": {
+    "message": "このチャットの手動メッセージでPluginsを使用"
+  },
+  "content_manual_plugins_off": {
+    "message": "このチャットの手動メッセージでPluginsを有効にします。アプリのトークンが下書きに表示されます。送信はしません。"
+  },
+  "content_manual_plugins_on": {
+    "message": "このチャットでPluginsが有効です。新しい手動入力にはアプリのトークンが表示されます。クリックして無効化できます。既存のトークンは手動で削除できます。"
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "この端末のPluginsアプリはChatGPTで確認できていません。@メニューから選ぶか、アプリ一覧をお待ちください。"
+  },
   "content_chat_still_opening": {
     "message": "このチャットはまだ開いています。もう一度お試しください"
   },

@@ -42,7 +42,7 @@ import { serveWorkerRead } from './control-workers.js';
  *     the Host must be this listener's own loopback address (no DNS rebinding)
  *   · reads are GET only with no request body, under a rate cap charged after authentication
  *   · actions (POST) need a second switch, `controlApi.allowActions`. Without it every action
- *     route answers the same refusal before any body is read. With it, a small JSON body is
+ *     route answers the same refusal without parsing or retaining the body. With it, a small JSON body is
  *     read under a byte cap and a timeout, and actions run one at a time under a lower rate cap
  *
  * It owns no fact. Every response is a projection of an existing owner, built with an allowlist
@@ -212,13 +212,55 @@ function drain(instance: http.Server): Promise<void> {
 
 function reply(res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   const text = JSON.stringify(body);
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(Buffer.byteLength(text)),
-    'cache-control': 'no-store',
-    ...headers
-  });
-  res.end(text);
+  const send = (): void => {
+    if (res.destroyed || res.writableEnded) return;
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(Buffer.byteLength(text)),
+      'cache-control': 'no-store',
+      ...headers
+    });
+    if (process.platform === 'win32' && headers.connection === 'close') {
+      // On Windows, immediately ending a response with Connection: close can
+      // reset the TCP stream even after the request has been consumed (confirmed
+      // with a standalone Node 22 loopback repro). Flush the *entire* bounded
+      // response first, then let the peer read it before the final FIN.
+      res.write(text);
+      const settle = setTimeout(() => { if (!res.destroyed) res.end(); }, 10);
+      settle.unref?.();
+    } else {
+      res.end(text);
+    }
+  };
+  // A rejection can happen before Node has read a request's already-sent body.
+  // Closing that TCP connection with unread bytes can turn a valid 403/415/429
+  // response into ECONNRESET on Windows. Discard at most one small declared
+  // payload, without parsing it or allowing it to reach an action handler.
+  // Never wait for a huge, chunked, Expect/Continue or deliberately stalled
+  // upload: the refusal must remain bounded and fail closed.
+  const req = res.req;
+  const declared = req?.headers['content-length'];
+  const length = declared === undefined ? NaN : Number(declared);
+  if (!req || req.readableEnded || req.destroyed || req.headers.expect ||
+      req.headers['transfer-encoding'] !== undefined ||
+      !Number.isSafeInteger(length) || length <= 0 || length > 8 * 1024) {
+    send();
+    return;
+  }
+  let finished = false;
+  const finish = (): void => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    req.off('end', finish);
+    req.off('aborted', finish);
+    send();
+  };
+  const timer = setTimeout(finish, 75);
+  timer.unref?.();
+  req.once('end', finish);
+  req.once('aborted', finish);
+  req.resume();
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -244,6 +286,8 @@ function actionRateLimited(now = Date.now()): boolean {
 
 /** One answer for every action route, id and body, so a refusal reveals nothing about any of them. */
 function refuseActions(res: http.ServerResponse): void {
+  // The authorization decision is complete. No body content enters an action handler.
+  // reply() can discard a tiny already-sent payload for reliable HTTP delivery.
   reply(res, 403, { error: 'actions_disabled' }, { connection: 'close' });
 }
 

@@ -9,6 +9,7 @@ import { TaskRequestError } from '../src/main/task-request.js';
 const WAIT = { timeout: 10_000 };
 const hooks = vi.hoisted(() => ({ caller: { sessionId: '', conversationId: '' }, startedAt: 2000, followup: vi.fn(), enqueue: vi.fn(), hasInput: true, delivered: [] as Array<{ id: string; sessionId: string; text: string; state: string }>, inputListeners: new Set<() => void>(), suppressSessionChanges: false }));
 vi.mock('../src/main/session/input.js', () => ({
+  afterGoalReleased: (entry: { afterGoal?: boolean }) => !entry.afterGoal,
   hasEligibleToolInput: async () => hooks.hasInput,
   finishNeedsBrowserInput: async () => false,
   listInputs: async () => hooks.delivered,
@@ -257,9 +258,10 @@ describe('session finish turn identity', () => {
     expect(await announceSessionFinish(sessionId, 'Requested work is complete', Date.now() + 1500)).toContain('RELEASED:');
     expect(hooks.followup).toHaveBeenCalledOnce();
     expect(hooks.enqueue).not.toHaveBeenCalled();
-    expect((await getSession(sessionId))?.finishTurn?.released).toBe(true);
+    expect((await getSession(sessionId))?.finishTurn).toMatchObject({ released: true, goalCompletion: { at: expect.any(Number), revision: expect.stringMatching(/^[a-f0-9]{64}$/) } });
     expect(notify).not.toHaveBeenCalled();
     const events = await readRecentEvents(sessionId, 10);
+    expect(events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'progress', finishControl: expect.objectContaining({ state: 'released', goalCompletionRevision: expect.stringMatching(/^[a-f0-9]{64}$/) }) })]));
     expect(events.some(event => 'reason' in event && event.reason === 'helper_stop_unverified')).toBe(false);
   });
   it('does not repeat the unverified notification when the held turn checks in again without new work', async () => {

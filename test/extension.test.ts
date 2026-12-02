@@ -1727,19 +1727,53 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
         if (url.searchParams.has('repairHeld')) reports.push(`${url.searchParams.get('repairHeld')}:${url.searchParams.get('why')}`);
         if (handed) return response(200, { repairs: [] });
         handed = true;
-        return response(200, { repairs: [{ conversationId: CHAT, token: 'held-attempt', reason: 'silence', requiresClaim: true }] });
+        return response(200, { repairs: [{ conversationId: CHAT, token: 'held-attempt', reason: 'silence', requiresClaim: true,
+          recoveryToolHold: true }] });
       }
       return response(200, {});
     });
     const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
       tabsGet: async () => ({ id: 21, url: `https://chatgpt.com/c/${CHAT}` }),
-      tabsSendMessage: async (_id, message) => message.type === 'clf-repair-check' ? { safe: false, why: 'sending' } : { ok: true },
+      tabsSendMessage: async (_id, message) => message.type === 'clf-repair-check'
+        ? { safe: false, why: message.recoveryToolHold === true ? 'tool-running' : 'sending' } : { ok: true },
       tabsQuery: async () => [{ id: 21, url: `https://chatgpt.com/c/${CHAT}` }] });
     await worker.registerTab(21);
     await worker.send({ type: 'bind', conversationId: CHAT }, 21);
     await worker.fireAlarm();
-    expect(reports).toEqual(['held-attempt:sending']);
+    expect(reports).toEqual(['held-attempt:tool-running']);
     expect(worker.tabsReload).not.toHaveBeenCalled();
+  });
+
+  it('passes the current bounded tool hold to both repair page checks', async () => {
+    let handed = false;
+    const checks: Array<Record<string, unknown>> = [];
+    const fetch = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/repairs/claim') return response(200, { allowed: true, recoveryToolHold: false });
+      if (url.pathname === '/status') {
+        if (handed) return response(200, { repairs: [] });
+        handed = true;
+        return response(200, { repairs: [{ conversationId: CHAT, token: 'bounded-hold', reason: 'silence',
+          requiresClaim: true, recoveryToolHold: false }] });
+      }
+      return response(200, {});
+    });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async () => ({ id: 21, url: `https://chatgpt.com/c/${CHAT}` }),
+      tabsSendMessage: async (_id, message) => {
+        if (message.type !== 'clf-repair-check') return { ok: true };
+        checks.push(message);
+        return { safe: true, revision: 1, turnId: 'source', questionId: 'question' };
+      },
+      tabsQuery: async () => [{ id: 21, url: `https://chatgpt.com/c/${CHAT}` }] });
+    await worker.registerTab(21);
+    await worker.send({ type: 'bind', conversationId: CHAT }, 21);
+    await worker.fireAlarm();
+    expect(checks).toHaveLength(2);
+    expect(checks[0]).toMatchObject({ recoveryToolHold: false });
+    expect(checks[1]).toMatchObject({ recoveryToolHold: false });
+    expect(worker.tabsReload).toHaveBeenCalledExactlyOnceWith(21);
   });
 
   // #2074: the page is told which texts the app sent by itself, and a cleared leftover is reported.
@@ -6415,6 +6449,20 @@ describe('extension connection', () => {
  * asks the stylesheet the question instead: everything it animates, it defines.
  */
 describe('the overlay stylesheet', () => {
+  it('themes the native Queue delivery picker and its options in both page themes', async () => {
+    const css = await fs.readFile(path.join(process.cwd(), 'extension', 'overlay.css'), 'utf8');
+    const trigger = /\.clf-queue-mode\s*,\s*\.clf-queue-mode::picker\(select\)\s*\{([^}]+)\}/.exec(css)?.[1] ?? '';
+    const picker = /(?:^|\n)\.clf-queue-mode::picker\(select\)\s*\{([^}]+)\}/.exec(css)?.[1] ?? '';
+    const option = /\.clf-queue-mode option\s*\{([^}]+)\}/.exec(css)?.[1] ?? '';
+    expect(trigger).toMatch(/appearance:\s*base-select/);
+    expect(picker).toMatch(/background:\s*var\(--clf-app-card\)/);
+    expect(picker).toMatch(/color:\s*var\(--clf-app-ink\)/);
+    expect(option).toMatch(/background:\s*var\(--clf-app-card\)/);
+    expect(option).toMatch(/color:\s*var\(--clf-app-ink\)/);
+    expect(css).toMatch(/\[data-clf-theme='light'\] \.clf-queue-mode\s*\{\s*color-scheme:\s*light/);
+    expect(css).toMatch(/\.clf-queue-mode\s*\{[^}]*color-scheme:\s*dark/);
+  });
+
   it('defines every animation it asks for', async () => {
     const css = await fs.readFile(path.join(process.cwd(), 'extension', 'overlay.css'), 'utf8');
     const defined = new Set([...css.matchAll(/@keyframes\s+([\w-]+)/g)].map((match) => match[1]!));
@@ -7036,6 +7084,63 @@ describe('activity push wakes over /wake', () => {
     socket.onmessage?.({ data: 'activity:not valid!' });
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(worker.tabsSendMessage).not.toHaveBeenCalled();
+  });
+
+  it('manual chat resync confirms only stable exact tabs and never reloads or opens a page', async () => {
+    const sockets: any[] = [];
+    class FakeWebSocket {
+      readyState = 0; sent: unknown[] = [];
+      onopen?: () => void; onclose?: () => void; onmessage?: (event: { data: unknown }) => void;
+      constructor(public url: string) {
+        sockets.push(this);
+        queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+      }
+      send(data: unknown) { this.sent.push(data); }
+      close() { this.readyState = 3; this.onclose?.(); }
+    }
+    const inventory = [
+      { id: 10, url: 'https://chatgpt.com/c/' + convA, status: 'complete' },
+      { id: 20, url: 'https://chatgpt.com/c/' + convB, status: 'complete', frozen: true },
+      { id: 30, url: 'https://chatgpt.com/c/' + convA, status: 'complete' },
+      { id: 40, url: 'https://chatgpt.com/', status: 'complete' },
+      { id: 50, url: 'https://chatgpt.com/c/' + convB + '?temporary-chat=true', status: 'complete' }
+    ];
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
+      session: new FakeStorageArea(),
+      WebSocket: FakeWebSocket,
+      tabsQuery: async () => inventory,
+      tabsGet: async id => inventory.find(tab => tab.id === id)!,
+      tabsSendMessage: async (id, msg) => msg.type === 'clf-chat-resync'
+        ? { ok: true, conversationId: id === 10 ? convA : convB } : { ok: true },
+      fetch: async input => {
+        const path = new URL(input).pathname;
+        if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (path === '/status') return response(200, { inputs: [], commands: [] });
+        if (path === '/bind') return response(200, { ok: true, sessionId: 'sess-1' });
+        return response(200, { ok: true });
+      }
+    });
+    await worker.registerTab(10, 'doc-10', inventory[0]!.url);
+    await worker.send({ type: 'bind', conversationId: convA }, 10, 'doc-10');
+    await worker.registerTab(20, 'doc-20', inventory[1]!.url);
+    await worker.send({ type: 'bind', conversationId: convB }, 20, 'doc-20');
+    await worker.registerTab(30, 'doc-30', inventory[2]!.url);
+    await worker.send({ type: 'bind', conversationId: convA }, 30, 'doc-30');
+    await worker.startup();
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+    const socket = sockets.at(-1)!;
+    const topic = 'chat-resync-v2:11111111-1111-4111-8111-111111111111';
+    worker.tabsSendMessage.mockClear();
+    worker.tabsReload.mockClear();
+    worker.tabsCreate.mockClear();
+    socket.onmessage?.({ data: topic });
+    await vi.waitFor(() => expect(socket.sent).toContain(topic + ':3:1'), { timeout: 5_000 });
+    expect(worker.tabsSendMessage.mock.calls.filter(([, msg]) => msg.type === 'clf-chat-resync').map(([id]) => id).sort()).toEqual([10, 30]);
+    expect(socket.sent).toContain('chat-resync-detail:11111111-1111-4111-8111-111111111111:20:' + convB + ':frozen');
+    expect(socket.sent).toContain('chat-resync-detail:11111111-1111-4111-8111-111111111111:30:' + convA + ':wrong-document');
+    expect(worker.tabsReload).not.toHaveBeenCalled();
+    expect(worker.tabsCreate).not.toHaveBeenCalled();
   });
 
   it('unions unregistered queried tabs with bound tabs and paces sustained cross-tab wakes', async () => {

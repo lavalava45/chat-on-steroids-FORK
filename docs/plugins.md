@@ -26,13 +26,15 @@ The [responsible-use notice](../README.md#responsible-use-and-provider-rules) ap
    automatic connector refresh. Existing conversations can retain cached declarations;
    disabled tools refuse stale calls immediately.
 
-For ordinary user prompts sent by CoS, **Settings → General →
-Prefer Plugins on app-sent messages** optionally mentions the installed **Chat On Steroids Plugins**
-app instead of Core. This is off by default; only one app is mentioned per CoS-managed
-message. Goal, Loop, worker and recovery messages always use Core, and messages typed directly in ChatGPT
-are untouched. CoS selects only the Plugins app whose exact name and ID ChatGPT lists
-for this installation; when that app is missing or ambiguous, the message mentions Core instead. The setting does not
-refresh a stale ChatGPT tool catalog or guarantee that ChatGPT exposes the MCP tools.
+For ordinary messages sent by CoS, **Settings → General → Prefer Plugins on app-sent
+messages** optionally mentions this installation's **Chat On Steroids Plugins** app
+instead of Core. This is off by default; only one app is mentioned. **Goal, Loop,
+workers and recovery continue to use Core**, including with this option enabled.
+Messages typed directly in ChatGPT are unaffected. CoS selects the Plugins app by a
+proven installation-specific App ID, including after a rename; without such evidence,
+it requires an exact, unambiguous installed name. Missing or ambiguous identity adds
+no Plugins token. The setting does not refresh a stale ChatGPT tool catalog or
+guarantee that ChatGPT exposes MCP tools.
 
 Automatic refresh compares the name, description and input schema that the provider's
 installed-tool UI exposes. For an upstream change confined to annotations or output schema,

@@ -42,6 +42,7 @@
  * into somebody's conversation.
  */
 
+import { createHash, randomUUID } from 'node:crypto';
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
@@ -64,20 +65,53 @@ import { foldProgress } from '../shared/session.js';
 import { modelFacingText } from '../shared/content-reference.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, rotationMessage } from '../shared/recovery.js';
+import { paintingGuardContinuity, paintingGuardDecisionConstraint, paintingGuardStopIsUnsupported, type PaintingGuardContinuity } from './painting-guard-continuation.js';
+import { goalCompletionEvidence, nativeGoalCompletionEvidence, goalCompletionConstraint, goalCompletionContradictsStop, type GoalCompletionState } from './goal-completion-evidence.js';
+import { trustedGoalCompletionAdapters } from './goal-completion-adapters.js';
+
+type GoalEvidence = { painting: PaintingGuardContinuity; overall: GoalCompletionState };
+/** Evidence belongs to the exact Goal source turn, not to the last open document. */
+async function guardStateForGoalTurn(sessionId: string, conversationId: string, turnId: string) {
+  const recent = await readRecentEvents(sessionId, MAX_TOOL_CALLS_COUNTED, { kinds: ['tool_call'] });
+  const events = recent.filter(row => row.kind === 'tool_call');
+  return {
+    painting: paintingGuardContinuity(events, conversationId, turnId),
+    // Native command/patch outcomes are first-party receipts, not plugin
+    // adapters. Keep one Goal STOP gate; blocked dominates unfinished work.
+    overall: (() => {
+      const native = nativeGoalCompletionEvidence(events, conversationId, turnId);
+      const plugin = goalCompletionEvidence(events, conversationId, turnId, trustedGoalCompletionAdapters);
+      return native === 'blocked' || plugin === 'blocked' ? 'blocked' : native ?? plugin;
+    })()
+  } satisfies GoalEvidence;
+}
+function completionConstraint(evidence: GoalEvidence | null): string | null {
+  return (paintingGuardStopIsUnsupported(evidence?.painting ?? null, 'stop')
+    ? paintingGuardDecisionConstraint(evidence?.painting ?? null) : null) ?? goalCompletionConstraint(evidence?.overall ?? null);
+}
+function completionContradictsStop(evidence: GoalEvidence | null, action: string): boolean {
+  return paintingGuardStopIsUnsupported(evidence?.painting ?? null, action) ||
+    goalCompletionContradictsStop(evidence?.overall ?? null, action);
+}
+function completionFailure(evidence: GoalEvidence | null): string {
+  return paintingGuardStopIsUnsupported(evidence?.painting ?? null, 'stop')
+    ? 'painting_guard_unresolved_no_action' : 'goal_completion_evidence_unresolved';
+}
 
 /** A finish-only preference has authority only while the finish tool is available. */
-export async function astraFinishOnly(sessionId: string, conversationId: string): Promise<boolean> {
+export async function astraFinishOnly(sessionId: string, conversationId: string, stagedToken?: string): Promise<boolean> {
   const session = await getSession(sessionId);
   const selection = session?.selectedModel;
   return getConfig().ui.finishTool === true && session?.conversationId === conversationId && selection?.conversationId === conversationId &&
     supportsFinishAutomation(goalSwitchFor(conversationId).mode, selection.model, selection.reasoningEffort) &&
-    !loopAfterTurnFor(conversationId);
+    !loopAfterTurnFor(conversationId, stagedToken);
 }
 /** The saved loopAfterTurn preference now serves both Goal and Loop. Disabling
  * finish makes after-turn effective without overwriting the user's preference. */
-export function loopAfterTurnFor(conversationId: string): boolean {
+export function loopAfterTurnFor(conversationId: string, stagedToken?: string): boolean {
   const control = goalSwitchFor(conversationId);
-  return control.enabled && (control.afterTurn || getConfig().ui.finishTool !== true);
+  return (control.enabled || (stagedToken !== undefined && namedGoalSaveCurrent(conversationId, stagedToken))) &&
+    (control.afterTurn || getConfig().ui.finishTool !== true);
 }
 import { resumeBootstrapMatches, resumeBootstrapText } from './session/handoff.js';
 import { noteAutomaticReply } from './session/automatic-replies.js';
@@ -177,7 +211,7 @@ export const REQUEST_TIMEOUT_MS = 180_000;
  * belongs to the page's Goal loop, which is the only place that can tell whether the turn is
  * still the one being answered. This is what that loop reads, published as `retryable`.
  */
-const SETTLED_FAILURE = /^(?:auth_rejected|out_of_credit|unknown_model|no_api_key|no_conversation|no_objective|invalid_provider|goal_marker_missing|goal_browser_cancelled|goal_browser_send_unconfirmed|goal_browser_send_failed|goal_helper_stop_unverified)(?:$|:)/;
+const SETTLED_FAILURE = /^(?:auth_rejected|out_of_credit|unknown_model|no_api_key|no_conversation|no_objective|invalid_provider|goal_marker_missing|goal_browser_cancelled|goal_browser_send_unconfirmed|goal_browser_send_failed|goal_helper_stop_unverified|painting_guard_unresolved_no_action|goal_completion_evidence_unresolved)(?:$|:)/;
 
 /** One failure classification shared by ordinary drafts and the conversation-less opening request. */
 function retryableGoalFailure(error: string): boolean {
@@ -396,6 +430,7 @@ interface GoalDraft extends Omit<GoalDraftView, 'retryable'> {
    * and one thing the gate never allows: a conversation with no user message in it yet.
    */
   objective: string;
+  completionRevision: string;
   /** Browser tab that owns the right to type/ack this draft. Empty only for legacy callers. */
   clientId: string;
   startedAt: number;
@@ -442,6 +477,9 @@ function notifyGoalChange(change?: GoalChange): void { for (const listener of go
  * only an explicit later activation may turn that exact tombstone into a fresh pickup.
  */
 interface GoalReplyObligation {
+  /** A verified Goal (not Loop) STOP decision, durable before queued work may be released. */
+  goalCompletedAt?: number;
+  goalCompletionRevision?: string;
   /** Only the deliberate user activation setter may grant this exemption. */
   explicitActivation?: true;
   /** Exact source turn captured before its silence grant retired. Pro also requires opt-in. */
@@ -504,16 +542,22 @@ export interface GoalRepliesSnapshot {
   replies: GoalReplyObligation[];
 }
 
+const stagedGoalCompletions = new Map<string, { before: GoalReplyObligation; acceptedAt: number; completed: GoalReplyObligation; current: () => boolean }>();
+
 export function snapshotGoalReplies(): GoalRepliesSnapshot {
   boundGoalReplies(Date.now());
   return {
     version: 1,
     savedAt: Date.now(),
-    replies: [...goalReplies.values()].map((reply) => ({ ...reply }))
+    replies: [...goalReplies.values()].map(reply => {
+      const stage = stagedGoalCompletions.get(reply.conversationId);
+      return { ...(stage && stage.before === reply && stage.acceptedAt === reply.acceptedAt && reply.state === 'pending' && stage.current() ? stage.completed : reply) };
+    })
   };
 }
 
 export function restoreGoalReplies(snapshot: GoalRepliesSnapshot | null): void {
+  stagedGoalCompletions.clear();
   goalReplies.clear();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.replies)) return;
   for (const raw of snapshot.replies) {
@@ -548,6 +592,8 @@ export function restoreGoalReplies(snapshot: GoalRepliesSnapshot | null): void {
         : Number.isSafeInteger(raw.pickupAttempts) && raw.pickupAttempts! >= BROWSER_PICKUP_MAX_ATTEMPTS
           ? { pickupStoppedAt: raw.acceptedAt } : {}),
       ...(raw.explicitActivation === true ? { explicitActivation: true } : {}),
+      ...(Number.isSafeInteger(raw.goalCompletedAt) && raw.goalCompletedAt! > 0 ? { goalCompletedAt: raw.goalCompletedAt } : {}),
+      ...(typeof raw.goalCompletionRevision === 'string' && /^[a-f0-9]{64}$/.test(raw.goalCompletionRevision) ? { goalCompletionRevision: raw.goalCompletionRevision } : {}),
       eventSeq: raw.eventSeq,
       acceptedAt: raw.acceptedAt,
       state: raw.state
@@ -698,8 +744,9 @@ export async function acceptGoalReplyNow(input: {
   /** Retain proved exhausted silence while Off without creating active debt. */
   handledOnly?: true;
   current?: () => boolean;
+  stagedToken?: string;
 }): Promise<void> {
-  if (!input.handledOnly && await astraFinishOnly(input.sessionId, input.conversationId)) return;
+  if (!input.handledOnly && await astraFinishOnly(input.sessionId, input.conversationId, input.stagedToken)) return;
   if (input.silenceSourceTurnId &&
       !await turnHasMcpCall(input.sessionId, input.conversationId, input.silenceSourceTurnId)) return;
   const superseded = (): boolean => {
@@ -738,6 +785,7 @@ export async function acceptGoalReplyNow(input: {
     ...(provisionalUpgrade && current?.pickupAttempts !== undefined ? { pickupAttempts: current.pickupAttempts } : {}),
     ...(provisionalUpgrade && current?.pickupNextAt ? { pickupNextAt: current.pickupNextAt } : {}),
     ...(provisionalUpgrade && current?.pickupStoppedAt ? { pickupStoppedAt: current.pickupStoppedAt } : {}),
+    ...(provisionalUpgrade && current?.goalCompletedAt ? { goalCompletedAt: current.goalCompletedAt, goalCompletionRevision: current.goalCompletionRevision } : {}),
     eventSeq: input.eventSeq,
     // `/goal/draft` may have had to persist the local turn before Fiber exposed ChatGPT's
     // stable assistant id. The later id strengthens that same row; it must not re-evaluate
@@ -788,6 +836,65 @@ function handleGoalReply(conversationId: string, turnId?: string): void {
   persistGoalRepliesSoon();
 }
 
+/** A Goal's successful STOP is the only release authority for after-Goal queue rows.
+ * A switch Off, a failed draft, Loop, or a mere completed answer is not completion. */
+export function goalCompletionRevisionFor(conversationId: string): string {
+  const control = goalSwitchFor(conversationId);
+  return createHash('sha256').update(JSON.stringify([goalObjectiveFor(conversationId),
+    objectiveRevisions.get(conversationId) ?? null, control, goalSwitches.get(conversationId)?.at ?? null])).digest('hex');
+}
+export function goalCompletionCurrent(conversationId: string, revision: string): boolean {
+  return goalArmedFor(conversationId) && goalDrivingMode(conversationId) === 'goal' &&
+    revision === goalCompletionRevisionFor(conversationId);
+}
+export function goalCompletedAfter(conversationId: string, acceptedAt: number, sessionId?: string): boolean {
+  const reply = goalReplies.get(conversationId);
+  return !!reply?.goalCompletedAt && reply.goalCompletedAt >= acceptedAt && reply.state === 'handled' &&
+    (sessionId === undefined || reply.sessionId === sessionId) &&
+    goalArmedFor(conversationId) && goalDrivingMode(conversationId) === 'goal' &&
+    (reply.goalCompletionRevision !== undefined ? goalCompletionCurrent(conversationId, reply.goalCompletionRevision) :
+      // Legacy receipts remain usable only in their original unchanged control epoch.
+      !objectiveRevisions.has(conversationId) && reply.goalCompletedAt >= (goalSwitches.get(conversationId)?.at ?? 0));
+}
+
+/** Commit the discharge and completion receipt together, without exposing either
+ * until the exact ledger snapshot is durable. A failed write leaves the reply owed. */
+async function commitGoalCompletion(draft: GoalDraft): Promise<boolean> {
+  const id = draft.conversationId;
+  const reply = goalReplies.get(id);
+  const current = () => !draft.acknowledged && drafts.get(id) === draft &&
+    goalCompletionCurrent(id, draft.completionRevision);
+  if (!current()) return false;
+  // Legacy/direct draft callers can have no durable obligation. They do not grant
+  // After Goal release authority merely by settling a UI draft.
+  if (!reply) return true;
+  if (reply.sessionId !== draft.sessionId || reply.turnId !== draft.turnId || reply.state !== 'pending') return false;
+  const acceptedAt = reply.acceptedAt;
+  const completed: GoalReplyObligation = { ...reply, state: 'handled', goalCompletedAt: Date.now(),
+    goalCompletionRevision: draft.completionRevision };
+  const stage = { before: reply, acceptedAt, completed, current };
+  stagedGoalCompletions.set(id, stage);
+  try {
+    // Other chats' snapshots include this staged receipt rather than replacing
+    // it with an older pending row while the same-file writer is in flight.
+    await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
+  } catch (error) {
+    if (stagedGoalCompletions.get(id) === stage) stagedGoalCompletions.delete(id);
+    persistGoalRepliesSoon();
+    throw error;
+  }
+  if (stagedGoalCompletions.get(id) === stage) stagedGoalCompletions.delete(id);
+  if (!current() || goalReplies.get(id) !== reply || reply.acceptedAt !== acceptedAt || reply.state !== 'pending') {
+    persistGoalRepliesSoon();
+    return false;
+  }
+  goalReplies.set(id, completed);
+  // A different chat may have saved while this write awaited I/O. Reconcile the
+  // current whole ledger without reverting its independently accepted row.
+  persistGoalRepliesSoon();
+  return true;
+}
+
 /** A queued user message spends the same completed/silence source as Goal.
  * Keep the handled Goal tombstone after the outbox's bounded receipt history ages out. */
 export async function consumeGoalReplyForInputNow(conversationId: string, sessionId: string, sourceTurnId: string): Promise<void> {
@@ -828,6 +935,7 @@ export interface GoalObjectivesSnapshot {
   version: 1;
   savedAt: number;
   objectives: Array<{ conversationId: string; objective: string }>;
+  revisions?: Array<{ conversationId: string; revision: string }>;
 }
 
 /** One staged Goal-control save. */
@@ -912,12 +1020,14 @@ function saveGoalControl<T>(
  * user type it again.
  */
 const goalObjectives = new Map<string, string>();
+const objectiveRevisions = new Map<string, string>();
 
-function goalObjectivesSnapshot(objectives: ReadonlyMap<string, string>): GoalObjectivesSnapshot {
+function goalObjectivesSnapshot(objectives: ReadonlyMap<string, string>, revisions: ReadonlyMap<string, string> = objectiveRevisions): GoalObjectivesSnapshot {
   return {
     version: 1,
     savedAt: Date.now(),
-    objectives: [...objectives.entries()].map(([conversationId, objective]) => ({ conversationId, objective }))
+    objectives: [...objectives.entries()].map(([conversationId, objective]) => ({ conversationId, objective })),
+    ...(revisions.size ? { revisions: [...revisions].map(([conversationId, revision]) => ({ conversationId, revision })) } : {})
   };
 }
 
@@ -926,6 +1036,7 @@ export function snapshotGoalObjectives(): GoalObjectivesSnapshot {
 }
 
 function persistGoalObjectives(): void {
+  invalidateGoalControlWrites(pendingGoalSwitches, []);
   // Capture at the serialized write boundary so a concurrent immediate save cannot make this
   // background generation preserve another conversation's stale pre-commit row.
   writeDurableSnapshotSoon(GOAL_OBJECTIVES_STATE, snapshotGoalObjectives);
@@ -934,7 +1045,11 @@ function persistGoalObjectives(): void {
 export function restoreGoalObjectives(snapshot: GoalObjectivesSnapshot | null): void {
   invalidateGoalControlWrites(pendingGoalObjectives);
   goalObjectives.clear();
+  objectiveRevisions.clear();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.objectives)) return;
+  for (const raw of Array.isArray(snapshot.revisions) ? snapshot.revisions : []) {
+    if (/^[0-9a-z-]{8,256}$/i.test(raw?.conversationId) && /^[a-f0-9-]{36}$/i.test(raw?.revision)) objectiveRevisions.set(raw.conversationId, raw.revision);
+  }
   for (const raw of snapshot.objectives) {
     if (!raw || typeof raw.conversationId !== 'string' || !/^[0-9a-z-]{8,256}$/i.test(raw.conversationId)) continue;
     if (typeof raw.objective !== 'string') continue;
@@ -958,7 +1073,10 @@ export function goalObjectiveFor(conversationId: string): string {
 export function setGoalObjective(conversationId: string, text: string): string {
   invalidateGoalControlWrites(pendingGoalObjectives, [conversationId]);
   const goal = text.trim();
-  if (goal !== (goalObjectives.get(conversationId) ?? '')) forgetGoalOutcome(conversationId);
+  if (goal !== (goalObjectives.get(conversationId) ?? '')) {
+    forgetGoalOutcome(conversationId);
+    objectiveRevisions.set(conversationId, randomUUID());
+  }
   goalObjectives.delete(conversationId);
   if (goal) goalObjectives.set(conversationId, goal);
   persistGoalObjectives();
@@ -974,16 +1092,22 @@ export function setGoalObjective(conversationId: string, text: string): string {
  * acceptance. A later synchronous set/clear supersedes this request. Compact & Resume instead
  * retargets this same save to the replacement conversation and repeats the barrier there.
  */
-export async function setGoalObjectiveNow(conversationId: string, text: string): Promise<string> {
+export async function setGoalObjectiveNow(conversationId: string, text: string, stagedToken?: string): Promise<string> {
   const goal = text.trim();
   return saveGoalControl(pendingGoalObjectives, conversationId, GOAL_OBJECTIVES_STATE, snapshotGoalObjectives, (targetConversationId) => {
+    if (stagedToken ? targetConversationId !== conversationId || !namedGoalSaveCurrent(conversationId, stagedToken) : goalObjectiveSavePending(targetConversationId)) throw new Error('conversation_changed');
     const next = new Map(goalObjectives);
+    const revisions = new Map(objectiveRevisions);
+    if (goal !== (goalObjectives.get(targetConversationId) ?? '')) revisions.set(targetConversationId, randomUUID());
     next.delete(targetConversationId);
     if (goal) next.set(targetConversationId, goal);
     return {
-      snapshot: goalObjectivesSnapshot(next),
+      snapshot: goalObjectivesSnapshot(next, revisions),
       publish: () => {
-        if (goal !== (goalObjectives.get(targetConversationId) ?? '')) forgetGoalOutcome(targetConversationId);
+        if (goal !== (goalObjectives.get(targetConversationId) ?? '')) {
+          forgetGoalOutcome(targetConversationId);
+          objectiveRevisions.set(targetConversationId, revisions.get(targetConversationId)!);
+        }
         goalObjectives.delete(targetConversationId);
         if (goal) goalObjectives.set(targetConversationId, goal);
         persistGoalObjectives();
@@ -995,16 +1119,22 @@ export async function setGoalObjectiveNow(conversationId: string, text: string):
 
 export function clearGoalObjective(conversationId: string): void {
   invalidateGoalControlWrites(pendingGoalObjectives, [conversationId]);
-  if (goalObjectives.delete(conversationId)) persistGoalObjectives();
+  if (goalObjectives.delete(conversationId)) {
+    objectiveRevisions.set(conversationId, randomUUID());
+    persistGoalObjectives();
+  }
 }
 
 /** Moves one chat-owned objective to the replacement conversation used by Compact & Resume. */
 export function moveGoalObjective(fromConversationId: string, toConversationId: string): boolean {
   if (!fromConversationId || !toConversationId || fromConversationId === toConversationId) return false;
+  if (goalObjectiveSavePending(fromConversationId)) throw new Error('interrupted_goal_requires_durable_move');
   invalidateGoalControlWrites(pendingGoalObjectives, [toConversationId]);
   const pendingMoves = retargetGoalControlWrites(pendingGoalObjectives, fromConversationId, toConversationId);
   const objective = goalObjectives.get(fromConversationId);
-  if (!objective && pendingMoves === 0) return false;
+  const revision = objectiveRevisions.get(fromConversationId);
+  if (!objective && !revision && pendingMoves === 0) return false;
+  if (revision) { objectiveRevisions.delete(fromConversationId); objectiveRevisions.set(toConversationId, revision); }
   goalObjectives.delete(fromConversationId);
   if (objective) {
     goalObjectives.delete(toConversationId);
@@ -1104,9 +1234,19 @@ export interface GoalSwitchesSnapshot {
  * old conversation is retired: turning Goal off where it pops up writes `enabled: false` for
  * that chat alone, and no later app-wide change can revive it.
  */
-type GoalSwitchRow = { enabled: boolean; mode: GoalMode; afterTurn?: boolean; at: number; role?: 'decision'; sourceSessionId?: string;
+type GoalSwitchRow = { enabled: boolean; mode: GoalMode; afterTurn?: boolean; at: number; pendingObjective?: string | null; resumeRetainedFor?: string; role?: 'decision'; sourceSessionId?: string;
   context?: { count: number; hash: string; instructions: string } };
 const goalSwitches = new Map<string, GoalSwitchRow>();
+// A string is a live named-save token; null is a revoked token retaining the Off fence.
+function hasObjectiveFence(row: GoalSwitchRow | undefined): boolean {
+  return row?.pendingObjective !== undefined;
+}
+function protectedGoalSwitch(row: GoalSwitchRow | undefined): boolean {
+  return row?.role === 'decision' || hasObjectiveFence(row);
+}
+export function goalObjectiveSavePending(conversationId: string): boolean {
+  return hasObjectiveFence(goalSwitches.get(conversationId));
+}
 let goalSwitchWrites: Promise<unknown> = Promise.resolve();
 function serialGoalSwitch<T>(work: () => Promise<T>): Promise<T> {
   const result = goalSwitchWrites.then(work, work);
@@ -1124,12 +1264,14 @@ function serialGoalSwitch<T>(work: () => Promise<T>): Promise<T> {
  */
 const MAX_GOAL_SWITCHES = 400;
 
-function boundGoalSwitches(switches = goalSwitches): void {
-  if (switches.size <= MAX_GOAL_SWITCHES) return;
-  const oldestFirst = [...switches.entries()].filter(([, row]) => row.role !== 'decision').sort((a, b) => a[1].at - b[1].at);
+function boundGoalSwitches(switches: Map<string, GoalSwitchRow>, target: string, existing = goalSwitches.has(target)): boolean {
+  if (switches.size <= MAX_GOAL_SWITCHES) return true;
+  const oldestFirst = [...switches.entries()].filter(([id, row]) => id !== target && !protectedGoalSwitch(row) && (row.enabled || !goalObjectives.has(id))).sort((a, b) => a[1].at - b[1].at);
+  if (oldestFirst.length < switches.size - MAX_GOAL_SWITCHES) return existing;
   for (const [conversationId] of oldestFirst.slice(0, switches.size - MAX_GOAL_SWITCHES)) {
     switches.delete(conversationId);
   }
+  return true;
 }
 
 function goalSwitchesSnapshot(switches: ReadonlyMap<string, GoalSwitchRow>): GoalSwitchesSnapshot {
@@ -1141,7 +1283,6 @@ function goalSwitchesSnapshot(switches: ReadonlyMap<string, GoalSwitchRow>): Goa
 }
 
 export function snapshotGoalSwitches(): GoalSwitchesSnapshot {
-  boundGoalSwitches();
   return goalSwitchesSnapshot(goalSwitches);
 }
 
@@ -1156,27 +1297,40 @@ export function restoreGoalSwitches(snapshot: GoalSwitchesSnapshot | null): void
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.switches)) return;
   for (const raw of snapshot.switches) {
     if (!raw || typeof raw.conversationId !== 'string' || !/^[0-9a-z-]{8,256}$/i.test(raw.conversationId)) continue;
-    if (typeof raw.enabled !== 'boolean' || (raw.mode !== 'goal' && raw.mode !== 'loop')) continue;
+    const interrupted = raw.role !== 'decision' && Object.prototype.hasOwnProperty.call(raw, 'pendingObjective');
+    if (!interrupted && (typeof raw.enabled !== 'boolean' || (raw.mode !== 'goal' && raw.mode !== 'loop'))) continue;
     const at = Number.isSafeInteger(raw.at) && raw.at > 0 ? raw.at : Date.now();
     const sourceSessionId = raw.role === 'decision' && typeof raw.sourceSessionId === 'string' && /^[\w-]{8,64}$/.test(raw.sourceSessionId)
       && ![...goalSwitches.values()].some(row => row.sourceSessionId === raw.sourceSessionId) ? raw.sourceSessionId : undefined;
     const context = sourceSessionId && raw.context && Number.isSafeInteger(raw.context.count) && raw.context.count >= 0
       && /^[a-f0-9]{64}$/.test(raw.context.hash) && /^[a-f0-9]{64}$/.test(raw.context.instructions) ? raw.context : undefined;
-    goalSwitches.set(raw.conversationId, { enabled: raw.role === 'decision' ? false : raw.enabled, mode: raw.mode, at,
+    const resumeRetainedFor = interrupted && typeof raw.resumeRetainedFor === 'string' &&
+      /^[0-9a-z-]{8,256}$/i.test(raw.resumeRetainedFor) && raw.resumeRetainedFor !== raw.conversationId ? raw.resumeRetainedFor : undefined;
+    if (interrupted && raw.pendingObjective !== null && !(typeof raw.pendingObjective === 'string' && /^[a-f0-9-]{36}$/i.test(raw.pendingObjective))) logWarn('goal: invalid pending objective marker; restoring the chat Off');
+    goalSwitches.set(raw.conversationId, { enabled: raw.role === 'decision' || interrupted ? false : raw.enabled, mode: interrupted && raw.mode !== 'goal' && raw.mode !== 'loop' ? 'goal' : raw.mode, at,
+      ...(interrupted ? { pendingObjective: null } : {}),
+      ...(resumeRetainedFor ? { resumeRetainedFor } : {}),
       ...(raw.afterTurn === true && raw.role !== 'decision' ? { afterTurn: true } : {}),
       ...(raw.role === 'decision' ? { role: 'decision' as const, sourceSessionId, context } : {}) });
   }
-  boundGoalSwitches();
+  // Keep interrupted-save fences, but still evict ordinary rows from an oversized
+  // restored ledger whenever there are enough safe candidates. If every excess row
+  // is protected, boundGoalSwitches leaves the snapshot intact rather than losing an Off.
+  boundGoalSwitches(goalSwitches, '');
 }
 
 function persistGoalSwitches(): void {
   writeDurableSoon(GOAL_SWITCHES_STATE, snapshotGoalSwitches());
 }
 
+export function persistMasterGoalStopNow(): Promise<void> {
+  return serialGoalSwitch(() => writeDurableNow(GOAL_SWITCHES_STATE, snapshotGoalSwitches()));
+}
+
 /** This chat's switch: its own override when it has one, otherwise the app-wide setting. */
 export function goalSwitchFor(conversationId: string): { enabled: boolean; mode: GoalMode; own: boolean; afterTurn: boolean } {
   const own = goalSwitches.get(conversationId);
-  if (own) return { enabled: own.role !== 'decision' && own.enabled, mode: own.mode, own: true, afterTurn: own.afterTurn === true };
+  if (own) return { enabled: !protectedGoalSwitch(own) && own.enabled, mode: own.mode, own: true, afterTurn: own.afterTurn === true };
   const goal = getConfig().goal;
   return { enabled: goal.enabled, mode: goal.mode, own: false, afterTurn: false };
 }
@@ -1202,15 +1356,138 @@ export function registerGoalDecisionChat(conversationId: string, sourceSessionId
     if (sourceSessionId && before?.sourceSessionId && before.sourceSessionId !== sourceSessionId) throw new Error('goal_helper_wrong_source');
     if (sourceSessionId && [...goalSwitches].some(([id, row]) => id !== targetConversationId && row.sourceSessionId === sourceSessionId)) throw new Error('goal_helper_already_bound');
     if (before?.role === 'decision' && (!sourceSessionId || before.sourceSessionId === sourceSessionId)) return { result: undefined };
-    if (before?.role !== 'decision' && [...goalSwitches.values()].filter(row => row.role === 'decision').length >= MAX_GOAL_SWITCHES) {
-      throw new Error('goal_helper_capacity');
-    }
     const next = new Map(goalSwitches);
     const row: GoalSwitchRow = { enabled: false, mode: before?.mode ?? 'goal', at: Date.now(), role: 'decision', sourceSessionId };
     next.set(targetConversationId, row);
-    boundGoalSwitches(next);
+    if (!boundGoalSwitches(next, targetConversationId)) throw new Error('goal_helper_capacity');
     return { snapshot: goalSwitchesSnapshot(next), publish: () => publishGoalSwitches(next) };
   });
+}
+
+export function namedGoalSaveCurrent(conversationId: string, token: string): boolean {
+  return goalSwitches.get(conversationId)?.pendingObjective === token;
+}
+export async function beginNamedGoalSave(conversationId: string, mode: GoalMode): Promise<string> {
+  const token = randomUUID();
+  let existing: boolean | undefined;
+  invalidateGoalControlWrites(pendingGoalObjectives, [conversationId]);
+  const result = await saveGoalControl(pendingGoalSwitches, conversationId, GOAL_SWITCHES_STATE, snapshotGoalSwitches, target => {
+    const before = goalSwitches.get(target);
+    if (before?.role === 'decision') throw new Error('goal_worker_chat');
+    const staged = new Map(goalSwitches);
+    staged.set(target, { enabled: false, mode, afterTurn: before?.afterTurn ?? false,
+      at: Math.max(Date.now(), (before?.at ?? 0) + 1), pendingObjective: token,
+      ...(before?.resumeRetainedFor ? { resumeRetainedFor: before.resumeRetainedFor } : {}) });
+    goalSwitches.set(target, staged.get(target)!);
+    const draft = drafts.get(target);
+    if (draft) { draft.acknowledged = true; draft.abort?.abort(); drafts.delete(target); }
+    forgetGoalOutcome(target);
+    logInfo(`goal: ${target} paused for a named objective save`);
+    notifyGoalChange({ conversationId: target });
+    void import('./goal-reviewer.js').then(({ cancelStepReview }) => cancelStepReview(target)).catch(() => undefined);
+    const admitted = boundGoalSwitches(staged, target, existing ??= !!before);
+    if (!admitted) staged.get(target)!.pendingObjective = null;
+    return { snapshot: goalSwitchesSnapshot(staged), publish: () => { publishGoalSwitches(staged); return admitted ? token : null; } };
+  });
+  if (!result) throw new Error('goal_switch_capacity');
+  return result;
+}
+
+export async function commitNamedGoalSave(conversationId: string, token: string, enabled: boolean, from?: string): Promise<{ enabled: boolean; mode: GoalMode }> {
+  return saveGoalControl(pendingGoalSwitches, conversationId, GOAL_SWITCHES_STATE, snapshotGoalSwitches, target => {
+    const before = goalSwitches.get(target);
+    if (target !== conversationId || !before || before.pendingObjective !== token) throw new Error('conversation_changed');
+    const staged = new Map(goalSwitches);
+    const { pendingObjective: _pending, resumeRetainedFor: _retained, ...accepted } = before;
+    staged.set(target, { ...accepted, enabled });
+    return { snapshot: goalSwitchesSnapshot(staged), publish: () => {
+      publishGoalSwitches(staged);
+      logInfo('goal: ' + target + ' switched to ' + (enabled ? before.mode : 'Normal') + (from ? ' by ' + from : ''));
+      notifyGoalChange({ conversationId: target });
+      return { enabled, mode: before.mode };
+    } };
+  });
+}
+
+/** A partially accepted objective is not an instruction that a resumed chat may run.
+ * Publish both revoked Off fences durably before moving its text. Keep the source
+ * fence as well: a failed/replayed move must never restore inherited authority there.
+ * A destination with its own objective wins; retain the source text for recovery. */
+export async function moveInterruptedGoalForResumeNow(
+  from: string, to: string, current: () => boolean = () => true
+): Promise<boolean> {
+  const source = goalSwitches.get(from), target = goalSwitches.get(to);
+  if (!source || !hasObjectiveFence(source) || from === to || !current()) throw new Error('conversation_changed');
+  if (source.resumeRetainedFor === to) return false;
+  const text = goalObjectiveFor(from);
+  if (isGoalDecisionChat(to)) throw new Error('goal_worker_chat');
+  if (goalObjectiveFor(to) || (!text && target)) {
+    // A newer task or an independent switch with no imported task is not ours to replace.
+    // Retain the source text and remember this disposition durably: clearing the newer
+    // target task later must not cause a historical repair to resurrect the older one.
+    invalidateGoalControlWrites(pendingGoalSwitches, [from]);
+    invalidateGoalControlWrites(pendingGoalObjectives, [from]);
+    await saveGoalControl(pendingGoalSwitches, from, GOAL_SWITCHES_STATE, snapshotGoalSwitches, id => {
+      const valid = () => id === from && current() && goalSwitches.get(from) === source;
+      if (!valid()) throw new Error('conversation_changed');
+      const next = new Map(goalSwitches);
+      next.set(from, { ...source, enabled: false, pendingObjective: null, resumeRetainedFor: to });
+      return { snapshot: goalSwitchesSnapshot(next), publish: () => {
+        if (!valid()) throw new Error('conversation_changed');
+        publishGoalSwitches(next);
+        logInfo(`goal: ${from} retains its interrupted task Off rather than replacing ${to}'s own state (Compact & Resume)`);
+      } };
+    });
+    return false;
+  }
+  if (typeof target?.pendingObjective === 'string') throw new Error('conversation_changed');
+  invalidateGoalControlWrites(pendingGoalSwitches, [from, to]);
+  invalidateGoalControlWrites(pendingGoalObjectives, [from, to]);
+  const sameText = () => current() && goalObjectiveFor(from) === text && !goalObjectiveFor(to);
+  const sourceFence: GoalSwitchRow = { ...source, enabled: false, pendingObjective: null };
+  const targetFence: GoalSwitchRow = { enabled: false, mode: source.mode,
+    afterTurn: target?.afterTurn ?? source.afterTurn, at: Math.max(Date.now(), (target?.at ?? 0) + 1), pendingObjective: null };
+  await saveGoalControl(pendingGoalSwitches, to, GOAL_SWITCHES_STATE, snapshotGoalSwitches, id => {
+    const valid = () => id === to && sameText() && goalSwitches.get(from) === source && goalSwitches.get(to) === target;
+    if (!valid()) throw new Error('conversation_changed');
+    const next = new Map(goalSwitches);
+    next.set(from, sourceFence); next.set(to, targetFence);
+    if (!boundGoalSwitches(next, to)) throw new Error('goal_switch_capacity');
+    return { snapshot: goalSwitchesSnapshot(next), publish: () => {
+      if (!valid()) throw new Error('conversation_changed');
+      publishGoalSwitches(next);
+      const draft = drafts.get(to);
+      if (draft) { draft.acknowledged = true; draft.abort?.abort(); drafts.delete(to); }
+      forgetGoalOutcome(to);
+      logInfo(`goal: ${to} remains Off while moving an interrupted objective from ${from} (Compact & Resume)`);
+      notifyGoalChange({ conversationId: to });
+      void import('./goal-reviewer.js').then(({ cancelStepReview }) => cancelStepReview(to)).catch(() => undefined);
+    } };
+  });
+  await saveGoalControl(pendingGoalObjectives, to, GOAL_OBJECTIVES_STATE, snapshotGoalObjectives, id => {
+    const valid = () => id === to && sameText() && goalSwitches.get(from) === sourceFence && goalSwitches.get(to) === targetFence;
+    if (!valid()) throw new Error('conversation_changed');
+    const next = new Map(goalObjectives);
+    next.delete(from); if (text) next.set(to, text);
+    return { snapshot: goalObjectivesSnapshot(next), publish: () => {
+      if (!valid()) throw new Error('conversation_changed');
+      goalObjectives.delete(from); if (text) goalObjectives.set(to, text);
+      persistGoalObjectives();
+      notifyGoalChange({ conversationId: to });
+    } };
+  });
+  return true;
+}
+
+/** Only after the durable normal session rebind and successful Goal projection. The
+ * old chat is now superseded by lineage, with no objective left to protect. Do not
+ * consume another protected ledger slot for each retired conversation in a chain. */
+export function retireMovedGoalFence(conversationId: string): void {
+  if (!goalObjectiveSavePending(conversationId) || goalObjectiveFor(conversationId)) return;
+  invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
+  invalidateGoalControlWrites(pendingGoalObjectives, [conversationId]);
+  goalSwitches.delete(conversationId);
+  persistGoalSwitches();
 }
 
 /** Is the loop switched on for this chat — ignoring worker identity, which the bridge owns. */
@@ -1245,8 +1522,12 @@ export async function setGoalSwitchNow(
   on: boolean,
   afterTurn?: boolean,
   /** Who changed it, for the log line an accepted change writes (#1882). */
-  from?: string
+  from?: string, accepted?: (current: () => boolean) => void
 ): Promise<{ enabled: boolean; mode: GoalMode }> {
+  if (goalObjectiveSavePending(conversationId)) {
+    invalidateGoalControlWrites(pendingGoalObjectives, [conversationId]);
+    invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
+  }
   if (!on && goalSwitchFor(conversationId).mode === which) {
     invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
   }
@@ -1258,20 +1539,22 @@ export async function setGoalSwitchNow(
     (targetConversationId) => {
       const before = goalSwitches.get(targetConversationId);
       if (before?.role === 'decision') return { result: { enabled: false, mode: before.mode } };
-      if (!before && [...goalSwitches.values()].filter(row => row.role === 'decision').length >= MAX_GOAL_SWITCHES) {
-        throw new Error('goal_switch_capacity');
-      }
       const was = goalSwitchFor(targetConversationId);
-      const next = applyGoalSwitch(was, which, on);
+      const fenced = hasObjectiveFence(before);
+      const next = fenced ? { enabled: false, mode: on ? which : was.mode } : applyGoalSwitch(was, which, on);
       const staged = new Map(goalSwitches);
       staged.set(targetConversationId, { enabled: next.enabled, mode: next.mode,
-        afterTurn: afterTurn ?? before?.afterTurn ?? false, at: Date.now() });
-      boundGoalSwitches(staged);
+        ...(fenced ? { pendingObjective: null } : {}),
+        ...(fenced && before?.resumeRetainedFor ? { resumeRetainedFor: before.resumeRetainedFor } : {}),
+        afterTurn: afterTurn ?? before?.afterTurn ?? false, at: Math.max(Date.now(), (before?.at ?? 0) + 1) });
+      if (!boundGoalSwitches(staged, targetConversationId)) throw new Error('goal_switch_capacity');
       return {
         snapshot: goalSwitchesSnapshot(staged),
         publish: () => {
           const armedBefore = goalArmedFor(targetConversationId);
           publishGoalSwitches(staged);
+          accepted?.(() => goalSwitches.get(targetConversationId) === staged.get(targetConversationId));
+          if (fenced && on) logInfo(`goal: ${targetConversationId} remains Off until its named objective is saved again`);
           const changed = was.enabled !== next.enabled || was.mode !== next.mode;
           // Only an accepted change ends the kept "goal is met"; saving it as it was does not (CodeRabbit).
           if (changed) forgetGoalOutcome(targetConversationId);
@@ -1302,16 +1585,30 @@ export function clearAllGoalSwitches(): void {
   invalidateGoalControlWrites(pendingGoalSwitches);
   if (goalSwitches.size === 0) return;
   let cleared = 0;
-  for (const [id, row] of goalSwitches) if (row.role !== 'decision' && goalSwitches.delete(id)) cleared++;
+  for (const [id, row] of goalSwitches) {
+    if (hasObjectiveFence(row)) {
+      goalSwitches.set(id, { ...row, enabled: false, pendingObjective: null });
+      invalidateGoalControlWrites(pendingGoalObjectives, [id]);
+      logInfo(`goal: ${id} named objective save superseded by master Off`);
+    } else if (row.role !== 'decision' && goalSwitches.delete(id)) cleared++;
+  }
   persistGoalSwitches();
   // #1882: a chat whose Loop later reads Normal can be traced to this master stop.
   if (cleared) logInfo(`goal: the app's own switch was turned off; ${cleared} chat(s) went back to the app-wide setting`);
 }
 
-/** Drops one chat's override, putting it back under the app-wide setting. */
+/** Drops an ordinary override, but keeps an interrupted named save fenced Off. */
 export function clearGoalSwitch(conversationId: string): void {
   if (isGoalDecisionChat(conversationId)) return;
   invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
+  const row = goalSwitches.get(conversationId);
+  if (row && hasObjectiveFence(row)) {
+    invalidateGoalControlWrites(pendingGoalObjectives, [conversationId]);
+    goalSwitches.set(conversationId, { ...row, enabled: false, pendingObjective: null });
+    persistGoalSwitches();
+    logInfo(`goal: ${conversationId} keeps its named objective save fence after switch clear`);
+    return;
+  }
   if (goalSwitches.delete(conversationId)) persistGoalSwitches();
 }
 
@@ -1320,14 +1617,16 @@ export function moveGoalSwitch(fromConversationId: string, toConversationId: str
   if (!fromConversationId || !toConversationId || fromConversationId === toConversationId) return false;
   if (isGoalDecisionChat(fromConversationId) || isGoalDecisionChat(toConversationId)) return false;
   invalidateGoalControlWrites(pendingGoalSwitches, [fromConversationId]);
-  const row = goalSwitches.get(fromConversationId);
-  if (!row) return false;
+  const row = goalSwitches.get(fromConversationId), destination = goalSwitches.get(toConversationId);
+  if (hasObjectiveFence(row)) throw new Error('interrupted_goal_requires_durable_move');
+  if (!row && !hasObjectiveFence(destination)) return false;
   invalidateGoalControlWrites(pendingGoalSwitches, [toConversationId]);
   goalSwitches.delete(fromConversationId);
-  goalSwitches.set(toConversationId, row);
+  const carried = hasObjectiveFence(destination) ? destination! : row!;
+  goalSwitches.set(toConversationId, hasObjectiveFence(carried) ? { ...carried, enabled: false, pendingObjective: null } : carried);
   persistGoalSwitches();
   // #1882: which mode the replacement chat took over, so a page that later shows another can be compared.
-  logInfo(`goal: ${fromConversationId}'s own ${row.enabled ? row.mode : 'Normal'} switch moved to ${toConversationId} (Compact & Resume)`);
+  logInfo(`goal: ${fromConversationId}'s own ${carried.enabled ? carried.mode : 'Normal'} switch moved to ${toConversationId} (Compact & Resume)${hasObjectiveFence(carried) ? '; retaining Off fence' : ''}`);
   return true;
 }
 
@@ -1547,10 +1846,12 @@ export function retireGoalDraftsFor(conversationId: string): boolean {
  * old row leaves the reply safely retryable but can never let the now-revoked text reach the
  * composer. A later page simply drafts it again from the same durable reply identity.
  */
-export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true): Promise<boolean> {
+export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true, stagedToken?: string): Promise<boolean> {
+  const armed = () => stagedToken ? namedGoalSaveCurrent(conversationId, stagedToken) : goalArmedFor(conversationId);
+  if (stagedToken && !armed()) throw new Error('conversation_changed');
   const activationReply = goalReplies.get(conversationId);
   const silenceSource = (activationReply?.listenUntil ?? 0) <= Date.now() ? activationReply?.silenceSourceTurnId : undefined;
-  const stillCurrent = () => (!silenceSource || goalReplies.get(conversationId) === activationReply) && current(silenceSource);
+  const stillCurrent = () => (!stagedToken || namedGoalSaveCurrent(conversationId, stagedToken)) && (!silenceSource || goalReplies.get(conversationId) === activationReply) && current(silenceSource);
   // Deliberate On is also meaningful after an unsuccessful answer. No automatic
   // observer may mint this activation: retain the exact ended source in the same
   // reply ledger, without pretending a failure was a final or a refresh receipt.
@@ -1560,10 +1861,10 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
     const session = await findSessionByConversation(conversationId, { requireUnique: true });
     const [end] = session && (!session.activeTurnId || session.activeTurnId === silenceSource)
       ? await readRecentEvents(session.id, 1, { kinds: ['turn_start', 'turn_end', 'user_message'] }) : [];
-    if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId) ||
+    if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !armed() ||
         (session?.activeTurnId && session.activeTurnId !== silenceSource)) return false;
     const held = goalReplies.get(conversationId);
-    if (held?.silencePro && !loopAfterTurnFor(conversationId)) return false;
+    if (held?.silencePro && !loopAfterTurnFor(conversationId, stagedToken)) return false;
     if ((end?.kind === 'user_message' || end?.kind === 'turn_start') && (!held || held.eventSeq <= end.seq)) return false;
     // On enables future completion pickup while work is running; it does not
     // resurrect a prior answer's debt or bypass the failed-view listening window.
@@ -1572,9 +1873,9 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
         (end.outcome === 'stopped' || (end.outcome === 'failed' && end.reason === 'thinking_failed')) &&
         (!held || held.eventSeq < end.seq)) {
       await acceptGoalReplyNow({ conversationId, sessionId: session.id, turnId: end.turnId,
-        replyId: `activation:${end.turnId}`.slice(0, 200), eventSeq: end.seq, blocked: false,
-        current: () => stillCurrent() && control === goalSwitches.get(conversationId) && goalArmedFor(conversationId) && !session.activeTurnId });
-      if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId)) return false;
+        replyId: `activation:${end.turnId}`.slice(0, 200), eventSeq: end.seq, blocked: false, stagedToken,
+        current: () => stillCurrent() && control === goalSwitches.get(conversationId) && armed() && !session.activeTurnId });
+      if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !armed()) return false;
     }
   }
   const before = goalReplies.get(conversationId);
@@ -1594,6 +1895,8 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
   // Re-arming the same stable reply cannot refund its shared source-turn recovery budget.
   if (active) before.acceptedAt = Math.max(Date.now(), previous.acceptedAt + 1);
   if (active) before.explicitActivation = true;
+  delete before.goalCompletedAt;
+  delete before.goalCompletionRevision;
   const acceptedAt = before.acceptedAt;
   try {
     await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
@@ -1675,8 +1978,10 @@ export function resetGoalStateForTests(): void {
   pendingGoalObjectives.clear();
   pendingGoalSwitches.clear();
   drafts.clear();
+  stagedGoalCompletions.clear();
   goalReplies.clear();
   goalObjectives.clear();
+  objectiveRevisions.clear();
   goalSwitches.clear();
   goalSwitchWrites = Promise.resolve();
   legacyCommittedResumeCache.clear();
@@ -1747,6 +2052,7 @@ export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
     helper,
     mode: goalDrivingMode(input.conversationId),
     objective: goalObjectiveFor(input.conversationId),
+    completionRevision: goalCompletionRevisionFor(input.conversationId),
     clientId,
     turnId: input.turnId,
     stage: 'sending',
@@ -2185,6 +2491,8 @@ async function run(draft: GoalDraft): Promise<void> {
   if (!draft.objective && (messages.length === 0 || !messages.some((message) => message.role === 'user'))) {
     return settle(draft, 'failed', 'no_conversation');
   }
+  const guardState = await guardStateForGoalTurn(draft.sessionId, draft.conversationId, draft.turnId);
+  if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
 
   // The step reviewer's answer for this step (#1832): a blocking finding pauses Goal; any other goes
   // after the message, and the helper is told it is there.
@@ -2216,7 +2524,7 @@ async function run(draft: GoalDraft): Promise<void> {
   const effort = draft.helper?.reasoningEffort ?? null;
   const timer = setTimeout(() => abort.abort(new DOMException('Goal request timed out', 'TimeoutError')), limitMs);
   try {
-    const decision = draft.backend === 'templates' ? templateGoalDecision(templateDecisionText(messages), Math.floor(Math.random() * 200), Math.floor(Math.random() * 200)) : await requestDrivingDecision({
+    const request: GoalRequest = {
       backend: draft.backend,
       endpoint,
       reasoning,
@@ -2253,9 +2561,28 @@ async function run(draft: GoalDraft): Promise<void> {
           notifyGoalChange({ conversationId: draft.conversationId, streaming: true });
         }
       }
-    });
+    };
+    const guardConstraint = completionConstraint(guardState);
+    if (guardConstraint) request.system.push(guardConstraint);
+    let decision = draft.backend === 'templates'
+      ? templateGoalDecision(templateDecisionText(messages), Math.floor(Math.random() * 200), Math.floor(Math.random() * 200))
+      : await requestDrivingDecision(request);
+    if (completionContradictsStop(guardState, decision.action) && draft.backend !== 'templates') {
+      // Exactly one corrected decision at the same existing Goal boundary.
+      // Never fabricate a prompt, override the user's Off/Stop or enter a new loop.
+      decision = await requestDrivingDecision({
+        ...request,
+        system: [...request.system, paintingGuardStopIsUnsupported(guardState?.painting ?? null, 'stop')
+          ? 'The preceding STOP contradicts exact, unfinished Guard execution evidence. Produce a concrete next PaintPilot correction or an actionable blocker. A PSD checkpoint is not final artwork completion.'
+          : 'The previous STOP conflicts with verified incomplete or uncertain tool work. Produce one safe specific next step or a blocker; do not replay an uncertain operation.']
+      });
+    }
     if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
     if (await astraFinishOnly(draft.sessionId, draft.conversationId)) return settle(draft, 'no-reply');
+    if (completionContradictsStop(guardState, decision.action)) {
+      logWarn(`goal: refused unsupported STOP against trusted completion evidence in ${draft.conversationId}`);
+      return settle(draft, 'failed', completionFailure(guardState));
+    }
     // Logged like the exception path below. Ten rate limits in a row on 2026-09-02 left no
     // trace in app.log because a provider's refusal is an answer, not an exception.
     if (decision.action === 'http' || decision.action === 'invalid') {
@@ -2286,7 +2613,6 @@ async function run(draft: GoalDraft): Promise<void> {
         return settle(draft, 'failed', 'goal_helper_stop_unverified');
       }
       logInfo(`goal: ${draft.model} says the goal is met in ${draft.conversationId}; nothing was sent${reviewLine ? ', including the reviewer\'s last findings' : ''}`);
-      if (drafts.get(draft.conversationId) === draft) noteGoalMet(draft);
       // Findings with no next step to carry them are shown in the chat instead (#1832).
       if (stepReview && 'text' in stepReview && reviewLine.startsWith('Reviewer: ')) {
         const { recordNote } = await import('./session/recorder.js');
@@ -2299,7 +2625,11 @@ async function run(draft: GoalDraft): Promise<void> {
       // as "that did not work" continue against the same objective. Nothing auto-restarts here:
       // the browser still needs a genuinely new turn ending before it can request another draft.
       draft.reply = '';
-      return settle(draft, 'no-reply');
+      if (!await commitGoalCompletion(draft)) return settle(draft, 'failed', 'goal_reply_not_durable');
+      if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
+      noteGoalMet(draft);
+      settle(draft, 'no-reply');
+      return;
     }
     // A Goal whose chat keeps giving the same visible answer cannot be satisfied by asking again:
     // it sees answers, not tool results. On 2026-10-14 one got thirteen "verify it" follow-ups to
@@ -2382,11 +2712,17 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
     ['tool', 'sent'].includes(entry.state)).slice(-5).map(entry => entry.text);
   const messages = preparedMessages ?? await conversationMessages(sessionId, appInput);
   if (!objective && !messages.some(message => message.role === 'user')) throw new Error('No recorded user request is available for Goal');
+  const [sourceEnd] = await readRecentEvents(sessionId, 1, { kinds: ['turn_end'] });
+  const sourceTurnId = session.activeTurnId ?? sourceEnd?.turnId;
+  const guardState = sourceTurnId ? await guardStateForGoalTurn(sessionId, session.conversationId, sourceTurnId) : null;
   const prompt = mode === 'loop' ? settings.loopPrompt : objective ? settings.objectivePrompt : settings.prompt;
-  const decision = backend === 'templates'
+  const system = objective ? [prompt, goalObjectiveMessage(objective)] : [prompt];
+  const guardConstraint = completionConstraint(guardState);
+  if (guardConstraint) system.push(guardConstraint);
+  let decision = backend === 'templates'
     ? templateGoalDecision(templateDecisionText(messages), Math.floor(Math.random() * 200), Math.floor(Math.random() * 200))
     : await requestDrivingDecision({ sourceSessionId: sessionId, backend, endpoint, reasoning: settings.reasoning, key: key ?? '', model: settings.model, mode,
-    system: objective ? [prompt, goalObjectiveMessage(objective)] : [prompt],
+    system,
     messages,
     original: await originalRequestBlock(sessionId, messages),
     trailer: mode === 'loop' ? GOAL_LOOP_TRAILER : objective ? GOAL_OBJECTIVE_TRAILER : GOAL_SYSTEM_TRAILER, signal, publish })
@@ -2395,6 +2731,17 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
         signal.throwIfAborted();
         throw nativeGoalFailure(`request_failed: ${error instanceof Error ? error.message : error}`, backend);
       });
+  if (completionContradictsStop(guardState, decision.action) && backend !== 'templates') {
+    decision = await requestDrivingDecision({
+      sourceSessionId: sessionId, backend, endpoint, reasoning: settings.reasoning, key: key ?? '', model: settings.model, mode,
+      system: [...system, paintingGuardStopIsUnsupported(guardState?.painting ?? null, 'stop')
+        ? 'The previous STOP contradicts verified unfinished Guard evidence; provide one concrete safe correction or blocker.'
+        : 'The previous STOP conflicts with verified incomplete or uncertain tool work; provide one safe next step or blocker.'],
+      messages, trailer: mode === 'loop' ? GOAL_LOOP_TRAILER : objective ? GOAL_OBJECTIVE_TRAILER : GOAL_SYSTEM_TRAILER,
+      signal, publish
+    });
+  }
+  if (completionContradictsStop(guardState, decision.action)) throw new Error(completionFailure(guardState));
   if (decision.action === 'stop') {
     if (mode === 'loop') throw new Error('loop_stop_refused');
     return null;

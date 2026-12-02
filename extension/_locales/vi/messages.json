@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "Cuộc trò chuyện này bị chặn trong ứng dụng Chat On Steroids: các lệnh gọi công cụ bị từ chối, còn Goal, Loop và tự động thu gọn đều tắt. Để bỏ chặn, mở menu ⋯ của cuộc trò chuyện này ở thanh bên của ứng dụng và chọn “Bỏ chặn”."
   },
+  "content_manual_plugins_button": {
+    "message": "Plugins cho tin nhắn nhập thủ công trong cuộc trò chuyện này"
+  },
+  "content_manual_plugins_off": {
+    "message": "Bật Plugins cho tin nhắn thủ công trong cuộc trò chuyện này. Mã ứng dụng sẽ xuất hiện trong bản nháp. Không gửi tin nhắn."
+  },
+  "content_manual_plugins_on": {
+    "message": "Plugins đã bật cho cuộc trò chuyện này. Bản nháp thủ công mới có mã ứng dụng hiển thị. Nhấp để tắt; bạn có thể xóa mã đã chèn."
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "ChatGPT chưa xác nhận ứng dụng Plugins của máy này. Chọn trong menu @ hoặc đợi danh sách ứng dụng."
+  },
   "content_chat_still_opening": {
     "message": "cuộc trò chuyện này vẫn đang mở — hãy thử lại"
   },

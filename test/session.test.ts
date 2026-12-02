@@ -44,6 +44,7 @@ import {
   flushSessions,
   findSessionByConversation,
   getSession,
+  markHostStopRequestedTurn,
   getSessionOrNullIfMissing,
   initSessionStore,
   latestHandoff,
@@ -115,6 +116,25 @@ const evidence = (patch: Partial<ReturnType<typeof emptyEvidence>> = {}) => ({ .
 // ------------------------------------------------------------------- store
 
 describe('session store', () => {
+  it('persists Stop for its exact turn and never authorizes a different turn or chat', async () => {
+    const conversationId = 'stop-durable-conversation';
+    const session = await createSession({ title: 'durable Stop', conversationId });
+    expect(await markHostStopRequestedTurn(session.id, conversationId, 'turn-one')).toBe(false);
+    await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'turn-one' });
+    expect(await markHostStopRequestedTurn(session.id, 'foreign-chat', 'turn-one')).toBe(false);
+    expect(await markHostStopRequestedTurn(session.id, conversationId, 'turn-one')).toBe(true);
+    expect(await markHostStopRequestedTurn(session.id, conversationId, 'turn-one')).toBe(true);
+    await flushSessions();
+    const disk = JSON.parse(await fs.readFile(path.join(sessionsRoot(), session.id, 'meta.json'), 'utf8'));
+    expect(disk.hostStopRequestedTurn).toEqual({ conversationId, turnId: 'turn-one' });
+    resetSessionStoreForTests();
+    expect((await getSession(session.id))?.hostStopRequestedTurn).toEqual({ conversationId, turnId: 'turn-one' });
+    await appendEvent(session.id, { time: 200, source: 'extension', kind: 'turn_end', turnId: 'turn-one', outcome: 'stopped' });
+    await appendEvent(session.id, { time: 300, source: 'extension', kind: 'turn_start', turnId: 'turn-two' });
+    expect(await markHostStopRequestedTurn(session.id, conversationId, 'turn-one')).toBe(false);
+    expect((await getSession(session.id))?.hostStopRequestedTurn).toEqual({ conversationId, turnId: 'turn-one' });
+    expect((await getSession(session.id))?.activeTurnId).toBe('turn-two');
+  });
   it('reports the same unreadable recent event only once until the journal recovers or worsens (#1269)', async () => {
     const session = await createSession({ title: 'damaged recent journal', conversationId: 'recent-warning-test' });
     await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'known-good' });

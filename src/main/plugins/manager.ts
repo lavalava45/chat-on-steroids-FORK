@@ -9,15 +9,26 @@ import { getSecret, setSecret, clearSecret } from '../secrets.js';
 import { readDurable, writeDurableNow } from '../durable.js';
 import { setEnvValue } from '../env.js';
 import { redactCredentialText } from '../redaction.js';
-import type { PluginConfigPatch, PluginInstallRequest, PluginSnapshot, PluginView } from '../../shared/plugins.js';
+import type { PluginConfigPatch, PluginInstallRequest, PluginSnapshot, PluginView, PluginPublicationLimits } from '../../shared/plugins.js';
 import { DEFAULT_PLUGIN_LONGEST_CALL_SECONDS, MAX_PLUGIN_LONGEST_CALL_SECONDS } from '../../shared/plugins.js';
 import { installSource, pluginEnvironment, resolveGithub, stopInstallers, type InstalledLaunch } from './installer.js';
 import { terminateProcessTree } from '../exec.js';
 import { pluginCatalog, reviewedPluginLicense } from './catalog.js';
 import sharp from 'sharp';
-import { pluginExposure } from './exposure.js';
+import { pluginExposure, DEFAULT_PLUGIN_EXPOSURE_LIMITS } from './exposure.js';
 import { logInfo, logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
+import { withRetainedResultGuidance } from './retained-results.js';
+import { hostStopRequestedFor, onHostStopRequested } from '../bridge.js';
+import { isChatBlocked } from '../session/blocked-chats.js';
+import { findSessionByConversation, getSession } from '../session/store.js';
+import { bindHostStopCall, closeHostStopService, hostStopEnvironment } from './host-stop.js';
+
+/** Calls that can touch Photoshop must pass live host Stop immediately before dispatch. */
+export function photoshopMutationRequiresStopFence(name: string): boolean {
+  return name.startsWith('photoshop_') &&
+    !/^(photoshop_guard_status|photoshop_guard_capabilities|photoshop_guard_review_image|photoshop_guard_lint_next_pass|photoshop_get_[a-z0-9_]+|photoshop_list_[a-z0-9_]+|photoshop_read_[a-z0-9_]+)$/.test(name);
+}
 
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
@@ -81,6 +92,12 @@ interface Live {
   users: number;
   oauth?: PluginOAuth;
   retryBlocked?: boolean;
+  hostStopReady?: boolean;
+}
+export interface PluginCallProgress {
+  progress: number;
+  total?: number;
+  message?: string;
 }
 
 function validLongestCallSeconds(value: unknown): value is number {
@@ -134,8 +151,16 @@ export class PluginManager {
   private secretValues = new Set<string>();
   private revision = 0;
   private exposureCache: ReturnType<typeof pluginExposure> | null = null;
+  private publicationLimits: PluginPublicationLimits = { ...DEFAULT_PLUGIN_EXPOSURE_LIMITS };
   private closing = false;
   private connecting = new Map<Client, StdioClientTransport | undefined>();
+  private sessionOwners = new Map<string, string>();
+
+  /** Only the committed local-session rebind may move a warm plugin owner. */
+  rebindSessionOwners(from: string, to: string): void {
+    if (!from || !to || from === to) return;
+    for (const [id, owner] of this.sessionOwners) if (owner === from) this.sessionOwners.set(id, to);
+  }
   private authenticating = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   onChanged(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -189,12 +214,18 @@ export class PluginManager {
     this.root = path.join(userDataDir, 'plugins');
     this.closing = false;
     await fs.mkdir(this.root, { recursive: true });
+    const savedLimits = await readDurable<PluginPublicationLimits>('plugin-publication-limits');
+    this.publicationLimits = this.validPublicationLimits(savedLimits)
+      ? savedLimits : { ...DEFAULT_PLUGIN_EXPOSURE_LIMITS };
     const stored = await readDurable<RecordEntry[]>('plugins');
     this.records = Array.isArray(stored) && stored.length <= 24
       ? stored.filter(p => this.validRecord(p)).map(p => {
         const { tools: _legacyTools, ...record } = p as RecordEntry & { tools?: unknown };
         const catalog = this.validCatalog(record.catalog);
-        return { ...record, catalog, longestCallSeconds: validLongestCallSeconds(record.longestCallSeconds) ? record.longestCallSeconds : DEFAULT_PLUGIN_LONGEST_CALL_SECONDS, status: record.enabled ? 'connecting' : 'disabled' };
+        return { ...record, catalog,
+          sessionScope: record.sessionScope === 'conversation' ? 'conversation' : 'shared',
+          longestCallSeconds: validLongestCallSeconds(record.longestCallSeconds) ? record.longestCallSeconds : DEFAULT_PLUGIN_LONGEST_CALL_SECONDS,
+          status: record.enabled ? 'connecting' : 'disabled' };
       })
       : [];
     this.changed();
@@ -206,7 +237,22 @@ export class PluginManager {
     return this.exposureCache ??= pluginExposure(this.records.map(row => ({
       id: row.id, name: row.name, enabled: row.enabled && !['error', 'needs-auth', 'authenticating'].includes(row.status) && (row.source.auth !== 'oauth' || this.live.has(row.id)),
       tools: row.catalog, disabledTools: row.disabledTools,
-    })));
+    })), this.publicationLimits);
+  }
+  private validPublicationLimits(limits: unknown): limits is PluginPublicationLimits {
+    if (!limits || typeof limits !== 'object') return false;
+    const row = limits as Record<string, unknown>;
+    return Number.isSafeInteger(row.maxTools) && Number(row.maxTools) >= 1 && Number(row.maxTools) <= PLUGIN_DISCOVERY_MAX_TOOLS
+      && Number.isSafeInteger(row.schemaBytes) && Number(row.schemaBytes) >= 4096 && Number(row.schemaBytes) <= PLUGIN_DISCOVERY_MAX_BYTES;
+  }
+  async configurePublicationLimits(limits: PluginPublicationLimits): Promise<PluginSnapshot> {
+    if (!this.validPublicationLimits(limits)) throw new Error('Publication limits must be 1–2048 tools and 4096–8388608 schema bytes.');
+    const before = this.publicationLimits;
+    this.publicationLimits = { ...limits };
+    try { await writeDurableNow('plugin-publication-limits', this.publicationLimits); }
+    catch (error) { this.publicationLimits = before; throw error; }
+    this.changed();
+    return this.snapshot();
   }
   /** Remote plugin addresses, so the app's proxy can leave the ones the system reaches directly alone. */
   remoteEndpoints(): string[] {
@@ -217,6 +263,7 @@ export class PluginManager {
     return structuredClone({
       catalog: pluginCatalog,
       schemaRevision: this.revision,
+      publicationLimits: this.publicationLimits,
       plugins: this.records.map(({ directory: _, launch: __, disabledTools, catalog, ...row }) => ({
         ...row,
         license: reviewedPluginLicense({ ...row.source, version: row.version }, row.license),
@@ -231,7 +278,10 @@ export class PluginManager {
   }
   private validCatalog(value: unknown): Tool[] {
     try {
-      if (!Array.isArray(value) || value.length > 256 || Buffer.byteLength(JSON.stringify(value)) > 1000000) return [];
+      // Must accept everything discover() admitted, including REA's >1 MiB
+      // catalog, or a healthy server silently loses its tools on COS restart.
+      if (!Array.isArray(value) || value.length > PLUGIN_DISCOVERY_MAX_TOOLS
+        || Buffer.byteLength(JSON.stringify(value)) > PLUGIN_DISCOVERY_MAX_BYTES) return [];
       const tools = value.map(tool => ToolSchema.parse(tool));
       return new Set(tools.map(tool => tool.name)).size === tools.length ? tools : [];
     } catch { return []; }
@@ -387,6 +437,7 @@ export class PluginManager {
           source,
           config: request.config ?? {},
           longestCallSeconds: callLimit,
+          sessionScope: request.sessionScope === 'conversation' ? 'conversation' : 'shared',
           credentialKeys: [],
           version: launch.version,
           license: launch.license,
@@ -428,15 +479,25 @@ export class PluginManager {
     });
   }
   configure(id: string, patch: PluginConfigPatch): Promise<PluginSnapshot> {
-    const limitOnly = patch.longestCallSeconds !== undefined && patch.source === undefined && patch.config === undefined && patch.credentials === undefined && patch.name === undefined;
+    const limitOnly = (patch.longestCallSeconds !== undefined || patch.sessionScope !== undefined)
+      && patch.source === undefined && patch.config === undefined && patch.credentials === undefined && patch.name === undefined;
     if (!limitOnly) this.authenticating.get(id)?.controller.abort();
     return this.serial(id, async () => {
       const row = this.row(id);
       const callLimit = patch.longestCallSeconds === undefined ? undefined : longestCallSeconds(patch.longestCallSeconds);
       if (limitOnly) {
+        // Do not retroactively grant a still-running stateful server to a new
+        // principal, or silently discard a prepared investigation. Ownership
+        // changes require an explicit disable/enable (new server lifetime).
+        if (patch.sessionScope !== undefined && patch.sessionScope !== row.sessionScope
+          && this.live.has(row.id))
+          throw new Error('Disable this plugin before changing live session ownership, then enable it again. Its current session is preserved until you choose to disconnect.');
         const previous = row.longestCallSeconds;
-        row.longestCallSeconds = callLimit!;
-        try { await this.save(); } catch (error) { row.longestCallSeconds = previous; throw error; }
+        const previousScope = row.sessionScope;
+        if (callLimit !== undefined) row.longestCallSeconds = callLimit;
+        if (patch.sessionScope !== undefined) row.sessionScope = patch.sessionScope;
+        try { await this.save(); }
+        catch (error) { row.longestCallSeconds = previous; row.sessionScope = previousScope; throw error; }
         this.changed();
         return this.snapshot();
       }
@@ -447,7 +508,8 @@ export class PluginManager {
       const oldKeys = [...row.credentialKeys],
         oldConfig = row.config,
         oldName = row.name,
-        oldCallLimit = row.longestCallSeconds;
+        oldCallLimit = row.longestCallSeconds,
+        oldScope = row.sessionScope;
       const oldSecrets = await this.credentials(row);
       try {
         await this.storeCredentials(row, patch.credentials);
@@ -457,6 +519,7 @@ export class PluginManager {
           await this.disconnect(row);
           row.config = patch.config ?? row.config;
           if (callLimit !== undefined) row.longestCallSeconds = callLimit;
+          if (patch.sessionScope !== undefined) row.sessionScope = patch.sessionScope;
           if (patch.name) row.name = patch.name.slice(0, 100);
           await this.save();
           if (row.enabled) await this.connect(row);
@@ -468,6 +531,7 @@ export class PluginManager {
         row.config = oldConfig;
         row.name = oldName;
         row.longestCallSeconds = oldCallLimit;
+        row.sessionScope = oldScope;
         await this.disconnect(row);
         if (row.enabled) await this.connect(row);
         throw e;
@@ -598,6 +662,7 @@ export class PluginManager {
   }
   private async disconnect(row: RecordEntry, preserveReconnect = false): Promise<void> {
     if (!preserveReconnect) this.cancelReconnect(row.id, row.enabled ? 'connection replaced' : 'disabled');
+    this.sessionOwners.delete(row.id);
     this.authenticating.get(row.id)?.controller.abort();
     this.starting.get(row.id)?.controller.abort();
     const live = this.live.get(row.id);
@@ -741,7 +806,7 @@ export class PluginManager {
     this.starting.set(row.id, operation);
     return operation.promise;
   }
-  private async startConnection(row: RecordEntry, signal: AbortSignal, reconnect: boolean): Promise<void> {
+  private async startConnection(row: RecordEntry, signal: AbortSignal, reconnect: boolean, discoveredPhotoshop = false): Promise<void> {
     if (this.closing || !row.enabled) return;
     // A background retry keeps the retained error/tool projection stable until recovery.
     if (!reconnect) {
@@ -751,6 +816,7 @@ export class PluginManager {
     }
     const client = new Client({ name: 'Chat On Steroids Plugins', version: '1.0.0' });
     let transport: StdioClientTransport | undefined;
+    let hostStopReady = false;
     let oauth: PluginOAuth | undefined;
     const retire = () => {
       void (async () => {
@@ -833,6 +899,11 @@ export class PluginManager {
         if (row.source.kind === 'npm' && row.source.package === '@playwright/mcp')
           setEnvValue(env, 'PLAYWRIGHT_MCP_CODEGEN', 'none');
         for (const [k, v] of Object.entries({ ...row.config, ...secrets, ...launch.env })) setEnvValue(env, k, v);
+        if (discoveredPhotoshop || row.catalog.some(tool => tool.name.startsWith('photoshop_'))) {
+          const authority = await hostStopEnvironment();
+          for (const [name, value] of Object.entries(authority)) setEnvValue(env, name, value);
+          hostStopReady = true;
+        }
         const data = path.join(this.root, row.id, 'data');
         await fs.mkdir(data, { recursive: true });
         if (row.catalogId === 'memory') setEnvValue(env, 'MEMORY_FILE_PATH', path.join(data, 'memory.json'));
@@ -853,6 +924,14 @@ export class PluginManager {
       }
       const tools = await this.discover(client);
       signal.throwIfAborted();
+      // First discovery may be the first proof that this local server needs Stop.
+      // Never publish its unfenced connection. Restart once with the private authority.
+      if (transport && !hostStopReady && tools.some(tool => tool.name.startsWith('photoshop_'))) {
+        if (transport.pid) await terminateProcessTree(transport.pid, true);
+        await client.close().catch(() => undefined);
+        signal.throwIfAborted();
+        return await this.startConnection(row, signal, reconnect, true);
+      }
       if (row.catalogId === 'blender') {
         const probe = tools.find((t) => t.name === 'get_scene_info');
         if (!probe) throw new Error('Blender scene probe is unavailable');
@@ -872,7 +951,7 @@ export class PluginManager {
         await client.close();
         return;
       }
-      const live: Live = { client, tools, transport, users: 0, oauth };
+      const live: Live = { client, tools, transport, users: 0, oauth, hostStopReady };
       const previous = this.live.get(row.id);
       this.live.set(row.id, live);
       if (previous && previous !== live) this.retireLive(row.id, previous);
@@ -969,7 +1048,9 @@ export class PluginManager {
   }
   tools(): Tool[] { return [...this.exposure().tools]; }
   async call(name: string, args: Record<string, unknown> = {},
-    onOutcome?: (outcome: 'tool_rejected' | 'tool_execution_error') => void): Promise<CallToolResult> {
+    onOutcome?: (outcome: 'tool_rejected' | 'tool_execution_error') => void,
+    onProgress?: (progress: PluginCallProgress) => void,
+    conversationId?: string | null): Promise<CallToolResult> {
     // The invocation owner knows whether a tool failed or was never admitted.
     // Keep this internal evidence out of the upstream MCP result/content contract.
     const errorResult = (text: string, outcome: 'tool_rejected' | 'tool_execution_error' = 'tool_execution_error'): CallToolResult => {
@@ -1034,15 +1115,68 @@ export class PluginManager {
       return refused(reason);
     }
     const { row, live, tool } = acquired;
+    const stopController = new AbortController();
+    let unsubscribeStop: (() => void) | undefined;
+    let releaseHostStopCall: (() => void) | undefined;
+    let hostStopCallToken: string | undefined;
     try {
+      if (row.sessionScope === 'conversation') {
+        // Binding is to the proven caller supplied by the bridge, never a
+        // model-authored claim. Preserve ownership across timeouts and errors;
+        // a different chat cannot accidentally reuse a warm native target.
+        if (!conversationId) return refused('PLUGIN_SESSION_UNATTRIBUTED: This stateful plugin requires a verified chat identity.');
+        const owner = this.sessionOwners.get(row.id);
+        if (owner && owner !== conversationId)
+          return refused('PLUGIN_SESSION_OWNED: Another chat owns this live plugin session. Finish its investigation, then Restart the plugin explicitly to rebind. No call was dispatched.');
+        if (!owner) this.sessionOwners.set(row.id, conversationId);
+      }
       // Supply our bounded discovery result: SDK validates output against it without
       // rediscovery or the modern header-mismatch retry path for ambiguous mutations.
+      if (photoshopMutationRequiresStopFence(tool.name)) {
+        if (live.transport && !live.hostStopReady) return refused('HOST_STOP_UNKNOWN: Restart the Photoshop plugin to establish its host Stop authority.');
+        if (!conversationId) return refused('HOST_STOP_UNKNOWN: Photoshop mutation requires exact conversation identity.');
+        const ownerSession = await findSessionByConversation(conversationId);
+        if (!ownerSession) return refused('HOST_STOP_UNKNOWN: COS has no authoritative session binding for this conversation.');
+        const session = await getSession(ownerSession.id);
+        if (!session || session.conversationId !== conversationId || !session.activeTurnId)
+          return refused('HOST_STOP_UNKNOWN: exact live turn is not proven.');
+        const exactTurnId = session.activeTurnId;
+        unsubscribeStop = onHostStopRequested((stoppedSession, stoppedTurn) => {
+          if (stoppedSession === ownerSession.id && stoppedTurn === exactTurnId) stopController.abort();
+        });
+        // No awaited operation between this last Stop check and dispatch to the SDK.
+        // A Stop arriving during an already-running plugin call still needs the
+        // downstream PaintPilot/UXP guard to reject its next mutation.
+        if (isChatBlocked(conversationId) || hostStopRequestedFor(ownerSession.id, exactTurnId) ||
+            (session.hostStopRequestedTurn?.conversationId === conversationId && session.hostStopRequestedTurn.turnId === exactTurnId))
+          return refused('HOST_USER_STOP: user blocked or requested Stop for this exact turn.');
+        const lease = bindHostStopCall({ sessionId: ownerSession.id, conversationId, turnId: exactTurnId });
+        hostStopCallToken = lease.token;
+        releaseHostStopCall = lease.release;
+      }
       const callTimeout = row.longestCallSeconds * 1000;
-      const result = await live.client.callTool({ name: tool.name, arguments: args }, {
+      // Preserve the caller's verified conversation for PaintPilot image reuse, independently
+      // of the Stop lease. Never accept a model-authored review identity in tool arguments.
+      const reviewContext = tool.name.startsWith('photoshop_guard_') && conversationId
+        ? { 'paintpilot/review-context': conversationId } : {};
+      const metadata = { ...reviewContext, ...(hostStopCallToken ? { 'cos/stop-call-token': hostStopCallToken } : {}) };
+      const result = await live.client.callTool({ name: tool.name, arguments: args,
+        ...(Object.keys(metadata).length ? { _meta: metadata } : {}) }, {
         timeout: callTimeout, maxTotalTimeout: callTimeout, resetTimeoutOnProgress: true,
         // SDK 2.1.0 resets its sole timer on progress; maxTotalTimeout is checked
         // only on progress. An independent signal enforces the absolute deadline.
-        signal: AbortSignal.timeout(callTimeout), onprogress: () => {}, toolDefinition: tool,
+        signal: AbortSignal.any([AbortSignal.timeout(callTimeout), stopController.signal]),
+        onprogress: event => {
+          // Forward truthful upstream phases/elapsed-time. A progress counter is
+          // not a percentage; never fabricate a total or reset the absolute cap.
+          if (this.live.get(row.id) !== live || this.closing) return;
+          if (typeof event.progress !== 'number' || !Number.isFinite(event.progress)) return;
+          try { onProgress?.({ progress: event.progress,
+            ...(typeof event.total === 'number' && Number.isFinite(event.total) ? { total: event.total } : {}),
+            ...(typeof event.message === 'string' ? { message: String(this.redact(event.message)).slice(0, 800) } : {}),
+          }); } catch { /* Rendering progress must not interrupt the provider. */ }
+        },
+        toolDefinition: tool,
       });
       if (Buffer.byteLength(JSON.stringify(result)) > 16 * 1024 * 1024)
         return errorResult('PLUGIN_RESULT_TOO_LARGE: Result exceeds 16 MiB. Request a smaller result.');
@@ -1056,8 +1190,10 @@ export class PluginManager {
             return errorResult('PLUGIN_IMAGE_INVALID: Image MIME type does not match its decoded content.');
         }
       if (result.isError) onOutcome?.('tool_execution_error');
-      return this.redactResult(result);
+      return this.redactResult(withRetainedResultGuidance(result));
     } catch (error) {
+      if (stopController.signal.aborted)
+        return errorResult('HOST_USER_STOP_IN_FLIGHT: COS cancelled the plugin request after user Stop. Side effects may already have occurred; inspect state before any further action. CoS did not replay.');
       // A JSON-RPC error response proves the server is still speaking MCP. Treat it
       // as a tool execution failure, not as a broken transport that needs restart.
       // Keep client-side output-schema failures fatal: those mean the server returned
@@ -1066,7 +1202,8 @@ export class PluginManager {
         return errorResult(`PLUGIN_TOOL_ERROR: ${error.message}`);
       // An SDK request deadline/abort cancels only this call. The transport
       // remains usable; actual disconnects are handled by client.onclose.
-      if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
+      if ((error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
+        || (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)))
         return errorResult('PLUGIN_CALL_TIMEOUT: The call timed out or was cancelled. The operation may have completed; inspect its state before retrying. CoS did not retry.');
       // A failed/ambiguous call must not leave a broken process running idle.
       if (this.live.get(row.id) === live && this.records.includes(row)) {
@@ -1084,13 +1221,14 @@ export class PluginManager {
       return errorResult(
         'PLUGIN_CALL_FAILED: The server failed or disconnected. The operation may have completed; inspect its state before retrying. CoS did not retry.',
       );
-    } finally { this.release(row, live); }
+    } finally { releaseHostStopCall?.(); unsubscribeStop?.(); this.release(row, live); }
   }
   async close(): Promise<void> {
     this.closing = true;
     for (const row of this.records) this.cancelReconnect(row.id, 'shutdown');
     for (const operation of this.starting.values()) operation.controller.abort();
     await Promise.all(this.records.map(row => this.disconnect(row)));
+    await closeHostStopService();
     await stopInstallers();
     await Promise.all(
       [...this.connecting].map(async ([client, transport]) => {

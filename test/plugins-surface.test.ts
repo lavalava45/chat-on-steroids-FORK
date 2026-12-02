@@ -240,6 +240,8 @@ it('preserves an upstream exec tool instead of replacing its individual contract
     expect(listed.result.tools).toEqual([plugin.declaration]);
     const result = await rpc('plugins', 'tools/call', { name: 'exec', arguments: { name: 'scene' } });
     expect(result.result.structuredContent).toEqual({ count: 2 });
-    expect(plugin.call).toHaveBeenCalledWith('exec', { name: 'scene' }, expect.any(Function));
+    // The dispatcher now also forwards internal progress and caller context;
+    // those additions must not replace the provider's own exec contract.
+    expect(plugin.call.mock.calls[0]?.slice(0, 3)).toEqual(['exec', { name: 'scene' }, expect.any(Function)]);
   } finally { plugin.declaration.name = name; }
 });

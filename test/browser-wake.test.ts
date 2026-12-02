@@ -159,6 +159,46 @@ describe('authenticated wake-only browser transport', () => {
       expect(h.bridge.connected()).toBe(false);
     } finally { vi.useRealTimers(); logged.mockRestore(); }
   });
+  it('confirms resync only from the requested authenticated browser sockets and ignores stale receipts', async () => {
+    const h = await setup();
+    const browser = h.client(undefined, 'browser');
+    const cos = h.client(undefined, 'cos');
+    for (const peer of [browser, cos]) {
+      if (peer.readyState !== WebSocket.OPEN) await once(peer, 'open');
+      const ready = once(peer, 'message'); peer.send('paired'); await ready;
+    }
+    const request = once(browser, 'message');
+    const result = h.bridge.resync('browser');
+    expect(h.bridge.resync('browser')).toBe(result);
+    const topic = String((await request)[0]);
+    expect(topic).toMatch(/^chat-resync-v2:[a-f0-9-]{36}$/);
+    const finish = vi.fn();
+    void result.then(finish);
+    cos.send(topic + ':10:10');
+    browser.send('chat-resync:00000000-0000-0000-0000-000000000000:99:64');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(finish).not.toHaveBeenCalled();
+    browser.send('chat-resync-detail:' + topic.split(':')[1] + ':20:aaaaaaaa-1111-4111-8111-111111111111:frozen');
+    browser.send(topic + ':3:2');
+    expect(await result).toEqual({ browsers: 1, responded: 1, tabs: 3, confirmed: 2, details: [{ tabId: 20, conversationId: 'aaaaaaaa-1111-4111-8111-111111111111', reason: 'frozen' }] });
+    // A late duplicate is not a new request or a new delivery authorization.
+    browser.send(topic + ':3:2');
+    expect(h.bridge.connected('browser')).toBe(true);
+  });
+
+  it('reports a disconnected or unavailable resync inventory as unconfirmed, never as a successful empty scan', async () => {
+    const h = await setup();
+    expect(await h.bridge.resync('browser')).toEqual({ browsers: 0, responded: 0, tabs: 0, confirmed: 0 });
+    const client = h.client(undefined, 'browser'); await once(client, 'open');
+    const ready = once(client, 'message'); client.send('paired'); await ready;
+    const request = once(client, 'message'); const result = h.bridge.resync('browser');
+    client.send(String((await request)[0]) + ':unavailable');
+    expect(await result).toEqual({ browsers: 1, responded: 0, tabs: 0, confirmed: 0 });
+    const again = once(client, 'message'); const pending = h.bridge.resync('browser'); await again;
+    client.close();
+    expect(await pending).toEqual({ browsers: 1, responded: 0, tabs: 0, confirmed: 0 });
+  });
+
   it('rejects ordinary web origins before authentication', async () => {
     const h = await setup(); const client = h.client('https://chatgpt.com');
     await new Promise<void>(resolve => client.once('close', () => resolve()));

@@ -1436,7 +1436,7 @@ function sessionRow(summary: SessionSummary): HTMLElement {
           paintSessions();
           // The row moved: keep the keyboard on the same chat's menu button. Its button shows only
           // while the row has focus, so the row takes focus first.
-          const rebuilt = $('sessionList').querySelector<HTMLElement>(`.sess[data-id="${CSS.escape(summary.id)}"]`);
+          const rebuilt = Array.from($('sessionList').querySelectorAll<HTMLElement>('.sess[data-id]')).find(row => row.dataset.id === summary.id);
           rebuilt?.querySelector<HTMLElement>('.sess-top')?.focus({ preventScroll: true });
           rowMenuButton(owner)?.focus({ preventScroll: true });
         }
@@ -2662,7 +2662,37 @@ function paintSessions(): void {
       ui(create, 'title', () => t('New chat in this project'));
       ui(create, 'aria-label', () => t('New chat in this project'));
       create.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); selectNewChat(id); });
-      heading.append(create, more);
+      const permissions = el('button', 'btn project-permissions') as HTMLButtonElement;
+      permissions.type = 'button';
+      permissions.classList.toggle('is-restricted', project.permissionMode === 'read-plus-plugins');
+      permissions.append(el('i', 'ico ph ph-lock-key'));
+      const permissionTitle = (): string => project.permissionMode === 'read-plus-plugins'
+        ? t('Project access: Read + Plugins. Click to use global permissions.')
+        : t('Project access: Global permissions. Click to restrict this project to Read + Plugins.');
+      ui(permissions, 'title', permissionTitle);
+      ui(permissions, 'aria-label', permissionTitle);
+      permissions.addEventListener('click', async event => {
+        event.preventDefault(); event.stopPropagation();
+        if (permissions.disabled) return;
+        permissions.disabled = true;
+        const selectionAtSave = selectedId;
+        const generationAtSave = selectionGeneration;
+        const next = project.permissionMode === 'read-plus-plugins' ? 'inherit' : 'read-plus-plugins';
+        try {
+          const updated = await run(api.setProjectPermissionMode(id, next));
+          if (!updated) return;
+          ++sessionsLoadGeneration;
+          projects = projects.map(row => row.id === id ? updated : row);
+          paintSessions();
+          if (visible && selectedId === selectionAtSave && selectionGeneration === generationAtSave) {
+            $('projectList').querySelector<HTMLElement>('.project-group[data-project-id="' + id + '"] .project-permissions')?.focus({ preventScroll: true });
+          }
+          toast(t(next === 'read-plus-plugins' ? 'Project restricted to Read + Plugins' : 'Project uses global permissions'));
+        } finally {
+          permissions.disabled = false;
+        }
+      });
+      heading.append(permissions, create, more);
     }
     // The project's chat groups lead its list (#1038); each holds its own chats, in its own order.
     const tasks: ProjectTask[] = [];
@@ -3848,7 +3878,8 @@ async function refreshSessionControls(): Promise<void> {
   const objective = $<HTMLTextAreaElement>('sessionObjective');
   if (objective.dataset.sessionId !== id || !objective.dataset.edited) {
     objective.value = controls.objective;
-    objective.dataset.saved = controls.objective;
+    if (controls.objectiveSavePending) delete objective.dataset.saved;
+    else objective.dataset.saved = controls.objective;
     objective.dataset.sessionId = id;
     delete objective.dataset.edited;
     $<HTMLSelectElement>('sessionObjectiveMode').value = controls.automation === 'loop' ? 'loop' : 'goal';
@@ -9102,7 +9133,7 @@ function applyAutoCompactHint(config: Config): void {
  * expire by age.
  */
 const CHAT_INPUTS = [
-  'chatBrowser', 'cosBrowserMinimize', 'browserBridgePort',
+  'chatBrowser', 'cosBrowserMinimize', 'browserBridgePort', 'chromeSilentDebugger',
   'goalIncludeToolCalls',
   'planBackend',
   'finishTool', 'finishHoldOnStop', 'finishLeadMinutes', 'rotateTurnMinutes', 'rotateStopFallback', 'localAppUsage', 'defaultChatModel', 'defaultChatReasoning', 'workerModel', 'workerReasoning', 'autoSelectSkills', 'backgroundChats', 'backgroundPlacement', 'browserOnly', 'autoRefreshPlugins',
@@ -9330,6 +9361,22 @@ export function chatVisible(next: boolean): void {
     clearActiveDetailTimers();
     activeDetailDirty = false;
   }
+}
+
+async function refreshBrowserChats(): Promise<void> {
+  const button = $('chatRefresh') as HTMLButtonElement;
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    // Preserve the local refresh even on an older/disconnected companion.
+    const local = refreshAll();
+    if (typeof api.resyncChats !== 'function') { await local; return; }
+    const result = await run(api.resyncChats());
+    await local;
+    await refreshAll();
+    if (result) toast(t('Chat sync: {0}/{1} tabs confirmed; {2}/{3} browsers replied.',
+      [result.confirmed, result.tabs, result.responded, result.browsers]));
+  } finally { button.disabled = false; }
 }
 
 async function refreshAll(): Promise<void> {
@@ -9775,7 +9822,7 @@ async function refreshInputQueue(): Promise<void> {
     card.classList.toggle('is-held', !!sendCheckHold(entry));
     ui(label, 'title', () => `${entry.recovery
       ? t('Resumes without a final answer. If ChatGPT is still generating, the silent turn is stopped before Continue is sent.')
-      : entry.state === 'queued' ? (entry.mode === 'after-turn' ? t("After the next completed answer") : t("At Session finish or after a completed answer")) : t("Awaiting receipt")} · ${entry.text}`);
+      : entry.state === 'queued' ? (entry.afterGoal ? t("After Goal completion") : entry.mode === 'after-turn' ? t("After the next completed answer") : t("At Session finish or after a completed answer")) : t("Awaiting receipt")} · ${entry.text}`);
     label.dir = 'auto';
     card.append(icon(entry.recovery ? 'i-pulse' : 'i-clock'), label);
     if (entry.state === 'queued') {
@@ -9795,7 +9842,7 @@ async function refreshInputQueue(): Promise<void> {
       };
       if (entry.recovery) { card.append(cancel); return card; }
       // Like Codex's Steer: send a message that waits for the end of the turn into the turn now.
-      if (entry.mode === 'after-turn' && !entry.attachments?.length && !entry.images?.length && !entry.stages?.length) {
+      if (entry.mode === 'after-turn' && !entry.afterGoal && !entry.attachments?.length && !entry.images?.length && !entry.stages?.length) {
         const now = dockAction(() => t("Send now"), 'i-arrow-up', () => {});
         now.classList.add('queue-send-now');
         ui(now, 'title', () => t("Send into the running turn now"));
@@ -9986,7 +10033,7 @@ async function stopCurrentTurn(): Promise<void> {
   finally { if (selectedId === id && selectionGeneration === generation) { controlledStopPending = false; void refreshSessionControls(); } }
 }
 let composerDiscoveryGeneration = 0;
-async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: string[], planObjective?: string, controlAction = false): Promise<boolean | void> {
+async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn' | 'after-goal', plan?: string[], planObjective?: string, controlAction = false): Promise<boolean | void> {
   const input = $<HTMLTextAreaElement>('chatInput');
   const key = draftKey();
   // Taken by this send whatever happens next, so a send that stops early marks no later message.
@@ -10059,7 +10106,8 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   if (editing && plan) { toast(t('An edit is sent as one message, not as a plan.')); return false; }
   const edit = editing ? { messageId: editing.messageId } : undefined;
   const chosenMode = edit ? 'auto' : delivery ?? $<HTMLSelectElement>('sendMode').value;
-  const mode = chosenMode === 'tool' ? 'auto' : chosenMode === 'after-turn' && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledQueueAtFinish ? 'finish' : chosenMode;
+  const afterGoal = chosenMode === 'after-goal';
+  const mode = chosenMode === 'tool' ? 'auto' : afterGoal ? 'after-turn' : chosenMode === 'after-turn' && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledQueueAtFinish ? 'finish' : chosenMode;
   const dueAt = Date.now();
   const id = crypto.randomUUID();
   const authoredDraft = authoredComposerText();
@@ -10075,7 +10123,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     ? { sessionId: newChatBranch.sessionId, conversationId: newChatBranch.conversationId, messageId: newChatBranch.messageId }
     : reserved?.origin?.branchOf && reserved.origin.fromSessionId && !reserved.conversationId
       ? { sessionId: reserved.origin.fromSessionId, ...reserved.origin.branchOf } : undefined;
-  setStartingInput(id, { id, sessionId, projectId, text, ...attachmentPayload, ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn',
+  setStartingInput(id, { id, sessionId, projectId, text, ...attachmentPayload, ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', ...(afterGoal ? { afterGoal: true } : {}),
     dueAt, ...modelSettings, state: 'queued', owner: null, createdAt: dueAt, conversationId: null });
   replaceComposerDraft();
   input.value = ''; inputDrafts.delete(key);
@@ -10095,7 +10143,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   void refreshInputQueue();
   paintDeliveryControls();
   try {
-    const result = await run(api.sendInput({ id, sessionId, projectId, text, ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', dueAt, ...modelSettings }));
+    const result = await run(api.sendInput({ id, sessionId, projectId, text, ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', ...(afterGoal ? { afterGoal: true } : {}), dueAt, ...modelSettings }));
     if (cancelledStarts.has(id)) return;
     if (!result) {
       // A disk failure after outbox commit still owns this input. Keep its exact
@@ -11061,7 +11109,7 @@ export function initChat(next: Deps): void {
     paintDetail();
   });
 
-  $('chatRefresh').addEventListener('click', event => { event.preventDefault(); void refreshAll(); });
+  $('chatRefresh').addEventListener('click', event => { event.preventDefault(); void refreshBrowserChats(); });
   $('markAllSeen').addEventListener('click', () => markAllSeen());
 
   $('copyHandoff').addEventListener('click', async () => {

@@ -14,8 +14,9 @@ it('publishes exact upstream names and complete schemas without IDs, prefixes or
   const memory = source('opaque-installation-id', 'Knowledge Memory', ['create_entities', 'read_graph']);
   const blender = source('another-opaque-id', 'Blender MCP', ['get_scene_info']);
   const result = pluginExposure([memory, blender]);
-  expect(result.tools).toEqual([...memory.tools, ...blender.tools]);
-  expect(result.tools.map(tool => tool.name)).toEqual(['create_entities', 'read_graph', 'get_scene_info']);
+  // A broad plugin must not consume the entire publication budget before its peer.
+  expect(result.tools).toEqual([memory.tools[0], blender.tools[0], memory.tools[1]]);
+  expect(result.tools.map(tool => tool.name)).toEqual(['create_entities', 'get_scene_info', 'read_graph']);
   expect(result.owners.get('get_scene_info')).toBe(blender.id);
   expect(result.issues.size).toBe(0);
 });

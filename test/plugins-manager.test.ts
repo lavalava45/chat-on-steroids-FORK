@@ -25,6 +25,9 @@ import { PluginOAuth, PluginNeedsAuth } from '../src/main/plugins/oauth.js';
 import * as pluginInstaller from '../src/main/plugins/installer.js';
 import * as exposureModule from '../src/main/plugins/exposure.js';
 import * as durableModule from '../src/main/durable.js';
+import * as bridgeStop from '../src/main/bridge.js';
+import * as sessionStore from '../src/main/session/store.js';
+import { photoshopMutationRequiresStopFence } from '../src/main/plugins/manager.js';
 
 const fixture = `const readline=require('node:readline');
 const tools=[{name:'Echo.Mixed',description:'Echo fixture',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},outputSchema:{type:'object',properties:{value:{type:'string'}},required:['value']}}];
@@ -138,6 +141,62 @@ afterEach(async () => {
   await removeTempDir(dir);
 });
 describe('external plugin authority', () => {
+  it.each([
+    ['photoshop_guard_review_image', 'chat-a', { 'paintpilot/review-context': 'chat-a' }],
+    ['photoshop_guard_review_image', 'chat-b', { 'paintpilot/review-context': 'chat-b' }],
+    ['photoshop_guard_review_image', null, undefined],
+    ['Echo.Mixed', 'chat-a', undefined],
+  ] as const)('forwards verified PaintPilot review identity only to Guard: %s / %s', async (name, conversationId, expected) => {
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', name));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const authored = { value: 'unchanged' };
+    expect((await manager.call(name, authored, undefined, undefined, conversationId)).isError).toBe(false);
+    const params = upstream.mock.calls.at(-1)![0];
+    expect(params.arguments).toEqual(authored);
+    expect(params._meta).toEqual(expected);
+  });
+
+  it('preserves both PaintPilot review context and host Stop token on an admitted Guard mutation', async () => {
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', 'photoshop_guard_cycle_auto').replace('process.env.TEST_SECRET||m.params.arguments.value','String(Boolean(process.env.COS_HOST_STOP_ENDPOINT && process.env.COS_HOST_STOP_KEY))'));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    vi.spyOn(sessionStore, 'findSessionByConversation').mockResolvedValue({ id: 'session-1' } as never);
+    vi.spyOn(sessionStore, 'getSession').mockResolvedValue({
+      id: 'session-1', conversationId: 'chat-a', activeTurnId: 'turn-1'
+    } as never);
+    vi.spyOn(bridgeStop, 'hostStopRequestedFor').mockReturnValue(false);
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const result = await manager.call('photoshop_guard_cycle_auto', { value: 'safe' }, undefined, undefined, 'chat-a');
+    expect(result.isError).toBe(false);
+    expect(result.content[0]).toMatchObject({ type: 'text', text: 'true' });
+    const meta = upstream.mock.calls.at(-1)![0]._meta;
+    expect(meta?.['paintpilot/review-context']).toBe('chat-a');
+    expect(meta?.['cos/stop-call-token']).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('fences Photoshop writes but keeps Guard inspection tools callable', () => {
+    expect(photoshopMutationRequiresStopFence('photoshop_guard_cycle_auto')).toBe(true);
+    expect(photoshopMutationRequiresStopFence('photoshop_apply_local_deformation')).toBe(true);
+    expect(photoshopMutationRequiresStopFence('photoshop_guard_status')).toBe(false);
+    expect(photoshopMutationRequiresStopFence('photoshop_guard_review_image')).toBe(false);
+    expect(photoshopMutationRequiresStopFence('other_plugin_mutate')).toBe(false);
+  });
+
+  it('rejects a Photoshop mutation for the exact caller Stop before invoking the provider', async () => {
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', 'photoshop_apply_local_deformation'));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    vi.spyOn(sessionStore, 'findSessionByConversation').mockResolvedValue({ id: 'session-1' } as never);
+    vi.spyOn(sessionStore, 'getSession').mockResolvedValue({
+      id: 'session-1', conversationId: 'conversation-1', activeTurnId: 'turn-1'
+    } as never);
+    vi.spyOn(bridgeStop, 'hostStopRequestedFor').mockImplementation((sessionId, turnId) =>
+      sessionId === 'session-1' && turnId === 'turn-1');
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const refused = await manager.call('photoshop_apply_local_deformation', { value: 'unsafe' },
+      undefined, undefined, 'conversation-1');
+    expect(JSON.stringify(refused)).toContain('HOST_USER_STOP');
+    expect(upstream).not.toHaveBeenCalled();
+  });
   it.each(['read', 'exec_command', 'write_stdin', 'agents'] as const)('names the Core connector for %s without dispatching or implying a disabled permission', async (name) => {
     const upstream = vi.spyOn(Client.prototype, 'callTool');
     const outcome = vi.fn();
@@ -260,6 +319,109 @@ describe('external plugin authority', () => {
     // Switching tools off frees room for the next ones.
     await manager.setToolEnabled(id, 'big_0', false);
     expect(manager.tools().map(tool => tool.name)).toContain(firstLeftOut);
+    await manager.close();
+    manager = new PluginManager();
+    await manager.initialize(dir);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(manager.snapshot().plugins[0]?.tools).toHaveLength(300);
+  });
+
+  it('allows larger publication limits to be configured durably without discarding a live server', async () => {
+    const tools = Array.from({ length: 170 }, (_, index) => ({
+      name: 'rea_' + index, description: 'x'.repeat(10_000), inputSchema: { type: 'object' },
+    }));
+    await fs.writeFile(entry, fixture.replace(/const tools=.*?;\n/, `const tools=${JSON.stringify(tools)};\n`));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    expect(manager.tools().length).toBeLessThan(170);
+    const state = await manager.configurePublicationLimits({ maxTools: 256, schemaBytes: 3 * 1024 * 1024 });
+    expect(state.publicationLimits).toEqual({ maxTools: 256, schemaBytes: 3 * 1024 * 1024 });
+    expect(manager.tools()).toHaveLength(170);
+    await manager.close();
+    manager = new PluginManager();
+    await manager.initialize(dir);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(manager.tools()).toHaveLength(170);
+  });
+
+  it('can bind one persistent plugin session to a verified conversation without cross-chat reuse', async () => {
+    const row = (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] },
+      sessionScope: 'conversation', longestCallSeconds: 900 })).plugins[0]!;
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'unattributed' }))).toContain('PLUGIN_SESSION_UNATTRIBUTED');
+    expect((await manager.call('Echo.Mixed', { value: 'first chat' }, undefined, undefined, 'chat-1')).structuredContent)
+      .toEqual({ value: 'first chat' });
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'wrong chat' }, undefined, undefined, 'chat-2')))
+      .toContain('PLUGIN_SESSION_OWNED');
+    expect((await manager.call('Echo.Mixed', { value: 'same server' }, undefined, undefined, 'chat-1')).structuredContent)
+      .toEqual({ value: 'same server' });
+    expect(manager.snapshot().plugins[0]?.status).toBe('ready');
+    manager.rebindSessionOwners('chat-1', 'chat-resumed');
+    expect((await manager.call('Echo.Mixed', { value: 'resumed' }, undefined, undefined, 'chat-resumed')).structuredContent).toEqual({ value: 'resumed' });
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'old' }, undefined, undefined, 'chat-1'))).toContain('PLUGIN_SESSION_OWNED');
+    await manager.restart(row.id);
+    expect((await manager.call('Echo.Mixed', { value: 'rebound' }, undefined, undefined, 'chat-2')).structuredContent)
+      .toEqual({ value: 'rebound' });
+  });
+
+  it('fork lifecycle: keeps a real stateful MCP process and its counter through the actual continuation transaction', async () => {
+    const continuation = await import('../src/main/session/continuation.js');
+    const goal = await import('../src/main/goal.js');
+    const { SAMPLE_BRIEF } = await import('./helpers.js');
+    configModule.initConfigPath(dir);
+    sessionStore.initSessionStore(dir);
+    await configModule.saveConfig(configModule.defaultConfig());
+    const source = 'chat-stateful-plugin-a', destination = 'chat-stateful-plugin-b';
+    const session = await sessionStore.createSession({ title: 'Stateful plugin transfer', conversationId: source });
+    // A counter held in the child process distinguishes a preserved runtime from
+    // a transparent restart. The manager and the durable rebind are both real.
+    await fs.writeFile(entry, fixture.replace('const tools=', 'let calls=0;const tools=')
+      .replace('structuredContent:{value:m.params.arguments.value}', 'structuredContent:{value:String(++calls)+":"+m.params.arguments.value}'));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] }, sessionScope: 'conversation' });
+    continuation.setContinuationRecoveryHooks({ movePluginOwners: (from, to) => manager.rebindSessionOwners(from, to) });
+    try {
+      expect((await manager.call('Echo.Mixed', { value: 'before' }, undefined, undefined, source)).structuredContent).toEqual({ value: '1:before' });
+      await goal.setGoalObjectiveNow(source, 'Preserve the running plugin');
+      await goal.setGoalSwitchNow(source, 'goal', true);
+      const ticket = await continuation.openContinuationNow(session.id, source);
+      await continuation.attachSummary(ticket.token, SAMPLE_BRIEF);
+      expect(await continuation.claimContinuationNow(ticket.token, 'stateful-page')).not.toBeNull();
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'too early' }, undefined, undefined, destination))).toContain('PLUGIN_SESSION_OWNED');
+      expect(await continuation.commitContinuation(ticket.token, destination)).toBe(true);
+      expect((await sessionStore.getSession(session.id))?.conversationId).toBe(destination);
+      expect(goal.goalObjectiveFor(destination)).toBe('Preserve the running plugin');
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'old page' }, undefined, undefined, source))).toContain('PLUGIN_SESSION_OWNED');
+      expect((await manager.call('Echo.Mixed', { value: 'after' }, undefined, undefined, destination)).structuredContent).toEqual({ value: '2:after' });
+    } finally {
+      continuation.resetContinuationsForTests();
+      goal.resetGoalStateForTests();
+      sessionStore.resetSessionStoreForTests();
+      await durableModule.flushDurable();
+    }
+  });
+
+  it('refuses to assign a still-running shared server to one chat without an explicit disconnect', async () => {
+    const row = (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;
+    expect(manager.snapshot().plugins[0]?.status).toBe('ready');
+    await expect(manager.configure(row.id, { sessionScope: 'conversation' })).rejects.toThrow('Disable this plugin');
+    expect(manager.snapshot().plugins[0]?.sessionScope).toBe('shared');
+    expect((await manager.call('Echo.Mixed', { value: 'unchanged' })).structuredContent).toEqual({ value: 'unchanged' });
+    await manager.setEnabled(row.id, false);
+    await manager.configure(row.id, { sessionScope: 'conversation' });
+    await manager.setEnabled(row.id, true);
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'not attributed' }))).toContain('PLUGIN_SESSION_UNATTRIBUTED');
+    expect((await manager.call('Echo.Mixed', { value: 'new owner' }, undefined, undefined, 'chat-1')).structuredContent)
+      .toEqual({ value: 'new owner' });
+  });
+
+  it('forwards provider progress messages without claiming they represent percentage completion', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const real = Client.prototype.callTool;
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation(async function (this: Client, params, options) {
+      options?.onprogress?.({ progress: 7, message: 'Waiting for Ghidra startup' });
+      return real.call(this, params, options);
+    });
+    const updates: Array<{ progress: number; message?: string }> = [];
+    await manager.call('Echo.Mixed', { value: 'ready' }, undefined, update => updates.push(update));
+    expect(updates).toEqual([{ progress: 7, message: 'Waiting for Ghidra startup' }]);
   });
 
   it('keeps a server failure distinct from a disabled tool on subsequent cached calls', async () => {

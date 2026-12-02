@@ -9,7 +9,7 @@ import { positionOf } from '../src/shared/chronology.js';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { flushDurable, initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { observeProviderSessionRequest, requestCorrelation, restoreRequestCorrelations, resetCorrelationRegistryForTests } from '../src/main/session/correlation.js';
-import { captureRecordingContext, flushRecorder, freshCallOrigin, onSessionChange, recordChatObservations,
+import { captureRecordingContext, flushRecorder, freshCallOrigin, liveRequestTurn, onSessionChange, recordChatObservations,
   recordRequestEvidence, recordToolCall, recordingContextCurrent, repairDeterministicAttribution,
   resetRecorderForTests, sessionForConversation } from '../src/main/session/recorder.js';
 import { flushSessions, getSession, indexedSessions, initSessionStore, readAsset, readEvents, rebindSession,
@@ -48,6 +48,18 @@ afterEach(async () => {
   resetRecorderForTests(); resetSessionStoreForTests(); unsetSessionRootForTests(); resetDurableForTests();
   vi.useRealTimers();
   await rm(directory, { recursive: true, force: true });
+});
+
+it('requires the page to identify the exact request and live turn for a delayed Stop check', async () => {
+  const session = await begin();
+  const requestId = 'page-chat-a-turn-a';
+  expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
+  await recordRequestEvidence('chat-a', [{ kind: 'tool_evidence', time: Date.now(), turnId: 'turn-a',
+    fiberConversationId: 'chat-a', calls: [{ tool: '', messageId: 'msg', requestId, order: 0, answered: false }] }]);
+  expect(liveRequestTurn(session, 'chat-a', requestId)).toBe('turn-a');
+  expect(liveRequestTurn(session, 'chat-a', 'other')).toBeNull();
+  await recordChatObservations('chat-a', [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-b' }]);
+  expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
 });
 
 it('records the unexposed second id in the sole evidenced turn without granting caller proof', async () => {

@@ -23,6 +23,9 @@ const { initSessionStore, resetSessionStoreForTests } = await import('../src/mai
 const { initDurableStore, flushDurable } = await import('../src/main/durable.js');
 const { startBridge, stopBridge, shutdownBridge, resetBridgeForTests, bridgePort, bridgeStatus,
   publishBridgePortChange } = await import('../src/main/bridge.js');
+// A real Chrome extension id uses 32 letters a-p. The local fork deliberately refuses
+// loose synthetic origins (e.g. chrome-extension://fixture) even with a saved token.
+const validExtensionOrigin = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 let dir: string;
 let candidates: readonly number[];
 const occupied: http.Server[] = [];
@@ -55,7 +58,7 @@ const change = (browserBridgePort: BrowserBridgePort) => updateConfig(config => 
   ...config, ui: { ...config.ui, browserBridgePort }
 }), undefined, publishBridgePortChange);
 async function status(port = bridgePort()!): Promise<number> {
-  return (await fetch(`http://127.0.0.1:${port}/status`, { headers: { Origin: 'chrome-extension://fixture', Authorization: 'Bearer port-switch-fixture', 'X-Extension-Protocol': String(BRIDGE_PROTOCOL), 'X-Extension-Version': APP_VERSION } })).status;
+  return (await fetch(`http://127.0.0.1:${port}/status`, { headers: { Origin: validExtensionOrigin, Authorization: 'Bearer port-switch-fixture', 'X-Extension-Protocol': String(BRIDGE_PROTOCOL), 'X-Extension-Version': APP_VERSION } })).status;
 }
 
 it('rejects an occupied target without publishing config or disturbing the old listener', async () => {
@@ -154,7 +157,7 @@ it('keeps an unavailable saved choice on startup and clears the error after an e
 
 it('preserves a live wake socket on rejection and reconnects with the same token after switching', async () => {
   const connect = async () => {
-    const socket = new WebSocket(`ws://127.0.0.1:${bridgePort()}/wake`, { origin: 'chrome-extension://fixture' });
+    const socket = new WebSocket(`ws://127.0.0.1:${bridgePort()}/wake`, { origin: validExtensionOrigin });
     await once(socket, 'open');
     const authenticated = once(socket, 'message'); socket.send('port-switch-fixture');
     expect((await authenticated)[0].toString()).toBe('wake'); return socket;

@@ -153,6 +153,8 @@ export interface UiPrefs {
   defaultChatModel?: string;
   /** Preferred reasoning for a fresh ordinary chat; omitted keeps the model's normal fallback. */
   defaultChatReasoning?: ReasoningEffort;
+  /** Only on the next cold Google Chrome launch from CoS: suppress the chrome.debugger warning infobar without disabling debugger leases. */
+  chromeSilentDebugger?: boolean;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */
   browserOnly?: boolean;
   backgroundChats?: boolean;

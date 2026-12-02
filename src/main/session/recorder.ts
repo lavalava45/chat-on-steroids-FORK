@@ -95,7 +95,7 @@ interface LiveConversation {
   /** Recording-only workflow continuity, advanced solely by explicit continued turn ends. */
   recordingLineage?: RecordingLineage;
   /** Fresh page proof in this process, not reconstructed from historical turns. */
-  pageRequest?: { requestId: string; at: number; createAt?: number; turnId?: string };
+  pageRequest?: { requestId: string; at: number; createAt?: number; turnId?: string; pageNamedTurn?: true };
   questionId?: string;
   questionOrigin?: number;
   questionAt?: number;
@@ -976,7 +976,7 @@ function noteCallEvidence(
           requestId: call.requestId,
           at: observedAt,
           ...(createAt !== undefined ? { createAt } : {}),
-          ...(turnId ? { turnId } : {})
+          ...(turnId ? { turnId, pageNamedTurn: true as const } : {})
         };
       }
       logInfo(`request attribution: ${call.requestId} -> conversation ${conversationId}`);
@@ -992,12 +992,22 @@ function noteCallEvidence(
           requestId: call.requestId,
           at: observedAt,
           ...(createAt !== undefined ? { createAt } : {}),
-          turnId
+          turnId, pageNamedTurn: true
         };
       }
     }
   }
   return stored;
+}
+
+/** Only the live page binding for this native request can identify a late-starting turn. */
+export function liveRequestTurn(sessionId: string, conversationId: string, requestId: string): string | null {
+  const live = conversations.get(conversationId);
+  const owner = requestCorrelation(requestId);
+  if (!live || live.sessionId !== sessionId || owner?.sessionId !== sessionId ||
+      owner.conversationId !== conversationId || live.pageRequest?.requestId !== requestId ||
+      !live.pageRequest.pageNamedTurn || live.pageRequest.turnId !== live.turnId) return null;
+  return live.turnId;
 }
 
 export function freshCallOrigin(tool: string, after: number, requestId: string | null = null): string | null {
@@ -3352,7 +3362,7 @@ export async function recordProgress(
   text: string,
   anchor?: { seq: number; time: number },
   turnId?: string | null,
-  finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number },
+  finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number; goalCompletionRevision?: string },
   reason?: 'helper_stop_unverified'
 ): Promise<{ seq: number; time: number } | null> {
   if (!recordingEnabled() || !progressId) return null;

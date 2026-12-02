@@ -427,6 +427,22 @@ it('offers a System theme that follows the operating system, also when it change
   expect(w.document.documentElement.dataset.theme).toBe('dark');
 });
 
+it('loads existing chats under their local project without calling retired mirror APIs', async () => {
+  const { project, session } = projectSidebarFixture();
+  const mirror = vi.fn(async () => { throw new Error('Retired mirror API'); });
+  const mounted = await mountChat({}, [], {
+    listProjects: async () => ({ ok: true, data: [project] }),
+    listSessions: async () => ({ ok: true, data: { sessions: [{ ...session,
+      chatgptProjectId: 'g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', chatgptProjectObservedAt: 1
+    }], activeId: null, pressure: [], blocked: [] } }),
+    listChatGptProjects: mirror, listChatGptProjectChats: mirror
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector(`#projectList [data-id="${session.id}"]`)).not.toBeNull());
+  expect(doc.querySelector('#chatgptProjectsSection')).toBeNull();
+  expect(mirror).not.toHaveBeenCalled();
+});
+
 it('starts project groups collapsed and deliberately expands the project selected for a new chat', async () => {
   const { project, session } = projectSidebarFixture();
   const mounted = await mountChat({}, [], {

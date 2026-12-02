@@ -13,6 +13,10 @@ export const EXTERNAL_BROWSER_LABELS: Record<ExternalChatBrowser, string> = {
   chrome: 'Chrome', edge: 'Edge', brave: 'Brave', firefox: 'Firefox'
 };
 
+/** Chromium process-level opt-in: suppress only the infobar, never the debugger API itself. */
+const chromeDebuggerNoticeArgs = (browser: ChatBrowser, selected: boolean): string[] =>
+  browser === 'chrome' && selected ? ['--silent-debugger-extension-api'] : [];
+
 /**
  * Sign-in uses the person's normal profile, including its installed companion extension. Firefox
  * is not offered: the session handoff reads Chromium's single cookie store, and Firefox keeps a
@@ -27,7 +31,7 @@ export function installedSignInBrowsers(): Array<{ browser: ExternalChatBrowser;
 }
 
 export async function openBrowserSignIn(browser: ExternalChatBrowser,
-  options: Pick<PreferredBrowserOpenOptions, 'platform' | 'env' | 'home' | 'usable' | 'launch'> = {}): Promise<string> {
+  options: Pick<PreferredBrowserOpenOptions, 'platform' | 'env' | 'home' | 'usable' | 'launch' | 'silentDebugger'> = {}): Promise<string> {
   const platform = options.platform ?? process.platform;
   const usable = options.usable ?? (candidate => isExecutableBrowser(candidate, platform));
   for (const candidate of new Set(preferredBrowserCandidates(platform, options.env, options.home, browser))) {
@@ -36,7 +40,9 @@ export async function openBrowserSignIn(browser: ExternalChatBrowser,
     // Start a fresh ChatGPT login instead of transplanting an embedded OAuth URL/PKCE state.
     // Firefox takes neither Chromium's window-size switch nor its spelling of one.
     await (options.launch ?? launchCommand)(candidate,
-      browser === 'firefox' ? ['--new-window', 'https://chatgpt.com/auth/login'] : ['--new-window', '--window-size=520,760', 'https://chatgpt.com/auth/login'],
+      browser === 'firefox' ? ['--new-window', 'https://chatgpt.com/auth/login'] : [
+        ...chromeDebuggerNoticeArgs(browser, options.silentDebugger ?? getConfig().ui.chromeSilentDebugger === true),
+        '--new-window', '--window-size=520,760', 'https://chatgpt.com/auth/login'],
       (platform === 'win32' ? path.win32 : path.posix).dirname(candidate));
     return candidate;
   }
@@ -92,6 +98,8 @@ export interface PreferredBrowserOpenOptions {
   usable?: Exists;
   /** Test seam for launch failure/retry ordering. */
   launch?: Launch;
+  /** Test-only override; otherwise the saved opt-in from settings. Only applies to Chrome process launches. */
+  silentDebugger?: boolean;
   /** Test seam for the Windows minimized startup wrapper. */
   powershell?: typeof runPowerShell;
 }
@@ -287,6 +295,7 @@ export async function openInPreferredBrowser(
   // prevent background timer/renderer throttling of long-running orchestration tabs.
   // Firefox knows none of these Chromium switches; it gets the URL alone.
   const args = selected === 'firefox' ? [url] : [
+    ...chromeDebuggerNoticeArgs(selected, options.silentDebugger ?? getConfig().ui.chromeSilentDebugger === true),
     ...(platform === 'win32' ? ['--disable-renderer-backgrounding', '--disable-background-timer-throttling'] : []),
     ...(options.backgroundStartup ? [`--window-size=${bounds.width},${bounds.height}`] : []),
     url

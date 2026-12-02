@@ -16,6 +16,23 @@ vi.mock('../src/renderer/file-code-editor.js', () => ({
 }));
 
 
+it('requests browser resync only on the explicit Refresh chats button and reports confirmed counts', async () => {
+  const { w } = await boot([]);
+  const api = (w as any).api;
+  let done!: (value: unknown) => void;
+  api.resyncChats = vi.fn(() => new Promise(resolve => { done = resolve; }));
+  const button = w.document.getElementById('chatRefresh') as HTMLButtonElement;
+  button.click();
+  expect(api.resyncChats).toHaveBeenCalledTimes(1);
+  expect(button.disabled).toBe(true);
+  button.click();
+  expect(api.resyncChats).toHaveBeenCalledTimes(1);
+  done({ ok: true, data: { browsers: 1, responded: 1, tabs: 3, confirmed: 2 } });
+  await settle();
+  expect(button.disabled).toBe(false);
+  expect(w.document.body.textContent).toContain('Chat sync: 2/3 tabs confirmed; 1/1 browsers replied.');
+});
+
 it('uses the same separate image row for pending and recorded native attachments', async () => {
   const app = await boot([]);
   const attachment = { id: 'a'.repeat(32), name: 'meme.png', mimeType: 'image/png', size: 42, preview: 'data:image/webp;base64,YQ==' };
@@ -447,8 +464,10 @@ it('offers a new chat beside a project\'s menu, and its color as a submenu and r
     chatgpt: { state: 'linked' as const, id: `g-p-${'d'.repeat(32)}`, updatedAt: 1 } };
   const { w } = await boot([], false, [], [project]);
   const group = w.document.querySelector<HTMLElement>(`.project-group[data-project-id="${project.id}"]`)!;
-  // Two buttons on the row: the primary new chat, then one "⋯"; a right click opens the same menu.
-  expect([...group.querySelector('.project-heading')!.querySelectorAll('button')].map(b => b.className)).toEqual(['btn row-menu-button project-new', 'btn row-menu-button project-menu']);
+  // The fork also provides a project permissions control, before New Chat and the menu.
+  expect([...group.querySelector('.project-heading')!.querySelectorAll('button')].map(b => b.className)).toEqual([
+    'btn project-permissions', 'btn row-menu-button project-new', 'btn row-menu-button project-menu'
+  ]);
   const button = projectMenu(w, project.id);
   expect(button.getAttribute('aria-expanded')).toBe('true');
   const menu = w.document.querySelector<HTMLElement>('.row-menu')!;
@@ -554,6 +573,30 @@ it('turns the secrets shield off and on for one project from its menu (#1797)', 
   expect(item.getAttribute('aria-checked')).toBe('false');
   expect(item.disabled).toBe(true);
   expect(item.title).toBe('Off for every project in Settings');
+});
+
+it('toggles the local project Read + Plugins restriction from the sidebar lock', async () => {
+  const project = {
+    id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', name: 'Painter', path: 'C:\\workspace\\painter', createdAt: 1
+  };
+  const { w } = await boot([], false, [], [project]);
+  const api = (w as any).api;
+  api.setProjectPermissionMode = vi.fn(async (_id: string, mode: 'inherit' | 'read-plus-plugins') => ({
+    ok: true,
+    data: mode === 'inherit' ? project : { ...project, permissionMode: mode }
+  }));
+
+  let lock = w.document.querySelector<HTMLButtonElement>('.project-permissions')!;
+  expect(lock.classList.contains('is-restricted')).toBe(false);
+  lock.click(); await settle();
+  expect(api.setProjectPermissionMode).toHaveBeenNthCalledWith(1, project.id, 'read-plus-plugins');
+  lock = w.document.querySelector<HTMLButtonElement>('.project-permissions')!;
+  expect(lock.classList.contains('is-restricted')).toBe(true);
+
+  lock.click(); await settle();
+  expect(api.setProjectPermissionMode).toHaveBeenNthCalledWith(2, project.id, 'inherit');
+  lock = w.document.querySelector<HTMLButtonElement>('.project-permissions')!;
+  expect(lock.classList.contains('is-restricted')).toBe(false);
 });
 
 it.each([[false, true], [true, true], [true, false]])('preserves the keyboard color-save focus owner (focus moved: %s, focusin: %s)', async (moved, propagates) => {

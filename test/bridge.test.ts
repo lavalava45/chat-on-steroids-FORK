@@ -91,12 +91,14 @@ const {
   restoreCommands,
   resumeJobFor,
   setBrowserOpener,
+  setBrowserPairingApprover,
   shutdownBridge,
   STALE_SWARM_MS,
   CHAT_SILENCE_MS,
   GOAL_QUIET_MS,
   PRO_SILENCE_MS,
   ACCESS_LIMIT_HOLD_MS,
+  UNKNOWN_CALL_HOLD_MS,
   DELIBERATE_SILENCE_MS,
   PRO_ACTIVITY_MS,
   COMMAND_DEADLINE_MS,
@@ -205,6 +207,7 @@ const { makeTempDir, removeTempDir, SAMPLE_BRIEF, faultGate } = await import('./
 const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
 const { getLog } = await import('../src/main/logger.js');
 const { setShippedExtensionBuildForTest } = await import('../src/main/extension-path.js');
+const { emptyEvidence, trackInFlight } = await import('../src/main/mcp/call-context.js');
 const { gitExecutable } = await import('../src/main/project-git.js');
 const { allocWorkerWorkspace, resetWorkerWorktreeRegistryForTests, restoreManagedWorktrees } = await import('../src/main/worktrees/index.js');
 
@@ -434,6 +437,9 @@ beforeEach(async () => {
   // just emptied — the previous test's cleanup showing up as the next test's first command.
   resetSwarm();
   resetBridgeForTests();
+  // Most integration tests exercise the browser after the trusted app UI has
+  // approved its pairing. Denial and consent races are tested explicitly below.
+  setBrowserPairingApprover(async () => true);
   cosSignInTransfer.cancel();
   opened.length = 0;
   anonymousRedeemIndex = 0;
@@ -851,18 +857,19 @@ describe('who is allowed to talk to it', () => {
     });
     const lines = () => info.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith('browser: deferred /closed:') ||
       line.startsWith('browser: discarded stale /closed:'));
-    await report('deferred', 'chrome_tab_open', 10_000);
-    await report('deferred', 'chrome_tab_open', 10_000);
-    await report('deferred', 'chrome_inventory_unavailable', 10_001);
-    await report('discarded', 'conversation_binding_open', 10_002);
-    await report('deferred', 'user chat title; forged status', 10_003);
-    await report('constructor', 'chrome_tab_open', 10_004);
-    expect(lines()).toEqual([
-      'browser: deferred /closed: Chrome still has the conversation tab',
-      'browser: deferred /closed: Chrome tab inventory was unavailable',
-      'browser: discarded stale /closed: the conversation was rebound'
-    ]);
-    info.mockRestore();
+    try {
+      await report('deferred', 'chrome_tab_open', 10_000);
+      await report('deferred', 'chrome_tab_open', 10_000);
+      await report('deferred', 'chrome_inventory_unavailable', 10_001);
+      await report('discarded', 'conversation_binding_open', 10_002);
+      await report('deferred', 'user chat title; forged status', 10_003);
+      await report('constructor', 'chrome_tab_open', 10_004);
+      expect(lines()).toEqual([
+        'browser: deferred /closed: Chrome still has the conversation tab',
+        'browser: deferred /closed: Chrome tab inventory was unavailable',
+        'browser: discarded stale /closed: the conversation was rebound'
+      ]);
+    } finally { info.mockRestore(); }
   });
 
   // 2026-10-30: an extension that kept Chrome's language for weeks said nothing anywhere.
@@ -1351,7 +1358,7 @@ describe('who is allowed to talk to it', () => {
 // -------------------------------------------------------------- provisioning
 
 describe('provisioning', () => {
-  it('issues a token to the extension with nothing for the user to type', async () => {
+  it('issues a token only after trusted app-side consent', async () => {
     const reply = await request('POST', '/pair', { auth: null });
     expect(reply.status).toBe(200);
     expect(reply.body.token).toMatch(/^[A-Za-z0-9_-]{32,}$/);
@@ -1386,7 +1393,7 @@ describe('provisioning', () => {
   });
 
   it('never issues a token to a web page', async () => {
-    for (const origin of ['https://chatgpt.com', 'https://evil.example.com', 'null']) {
+    for (const origin of ['https://chatgpt.com', 'https://evil.example.com', 'null', 'chrome-extension://wrong-id']) {
       const silent = await request('POST', '/pair', { origin, auth: null });
       expect(silent.status, origin).toBe(403);
       expect(silent.body.error).toBe('forbidden_origin');
@@ -1395,16 +1402,17 @@ describe('provisioning', () => {
     expect((await request('GET', '/hello', { auth: null })).body.paired).toBe(false);
   });
 
-  it('replaces the token on a second request, so a re-provision supersedes the old one', async () => {
+  it('preserves the first approved credential for another approved browser profile', async () => {
     const first = await pair();
     const second = await pair();
-    expect(second).not.toBe(first);
-    expect((await request('GET', '/status', { auth: first })).status).toBe(401);
+    expect(second).toBe(first);
+    expect((await request('GET', '/status', { auth: first })).status).toBe(200);
     expect((await request('GET', '/status', { auth: second })).status).toBe(200);
   });
 
-  it('lets concurrent automatic browser profiles share one valid credential without revoking one another', async () => {
-    const replies = await Promise.all(Array.from({ length: 6 }, () => request('POST', '/pair', { auth: null, body: { reuse: true } })));
+  it('lets separately approved browser profiles share one valid credential without revoking one another', async () => {
+    const replies = [];
+    for (let i = 0; i < 6; i++) replies.push(await request('POST', '/pair', { auth: null, body: { reuse: true } }));
     expect(replies.every(reply => reply.status === 200)).toBe(true);
     const credentials = replies.map(reply => reply.body.token as string);
     expect(new Set(credentials).size).toBe(1);
@@ -1419,6 +1427,50 @@ describe('provisioning', () => {
     expect(reconnect.status).toBe(200);
     expect(reconnect.body.token).not.toBe(credentials[0]);
     expect((await request('GET', '/status', { auth: credentials[0] })).status).toBe(401);
+  });
+
+  it('does not mint or disclose an existing token to a caller without app-side approval', async () => {
+    const approvals = vi.fn(async (_origin: string | null, _reconnect: boolean) => false);
+    setBrowserPairingApprover(approvals);
+    for (const body of [{ reuse: true }, { reconnect: true }, {}]) {
+      const denied = await request('POST', '/pair', { auth: null, body });
+      expect(denied.status).toBe(403);
+      expect(denied.body.token).toBeUndefined();
+    }
+    expect(approvals).toHaveBeenCalledTimes(3);
+    expect((await request('GET', '/hello', { auth: null })).body.paired).toBe(false);
+    setBrowserPairingApprover(async () => true);
+    const credential = await pair();
+    setBrowserPairingApprover(null);
+    const leak = await request('POST', '/pair', { auth: null, body: { reuse: true } });
+    expect(leak.status).toBe(403);
+    expect(leak.body.token).toBeUndefined();
+    expect((await request('GET', '/status', { auth: credential })).status).toBe(200);
+    await unpair();
+    const bypass = await request('POST', '/pair', { auth: null, body: { reconnect: true } });
+    expect(bypass.status).toBe(403);
+    expect(bypass.body.token).toBeUndefined();
+    expect((await request('GET', '/hello', { auth: null })).body.disconnected).toBe(true);
+  });
+
+  it('does not give a concurrent caller the consent granted to another request', async () => {
+    let release!: (allowed: boolean) => void;
+    const waiting = new Promise<boolean>(resolve => { release = resolve; });
+    const approve = vi.fn(async () => waiting);
+    setBrowserPairingApprover(approve);
+    const first = request('POST', '/pair', { auth: null, body: { reuse: true } });
+    await vi.waitFor(() => expect(approve).toHaveBeenCalledTimes(1));
+    const competing = await request('POST', '/pair', { auth: null, body: { reuse: true } });
+    expect(competing.status).toBe(403);
+    expect(competing.body.token).toBeUndefined();
+    const foreign = await request('POST', '/pair', {
+      auth: null, origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', body: { reconnect: true }
+    });
+    expect(foreign.status).toBe(403);
+    release(true);
+    const accepted = await first;
+    expect(accepted.status).toBe(200);
+    expect((await request('GET', '/status', { auth: accepted.body.token })).status).toBe(200);
   });
 
   it('does not report successful pairing when Disconnect supersedes a delayed credential write', async () => {
@@ -1459,7 +1511,7 @@ describe('provisioning', () => {
     // disconnect marker from the encrypted file, the relevant half of an app restart.
     resetSecretsCacheForTests();
 
-    // First-install provisioning is silent, but this browser was deliberately revoked by
+    // First-install provisioning requires consent, and this browser was deliberately revoked by
     // the app. A background poll must not be able to turn that revocation into a new token.
     const silent = await request('POST', '/pair', { auth: null });
     expect(silent.status).toBe(409);
@@ -1469,8 +1521,7 @@ describe('provisioning', () => {
       disconnected: true
     });
 
-    // The extension popup's Connect action is the explicit counterpart. Only that intent
-    // clears the durable app-side latch and mints a usable token again.
+    // The extension popup's Connect intent still requires independent app-side approval.
     const reconnect = await request('POST', '/pair', { auth: null, body: { reconnect: true } });
     expect(reconnect.status).toBe(200);
     token = reconnect.body.token as string;
@@ -6614,6 +6665,17 @@ describe('delivering a bootstrap', () => {
     expect((await request('POST', '/chatgpt-projects', { auth: null, body: { projects: [] } })).status).toBe(401);
   });
 
+  it('rejects retired mirror snapshots without changing the author catalog', async () => {
+    await pair();
+    const project = `g-p-${'f'.repeat(32)}`;
+    await request('POST', '/chatgpt-projects', { body: { projects: [{ id: project, name: 'Author catalog' }] } });
+    const before = await readDurable('chatgpt-projects');
+    expect((await request('POST', '/projects/snapshot', { body: {
+      complete: true, projects: [], conversationId: null, currentProjectId: null
+    } })).status).toBe(404);
+    expect(await readDurable('chatgpt-projects')).toEqual(before);
+  });
+
   it('puts a chat recorded inside a linked ChatGPT Project into its project before it runs commands (#1744)', async () => {
     const fs = await import('node:fs/promises');
     const path = await import('node:path');
@@ -10629,6 +10691,23 @@ describe('unattributed activity recovery', () => {
     expect(unattributedRepairEta()).toBeNull();
   });
 
+  it('keeps both tool counts available when /activity has no live recorder attachment', async () => {
+    await pair();
+    let release!: () => void;
+    const running = trackInFlight({ startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
+      evidence: emptyEvidence(), caller: { conversationId: PRIME, requestId: null, transportKey: null } },
+    () => new Promise<void>(resolve => { release = resolve; }));
+    try {
+      await Promise.resolve();
+      const activity = await request('GET', `/activity?conversationId=${PRIME}`);
+      expect(activity.body.sessionId).toBeNull();
+      expect(activity.body).toMatchObject({ pendingTools: 1, pendingOwnTools: 1 });
+    } finally {
+      release();
+      await running;
+    }
+  });
+
   let requests = 0;
 
   it.each([1, 2, 3, 4])('projects the existing fixed countdown for %i candidates, cleared only for proven chats', async count => {
@@ -11792,6 +11871,46 @@ describe('unattributed activity recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('does not reissue a page-held unattributed reload outside the incident budget', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      await events(PRIME, [openTurn('active-photoshop-tool')]);
+      await unattributed();
+      await vi.advanceTimersByTimeAsync(15_000);
+      const first = await maintenance();
+      expect(first).toMatchObject({ conversationId: PRIME, reason: 'unattributed', requiresClaim: true });
+      const session = await findSessionByConversation(PRIME, { requireUnique: true });
+      expect(session).not.toBeNull();
+      const notices = async () => foldProgress((await readEvents(session!.id, { kinds: ['progress'] }))
+        .filter((event): event is Extract<SessionEvent, { kind: 'progress' }> =>
+          event.kind === 'progress' && !!event.progressId?.startsWith('browser-repair:')))
+        .filter((event): event is Extract<SessionEvent, { kind: 'progress' }> => event.kind === 'progress');
+      expect((await notices()).at(-1)?.message.text).toBe('Trying to reload chat to recover missing connector attribution…');
+
+      // The extension has just verified that a local Photoshop tool is running:
+      // the browser has NOT claimed or reloaded the chat.
+      const held = await request('GET', `/status?repairHeld=${encodeURIComponent(first!.token)}&why=tool-running`);
+      expect(held.body.repairs).toEqual([]);
+      const rows = await notices();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.message.text).toBe('Trying to reload chat to recover missing connector attribution…');
+      expect(await maintenance()).toBeNull();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(await maintenance()).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await maintenance()).toBeNull();
+      await request('GET', `/status?repairHeld=${encodeURIComponent(first!.token)}&why=tool-running`);
+      expect(await notices()).toHaveLength(1);
+      expect(await maintenance()).toBeNull();
+      // No future browser action is permitted after the protected turn ends.
+      await events(PRIME, [endTurn('active-photoshop-tool', 'completed')]);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(await maintenance()).toBeNull();
+      expect((await request('POST', '/repairs/claim', { body: { token: first!.token } })).body.allowed).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   /**
    * A repair answers one broken turn, not a chat forever.
    *
@@ -11886,6 +12005,54 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(openedAt + 300_000 - Date.now());
       expect(chatOf(await maintenance())).toBe(PRIME);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('bounds browser recovery holds for unknown tools but not this chat\'s own tools (exact owner: %s)', async exactOwner => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let running: Promise<void> | null = null;
+    try {
+      await pair();
+      await events(PRIME, [openTurn(`browser-tool-hold-${exactOwner}`)]);
+      const context = {
+        startedAt: Date.now(),
+        transportKey: null,
+        agent: null,
+        caller: { transportKey: null, requestId: null, conversationId: exactOwner ? PRIME : null },
+        outcome: null,
+        evidence: emptyEvidence()
+      };
+      running = trackInFlight(context, () => new Promise<void>(resolve => { release = resolve; }));
+      await Promise.resolve();
+      await unattributed();
+      await vi.advanceTimersByTimeAsync(15_000);
+      const repair = await maintenance();
+      expect(repair).toMatchObject({ conversationId: PRIME, reason: 'unattributed', recoveryToolHold: true });
+      const activity = await request('GET', `/activity?conversationId=${PRIME}`);
+      expect(activity.body.pendingTools).toBe(1);
+      expect(activity.body.pendingOwnTools).toBe(exactOwner ? 1 : 0);
+      const denied = await request('POST', '/repairs/claim', { body: { token: repair!.token } });
+      expect(denied.body).toMatchObject({ allowed: false, recoveryToolHold: true });
+
+      await vi.advanceTimersByTimeAsync(UNKNOWN_CALL_HOLD_MS);
+      if (exactOwner) {
+        expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+          .toMatchObject({ allowed: false, recoveryToolHold: true });
+      } else {
+        expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+          .toMatchObject({ allowed: true, recoveryToolHold: false });
+      }
+      release();
+      await running;
+      if (exactOwner) {
+        expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+          .toMatchObject({ allowed: true, recoveryToolHold: false });
+      }
+    } finally {
+      release?.();
+      if (running) await running;
+      vi.useRealTimers();
+    }
   });
 
   it.each(['mcp', 'completed', 'stopped', 'new-turn', 'blocked', 'resolved'])('refuses a handed action after its candidate is cleared: %s', async kind => {
@@ -12431,7 +12598,7 @@ describe('unattributed activity recovery', () => {
 
   // 2026-10-12: the browser leaves a silent page that still shows ChatGPT's transport error as it
   // is (no reload) and confirms the repair as preserved; the automatic Continue must still follow.
-  it('files the automatic Continue when the silence repair kept the page instead of reloading it', async () => {
+  it.each([false, true])('files the automatic Continue when the silence repair kept the page instead of reloading it (held draft: %s)', async heldDraft => {
     const input = await import('../src/main/session/input.js');
     const { recoveryHeldByCalls, recoveryInputAllowed, sessionInputActivity } = await import('../src/main/bridge.js');
     input.configureInputDelivery({ recoveryAllowed: recoveryInputAllowed, callsHoldRecovery: recoveryHeldByCalls,
@@ -12439,6 +12606,8 @@ describe('unattributed activity recovery', () => {
     const previous = getConfig();
     await saveConfig({ ...previous, ui: { ...previous.ui, autoContinue: true } });
     vi.useFakeTimers();
+    const notices: Array<{ title: string; body: string; sessionId: string }> = [];
+    setStuckNotifier((title, body, sessionId) => { notices.push({ title, body, sessionId }); });
     try {
       await pair();
       const chat = randomUUID(), turnId = 'interrupted-turn';
@@ -12448,7 +12617,7 @@ describe('unattributed activity recovery', () => {
         openTurn(turnId)
       ]);
       await attributed(chat, false, Date.now());
-      await events(chat, [endTurn(turnId, 'failed')]);
+      if (!heldDraft) await events(chat, [endTurn(turnId, 'failed')]);
       let repair = null;
       for (let pass = 0; pass < 4 && !repair; pass++) {
         await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
@@ -12457,8 +12626,27 @@ describe('unattributed activity recovery', () => {
       }
       // Automatic recovery is on, so the browser is told a Continue follows and may keep the page.
       expect(repair).toMatchObject({ conversationId: chat, reason: 'silence', continueFollows: true });
-      await maintenance(repair!.token, 'preserved');
       const session = (await findSessionByConversation(chat))!;
+      if (heldDraft) {
+        const token = repair!.token;
+        // The first reload was explicitly vetoed before any browser action. The
+        // unfinished turn then loses its stream and ends stalled, as on 2026-12-01.
+        for (let pass = 0; pass < 3; pass++) {
+          expect((await request('GET', `/status?repairHeld=${token}&why=draft`)).body.repairs).toEqual([]);
+        }
+        const progress = foldProgress(await readEvents(session.id, { kinds: ['progress'] }));
+        expect(progress.filter(row => row.kind === 'progress' && row.progressId?.startsWith('browser-repair:'))).toEqual([
+          expect.objectContaining({ message: expect.objectContaining({ text: 'Reload deferred: text or attachments are in the ChatGPT message box; COS will retry when safe.' }) })
+        ]);
+        expect(notices).toContainEqual({ title: 'Recovery slowed', body: 'A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.', sessionId: session.id });
+        expect(notices.filter(row => row.title === 'Recovery slowed')).toHaveLength(1);
+        await events(chat, [{ kind: 'chat_error', time: Date.now(), turnId, reason: 'stream_gone', recoverable: true, text: 'resume HTTP 404' }]);
+        await events(chat, [endTurn(turnId, 'stalled')]);
+        // Still the exact unclaimed recovery, eligible when the draft is cleared.
+        expect(await maintenance()).toMatchObject({ conversationId: chat, token, reason: 'silence' });
+        expect((await request('POST', '/repairs/claim', { body: { token } })).body.allowed).toBe(true);
+      }
+      await maintenance(repair!.token, 'preserved');
       let continues: Awaited<ReturnType<typeof input.listInputs>> = [];
       for (let pass = 0; pass < 6 && !continues.length; pass++) {
         await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
@@ -12467,6 +12655,7 @@ describe('unattributed activity recovery', () => {
       }
       expect(continues).toHaveLength(1);
     } finally {
+      setStuckNotifier(null);
       input.configureInputDelivery(null as never);
       await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers(); await saveConfig(previous);
     }
@@ -12526,6 +12715,87 @@ describe('unattributed activity recovery', () => {
       // This suite runs without the app's delivery hooks; leave none behind for the next test.
       input.configureInputDelivery(null as never);
       await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers(); await saveConfig(previous);
+    }
+  });
+
+  it('uses the same three-minute unknown-call clock when a silent repair is claimed', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let running: Promise<void> | null = null;
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'unknown-call-after-silence-measurement';
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Review the changes', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn(turnId)
+      ]);
+      await attributed(chat, false, Date.now());
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+      await sweepStaleSwarm(Date.now());
+      let repair = null;
+      for (let pass = 0; pass < 6 && !repair; pass++) {
+        await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
+        await sweepStaleSwarm(Date.now());
+        repair = await maintenance();
+      }
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'silence', recoveryToolHold: false });
+
+      // This call starts only after the silence sweep already measured the grant with no
+      // anonymous work. The pre-action claim must start the shared clock, not hold forever.
+      running = trackInFlight({ startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
+        evidence: emptyEvidence(), caller: { conversationId: null, requestId: 'late-unknown-call', transportKey: null } },
+      () => new Promise<void>(resolve => { release = resolve; }));
+      await Promise.resolve();
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: false, recoveryToolHold: true });
+      await vi.advanceTimersByTimeAsync(UNKNOWN_CALL_HOLD_MS);
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: true, recoveryToolHold: false });
+    } finally {
+      release?.();
+      if (running) await running;
+      vi.useRealTimers();
+    }
+  });
+
+  it('starts the shared unknown-call grace when a late anonymous tool first blocks a handed silence claim', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let running: Promise<void> | null = null;
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'unknown-call-after-silence-measurement';
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Review the changes', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn(turnId)
+      ]);
+      await attributed(chat, false, Date.now());
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+      await sweepStaleSwarm(Date.now());
+      let repair = null;
+      for (let pass = 0; pass < 6 && !repair; pass++) {
+        await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
+        await sweepStaleSwarm(Date.now());
+        repair = await maintenance();
+      }
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'silence', recoveryToolHold: false });
+
+      // A call that begins after a repair is offered must get the same bounded grace.
+      running = trackInFlight({ startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
+        evidence: emptyEvidence(), caller: { conversationId: null, requestId: 'late-unknown-call', transportKey: null } },
+      () => new Promise<void>(resolve => { release = resolve; }));
+      await Promise.resolve();
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: false, recoveryToolHold: true });
+      await vi.advanceTimersByTimeAsync(UNKNOWN_CALL_HOLD_MS);
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: true, recoveryToolHold: false });
+    } finally {
+      release?.();
+      if (running) await running;
+      vi.useRealTimers();
     }
   });
 
@@ -17334,6 +17604,200 @@ describe('the goal loop over the bridge', () => {
     }
   });
 
+  async function interruptedShadow(index: number, options: { enabled?: boolean; accepted?: boolean; ownTask?: boolean; live?: boolean; failedSave?: boolean } = {}) {
+    await pair();
+    const id = (offset: number) => `cafe0051-0000-4000-8000-${String(index * 2 + offset).padStart(12, '0')}`;
+    const from = id(0), to = id(1);
+    const goal = await import('../src/main/goal.js');
+    const source = await createSession({ title: 'prime before fenced resume-shadow collision', conversationId: from });
+    spawn({ workers: [{ task: 'keep reusable ownership across the broken resume' }], caller: { conversationId: from } });
+    let token: string;
+    if (options.failedSave) {
+      // Reject the final named-save switch write through the real bridge, after its text
+      // is durable. No fabricated success/fence from a successful source save.
+      await flushDurable();
+      const fs = (await import('node:fs')).promises;
+      const rename = fs.rename.bind(fs);
+      let switchWrites = 0;
+      const fault = vi.spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+        if (String(target).endsWith(`${GOAL_SWITCHES_STATE}.json`) && ++switchWrites === 2) throw new Error('injected final named-save switch failure');
+        return rename(source, target);
+      });
+      try {
+        const saved = await request('POST', '/goal/objective', { body: { conversationId: from, text: 'Partially accepted source objective', mode: 'goal' } });
+        expect(saved.status).toBe(503);
+        expect(saved.body.error).toBe('goal_switch_not_durable');
+      } finally { fault.mockRestore(); }
+      token = goal.snapshotGoalSwitches().switches.find(row => row.conversationId === from)!.pendingObjective!;
+      expect(typeof token).toBe('string');
+    } else {
+      token = await goal.beginNamedGoalSave(from, 'goal');
+      await goal.setGoalObjectiveNow(from, 'Partially accepted source objective', token);
+      if (options.accepted) await goal.commitNamedGoalSave(from, token, true);
+      else if (!options.live) goal.clearAllGoalSwitches();
+    }
+    const continuation = await openContinuationNow(source.id, from);
+    const handoff = await attachSummary(continuation.token, SAMPLE_BRIEF);
+    expect(handoff).not.toBeNull();
+    await claimContinuationNow(continuation.token, 'fenced-shadow-owner');
+    await createSession({ title: 'Resumed · fenced source', conversationId: to,
+      origin: { kind: 'resume', fromSessionId: source.id, agentId: null, task: '' } });
+    await recordChatObservations(to, [{ kind: 'user_message', time: Date.now(),
+      text: resumeBootstrapText(handoff!.text), messageId: 'm-fenced-shadow-resume' }]);
+    expect(await commitContinuation(continuation.token, to)).toBe(false);
+    abortContinuation(continuation.token, 'the replacement chat already belongs to another local session');
+    await goal.setGoalSwitchNow(to, 'loop', true);
+    if (options.enabled === false) await goal.setGoalSwitchNow(to, 'loop', false);
+    if (options.ownTask) {
+      const saved = await request('POST', '/goal/objective', { body: { conversationId: to, text: 'Confirmed destination task', mode: 'loop' } });
+      expect(saved.status).toBe(200);
+    }
+    expect(goal.goalSwitchFor(to)).toMatchObject({ own: true, enabled: options.enabled !== false, mode: 'loop' });
+    setContinuationRecoveryHooks({ repairPrimeTransfer: repairPrimeConversationAfterRecovery });
+    return { from, to, goal, token };
+  }
+
+  it.each([[true, false, 51], [false, false, 52], [true, true, 53]] as const)('keeps a transferred interrupted objective Off despite a destination-owned Loop (enabled=%s, live token=%s)', async (enabled, live, index) => {
+    const { from, to, goal, token } = await interruptedShadow(index, { enabled, live });
+    const feed = await request('GET', `/activity?conversationId=${to}`);
+    expect(feed.status).toBe(200);
+    expect(snapshotSwarm()?.primeConversationId).toBe(to);
+    expect(feed.body.goal).toMatchObject({ enabled: false, objectiveSavePending: true, objective: 'Partially accepted source objective' });
+    expect(goal.goalArmedFor(to)).toBe(false);
+    expect(goal.automaticFinishEnabled(to)).toBe(false);
+    const draft = await request('POST', '/goal/draft', { body: { conversationId: to, turnId: 'fenced-resume', clientId: 'shadow-proof' } });
+    expect(draft.body.error).toBe('goal_disabled');
+    expect(goalObjectiveFor(from)).toBe('');
+    expect(goal.goalArmedFor(from)).toBe(false);
+    expect(goal.goalObjectiveSavePending(from)).toBe(true);
+    await flushDurable();
+    expect(await readDurable(GOAL_SWITCHES_STATE)).toMatchObject({ switches: expect.arrayContaining([
+      expect.objectContaining({ conversationId: from, enabled: false, pendingObjective: null }),
+      expect.objectContaining({ conversationId: to, enabled: false, pendingObjective: null })
+    ]) });
+    await expect(goal.commitNamedGoalSave(from, token, true)).rejects.toThrow('conversation_changed');
+    expect((await request('POST', '/settings', { body: { conversationId: to, loop: true } })).status).toBe(200);
+    expect(goal.goalArmedFor(to)).toBe(false);
+    const retry = await request('POST', '/goal/objective', { body: { conversationId: to, text: 'Partially accepted source objective', mode: 'goal' } });
+    expect(retry.status).toBe(200);
+    expect(goal.goalArmedFor(to)).toBe(true);
+    expect(goal.goalObjectiveSavePending(to)).toBe(false);
+  });
+
+  it('keeps a confirmed destination objective and the interrupted source text intact', async () => {
+    const { from, to, goal, token } = await interruptedShadow(54, { ownTask: true, live: true });
+    // The agents caller also invokes the same repair even when /activity already has a task.
+    const { repairPrimeFromResumeShadow } = await import('../src/main/session/continuation.js');
+    expect(await repairPrimeFromResumeShadow(to)).toBe(true);
+    const feed = await request('GET', `/activity?conversationId=${to}`);
+    expect(feed.body.goal).toMatchObject({ enabled: true, mode: 'loop', objective: 'Confirmed destination task' });
+    expect(goal.goalObjectiveSavePending(to)).toBe(false);
+    expect(goal.goalArmedFor(from)).toBe(false);
+    expect(goal.goalObjectiveFor(from)).toBe('Partially accepted source objective');
+    await expect(goal.commitNamedGoalSave(from, token, true)).rejects.toThrow('conversation_changed');
+    const switches = await readDurable<import('../src/main/goal.js').GoalSwitchesSnapshot>(GOAL_SWITCHES_STATE);
+    expect(switches?.switches).toContainEqual(expect.objectContaining({ conversationId: from, enabled: false, pendingObjective: null, resumeRetainedFor: to }));
+    goal.restoreGoalSwitches(switches);
+    expect((await request('POST', '/goal/objective', { body: { conversationId: to, text: '', mode: 'loop' } })).status).toBe(200);
+    // A later historical poll must not resurrect the retained source task after the
+    // user deliberately cleared the newer target task, including after switch restore.
+    expect((await request('GET', `/activity?conversationId=${to}`)).body.goal).toMatchObject({ objective: '', enabled: false });
+    expect(goal.goalObjectiveFor(from)).toBe('Partially accepted source objective');
+  });
+
+  it('transfers a real failed named-save objective behind a durable target Off fence', async () => {
+    const { from, to, goal, token } = await interruptedShadow(59, { failedSave: true });
+    const feed = await request('GET', `/activity?conversationId=${to}`);
+    expect(feed.body.goal).toMatchObject({ enabled: false, objectiveSavePending: true, objective: 'Partially accepted source objective' });
+    expect(goal.goalArmedFor(from)).toBe(false);
+    expect(goal.goalArmedFor(to)).toBe(false);
+    await expect(goal.commitNamedGoalSave(from, token, true)).rejects.toThrow('conversation_changed');
+    expect((await request('POST', '/goal/objective', { body: { conversationId: to, text: 'Partially accepted source objective', mode: 'goal' } })).status).toBe(200);
+    expect(goal.goalArmedFor(to)).toBe(true);
+  });
+
+  it.each([[true, 55], [false, 56]] as const)('preserves ordinary resume semantics for a confirmed source task (enabled=%s)', async (enabled, index) => {
+    const { from, to, goal } = await interruptedShadow(index, { accepted: true, enabled });
+    const feed = await request('GET', `/activity?conversationId=${to}`);
+    expect(feed.body.goal).toMatchObject({ enabled, mode: 'loop', objective: 'Partially accepted source objective' });
+    expect(goal.goalObjectiveSavePending(to)).toBe(false);
+    expect(goal.goalObjectiveFor(from)).toBe('');
+  });
+
+  it.each([[GOAL_SWITCHES_STATE, 57], [GOAL_OBJECTIVES_STATE, 58]] as const)('does not import interrupted text after a resume-shadow %s write failure', async (state, index) => {
+    const { from, to, goal } = await interruptedShadow(index);
+    await flushDurable();
+    const fs = (await import('node:fs')).promises;
+    const rename = fs.rename.bind(fs);
+    let failed = false;
+    const fault = vi.spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (!failed && String(target).endsWith(`${state}.json`)) { failed = true; throw new Error('injected resume transfer failure'); }
+      return rename(source, target);
+    });
+    try {
+      const feed = await request('GET', `/activity?conversationId=${to}`);
+      expect(feed.status).toBe(200);
+      expect(failed).toBe(true);
+      expect(feed.body.goal.objective).toBe('');
+      expect(goal.goalObjectiveFor(from)).toBe('Partially accepted source objective');
+      expect(goal.goalArmedFor(from)).toBe(false);
+      expect(goal.goalArmedFor(to)).toBe(state === GOAL_SWITCHES_STATE); // unchanged independent Loop, or durable Off
+      expect(await readDurable(GOAL_OBJECTIVES_STATE)).toMatchObject({ objectives: expect.arrayContaining([
+        { conversationId: from, objective: 'Partially accepted source objective' }
+      ]) });
+    } finally { fault.mockRestore(); }
+    const recovered = await request('GET', `/activity?conversationId=${to}`);
+    expect(recovered.body.goal).toMatchObject({ enabled: false, objectiveSavePending: true, objective: 'Partially accepted source objective' });
+    expect(goal.goalObjectiveFor(from)).toBe('');
+    expect(goal.goalArmedFor(to)).toBe(false);
+  });
+
+  it.each([[GOAL_SWITCHES_STATE, 60], [GOAL_OBJECTIVES_STATE, 61]] as const)('retries a normal committed resume without importing interrupted text after %s fails', async (state, index) => {
+    await pair();
+    const from = `cafe0051-0000-4000-8000-${String(index * 2).padStart(12, '0')}`;
+    const to = `cafe0051-0000-4000-8000-${String(index * 2 + 1).padStart(12, '0')}`;
+    const goal = await import('../src/main/goal.js');
+    const { commitContinuationResult, snapshotContinuations, restoreContinuations } = await import('../src/main/session/continuation.js');
+    const source = await createSession({ title: 'normal fenced resume', conversationId: from });
+    const token = await goal.beginNamedGoalSave(from, 'goal');
+    await goal.setGoalObjectiveNow(from, 'Partial task to move after retry', token);
+    const continuation = await openContinuationNow(source.id, from);
+    expect(await attachSummary(continuation.token, SAMPLE_BRIEF)).not.toBeNull();
+    await claimContinuationNow(continuation.token, 'normal-fenced-owner');
+    await goal.setGoalSwitchNow(to, 'loop', true);
+    await flushDurable();
+    const fs = (await import('node:fs')).promises;
+    const rename = fs.rename.bind(fs);
+    let failed = false;
+    const fault = vi.spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (!failed && String(target).endsWith(`${state}.json`)) { failed = true; throw new Error('injected normal resume transfer failure'); }
+      return rename(source, target);
+    });
+    try {
+      expect(await commitContinuationResult(continuation.token, to)).toMatchObject({ status: 'retryable' });
+      expect(failed).toBe(true);
+      expect((await getSession(source.id))?.conversationId).toBe(to);
+      expect(goal.goalObjectiveFor(from)).toBe('Partial task to move after retry');
+      expect(goal.goalObjectiveFor(to)).toBe('');
+      expect(goal.goalArmedFor(from)).toBe(false);
+      expect((await request('POST', '/goal/objective', { body: { conversationId: from, text: 'old chat cannot save again', mode: 'goal' } })).body.error).toBe('conversation_superseded');
+    } finally { fault.mockRestore(); }
+    // Actual continuation recovery from the authoritative committed session attachment.
+    await restoreContinuations(snapshotContinuations());
+    expect((await getSession(source.id))?.conversationId).toBe(to);
+    const feed = await request('GET', `/activity?conversationId=${to}`);
+    expect(feed.body.goal).toMatchObject({ enabled: false, objectiveSavePending: true, objective: 'Partial task to move after retry' });
+    expect(goal.goalObjectiveFor(from)).toBe('');
+    expect(goal.goalArmedFor(to)).toBe(false);
+    await flushDurable();
+    goal.restoreGoalSwitches(await readDurable<import('../src/main/goal.js').GoalSwitchesSnapshot>(GOAL_SWITCHES_STATE));
+    goal.restoreGoalObjectives(await readDurable<import('../src/main/goal.js').GoalObjectivesSnapshot>(GOAL_OBJECTIVES_STATE));
+    expect(goal.goalArmedFor(to)).toBe(false);
+    expect(goal.goalObjectiveFor(to)).toBe('Partial task to move after retry');
+    expect((await request('POST', '/goal/objective', { body: { conversationId: to, text: 'Partial task to move after retry', mode: 'goal' } })).status).toBe(200);
+    expect(goal.goalArmedFor(to)).toBe(true);
+  });
+
   it('does not report the same no-Goal resume-shadow repair on every activity poll', async () => {
     await pair();
     const from = 'cafe0041-0000-4000-8000-000000000041';
@@ -18064,6 +18528,73 @@ describe('the goal loop over the bridge', () => {
    * hand. The mode the goal was written in is now pinned as that chat's own switch, in the
    * same request, so nothing between the save and the first draft can answer it differently.
    */
+  it.each([GOAL_OBJECTIVES_STATE, GOAL_REPLIES_STATE, GOAL_SWITCHES_STATE, 'stage', 'observation', 'persistent objective', 'stale switch', 'controls snapshot'])('reconciles named Goal save: %s', async state => {
+    await pair();
+    const chat = 'cafe0022-0000-4000-8000-000000000322';
+    const goal = await import('../src/main/goal.js');
+    await goal.setGoalSwitchNow(chat, 'goal', true);
+    await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: Date.now(), text: 'finish the port', messageId: 'named-save-user' },
+      { kind: 'turn_start', time: Date.now(), turnId: 'named-save-turn' },
+      { kind: 'turn_end', time: Date.now(), turnId: 'named-save-turn', outcome: 'completed' },
+      { kind: 'assistant_message', time: Date.now(), messageId: 'named-save-final', turnId: 'named-save-turn', text: 'First pass complete.', state: 'final', final: true, goalEligible: true, activeNow: true }
+    ] } });
+    expect(goal.goalPendingReplyFor(chat)).not.toBeNull();
+    await goal.setGoalObjectiveNow(chat, 'Old objective');
+    if (state === 'stale switch' || state === 'controls snapshot') {
+      const session = (await findSessionByConversation(chat))!;
+      const token = await goal.beginNamedGoalSave(chat, 'loop');
+      const sw = goal.setGoalSwitchNow, read = sessionStoreModule.getSession;
+      const heard = vi.fn(), unlisten = (await import('../src/main/bridge.js')).onSessionAutomationChange(heard);
+      const mocked = state === 'stale switch' ? vi.spyOn(goal, 'setGoalSwitchNow').mockImplementationOnce(async (...args) => {
+        const receipt = await sw(...args); expect((await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'New objective', mode: 'loop' } })).status).toBe(200); return receipt;
+      }) : vi.spyOn(sessionStoreModule, 'getSession').mockImplementationOnce(read).mockImplementationOnce(read).mockImplementationOnce(async id => { await goal.commitNamedGoalSave(chat, token, true); return read(id); });
+      try {
+        expect((await (state === 'stale switch' ? setSessionAutomation(session.id, 'goal') : sessionControlsFor(session.id))).automation).toBe('loop');
+        expect(goal.goalPendingReplyFor(chat)).not.toBeNull();
+        expect(heard).not.toHaveBeenCalled();
+      } finally { mocked.mockRestore(); unlisten(); }
+      return;
+    }
+    const fs = (await import('node:fs')).promises, rename = fs.rename.bind(fs);
+    let switchWrites = 0, failed = false;
+    const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      const target = String(to);
+      if (target.endsWith(GOAL_SWITCHES_STATE + '.json')) switchWrites++;
+      if (state === 'persistent objective' && target.endsWith(GOAL_OBJECTIVES_STATE + '.json')) { failed = true; throw new Error('disk failure'); }
+      if (!failed && target.endsWith((state === 'stage' ? GOAL_SWITCHES_STATE : state) + '.json') && (state !== GOAL_SWITCHES_STATE || switchWrites === 2)) {
+        failed = true;
+        expect(goal.goalArmedFor(chat)).toBe(false);
+        throw new Error('injected named-save write failure');
+      }
+      return rename(from, to);
+    });
+    let busy: Promise<unknown> | undefined;
+    try {
+      if (state === 'observation') {
+        heldRecording.conversationId = randomUUID();
+        busy = request('POST', '/events', { body: { conversationId: heldRecording.conversationId, events: [{ kind: 'progress', time: Date.now(), turnId: 'other-turn', text: 'Working' }] } });
+        await vi.waitFor(() => expect(heldRecording.release).not.toBeNull(), { timeout: 10_000 });
+      }
+      const saved = await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'New objective', mode: 'goal' } });
+      if (state !== 'observation') expect(failed).toBe(true);
+      expect(saved.status).toBe(503);
+      if (state === 'observation') expect(saved.body).toMatchObject({ error: 'goal_ticket_not_durable', retryable: true });
+      expect(goal.goalArmedFor(chat)).toBe(false);
+      expect(goal.automaticFinishEnabled(chat)).toBe(false);
+      expect(await readDurable(GOAL_SWITCHES_STATE)).toMatchObject({
+        switches: expect.arrayContaining([expect.objectContaining({ conversationId: chat, enabled: false, pendingObjective: expect.any(String) })])
+      });
+    } finally {
+      fault.mockRestore(); heldRecording.release?.(); heldRecording.conversationId = null; heldRecording.release = null;
+      await busy;
+    }
+    const retried = await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'New objective', mode: 'goal' } });
+    expect(retried.status).toBe(200);
+    expect(goal.goalArmedFor(chat)).toBe(true);
+    expect(goal.goalObjectiveFor(chat)).toBe('New objective');
+  });
+
   it('pins the mode a goal was written in as that chat’s own switch', async () => {
     await pair();
     const chat = 'cafe0022-0000-4000-8000-000000000022';

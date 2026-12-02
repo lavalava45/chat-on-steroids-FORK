@@ -23,6 +23,34 @@ beforeEach(async () => {
 });
 afterEach(async () => { resetSessionStoreForTests(); resetDurableForTests(); await fs.rm(directory, { recursive: true, force: true }); });
 
+it('archives the retired mirror byte-for-byte before accepting an author catalog, without importing its policy', async () => {
+  const original = JSON.stringify([{ id: id('a'), name: 'Old mirror', order: 0, observedAt: 1,
+    permissionMode: 'read-plus-plugins' }], null, 2) + '\n';
+  const state = path.join(directory, 'state');
+  await fs.mkdir(state, { recursive: true });
+  await fs.writeFile(path.join(state, 'chatgpt-projects.json'), original);
+  expect(await chatgptProjectChoices()).toEqual([]);
+  expect(await fs.readFile(path.join(state, 'chatgpt-projects.json'), 'utf8')).toBe(original);
+  await noteChatgptProjects([{ id: id('b'), name: 'Current workspace' }]);
+  const backups = (await fs.readdir(state)).filter(name => /^chatgpt-projects\.recovery-.*\.json$/.test(name));
+  expect(backups).toHaveLength(1);
+  expect(await fs.readFile(path.join(state, backups[0]!), 'utf8')).toBe(original);
+  expect(await chatgptProjectChoices()).toEqual([{ id: id('b'), name: 'Current workspace', linkedTo: null }]);
+  expect(await readDurable(CHATGPT_PROJECT_CATALOG)).toMatchObject({ version: 1, current: '', projects: [{ id: id('b') }] });
+  await noteChatgptProjects([{ id: id('a'), name: 'Now confirmed' }]);
+  expect((await fs.readdir(state)).filter(name => name.includes('.recovery-'))).toHaveLength(1);
+});
+
+it('refuses catalog replacement when the legacy archive cannot be written', async () => {
+  const original = [{ id: id('a'), name: 'Old mirror', order: 0, observedAt: 1 }];
+  await writeDurableNow(CHATGPT_PROJECT_CATALOG, original);
+  const copy = vi.spyOn(fs, 'copyFile').mockRejectedValueOnce(new Error('archive unavailable'));
+  try {
+    await expect(noteChatgptProjects([{ id: id('b'), name: 'Current' }])).rejects.toThrow('archive unavailable');
+    expect(await readDurable(CHATGPT_PROJECT_CATALOG)).toEqual(original);
+  } finally { copy.mockRestore(); }
+});
+
 it('keeps the Projects ChatGPT lists, in its order, with clean names and nothing invalid', async () => {
   expect(await chatgptProjectChoices()).toEqual([]);
   expect(await noteChatgptProjects([

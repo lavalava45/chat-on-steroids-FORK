@@ -13,6 +13,8 @@
 
 import { BROWSER_PICKUP_ATTEMPT_LIMIT } from '../src/shared/recovery.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { recordLoopMcpProof } from './goal-mcp-proof.js';
 import * as prompts from '../src/shared/goal.js';
 
@@ -1075,6 +1077,117 @@ describe('the reply', () => {
     const view = await settled('c-done');
     expect(view.stage).toBe('no-reply');
     expect(view.reply).toBe('');
+  });
+
+  it('records verified Goal STOP as a durable, restart-safe queue release but not a generic no-reply', async () => {
+    const conversationId = 'c-goal-completion-ledger', turnId = 'g-verified-complete';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({
+      conversationId, sessionId, replyId: 'final-goal-1', turnId,
+      eventSeq: 1, blocked: false
+    });
+    const admittedAt = Date.now() - 1;
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(false);
+    globalThis.fetch = (async () => stream([delta('NO_REPLY'), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    expect((await settled(conversationId)).stage).toBe('no-reply');
+    for (let tries = 0; tries < 100 && !goal.goalCompletedAfter(conversationId, admittedAt); tries++)
+      await new Promise(resolve => setTimeout(resolve, 5));
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(true);
+    const snapshot = goal.snapshotGoalReplies();
+    goal.restoreGoalReplies(snapshot);
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(true);
+    expect(goal.goalCompletedAfter(conversationId, Date.now() + 30_000)).toBe(false);
+  });
+
+  it('does not discharge the owed reply when the STOP receipt cannot be written', async () => {
+    const conversationId = 'c-goal-stop-disk-failure', turnId = 'g-disk-failure';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-disk', turnId, eventSeq: 1, blocked: false });
+    const rename = fs.rename.bind(fs);
+    const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) === 'goal-replies.json') throw new Error('disk failure');
+      return rename(from, to);
+    });
+    try {
+      globalThis.fetch = (async () => stream([delta('NO_REPLY'), 'data: [DONE]\n'])) as never;
+      goal.startGoalDraft({ sessionId, conversationId, turnId });
+      expect((await settled(conversationId)).stage).toBe('failed');
+      expect(goal.snapshotGoalReplies().replies.find(row => row.conversationId === conversationId)).toMatchObject({ state: 'pending' });
+      expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    } finally { fault.mockRestore(); }
+  });
+
+  it('invalidates a durable STOP when the objective changes and changes back', async () => {
+    const conversationId = 'c-goal-revision', turnId = 'g-revision';
+    const sessionId = await seed(conversationId);
+    await goal.setGoalObjectiveNow(conversationId, 'First objective');
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-revision', turnId, eventSeq: 1, blocked: false });
+    const admittedAt = Date.now() - 1;
+    globalThis.fetch = (async () => stream([delta('NO_REPLY'), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    expect((await settled(conversationId)).stage).toBe('no-reply');
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(true);
+    await goal.setGoalObjectiveNow(conversationId, 'Other objective');
+    await goal.setGoalObjectiveNow(conversationId, 'First objective');
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(false);
+  });
+
+  it('E.26: a completed Painter final cannot silently discharge an exactly attributed unfinished Guard turn', async () => {
+    const id = 'c-paint-e26-unresolved', turnId = 'g-paint-e26';
+    const sessionId = await seed(id);
+    await appendEvent(sessionId, {
+      time: 1200, source: 'mcp', kind: 'tool_call', turnId,
+      call: {
+        callId: 'e26-guard', tool: 'photoshop_guard_cycle_auto', requestId: 'request-paint-e26',
+        conversationId: id, attribution: 'request_id', attributionMethod: 'request_id',
+        args: { text: '{}', chars: 2, truncated: false },
+        result: { text: '{"next_state":"continue_required","next_required_action":"correct form"}', chars: 72, truncated: false },
+        outcome: 'ok', durationMs: 2, summary: { kind: 'other', title: 'Guard continued', tone: 'neutral' }
+      }
+    });
+    await appendEvent(sessionId, {
+      time: 1300, source: 'extension', kind: 'assistant_message', turnId, messageId: 'e26-finished-painter',
+      final: true, message: { text: 'Saved the PSD; all done for now.', chars: 32, truncated: false }
+    });
+    const requests: unknown[] = [];
+    let calls = 0;
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      calls += 1;
+      return calls === 1 ? decision('stop') : decision('continue', 'Correct the disconnected silhouette on its existing owner; inspect the exact pixels, preserve history and repeat the Critic review.');
+    });
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId });
+    const view = await settled(id);
+    expect(view.stage).toBe('ready');
+    expect(view.reply).toContain('Correct the disconnected silhouette');
+    expect(calls).toBe(2);
+    expect(JSON.stringify(requests)).toContain('Verified local PaintPilot Guard evidence');
+    expect(JSON.stringify(requests)).not.toContain('request-paint-e26');
+    expect(JSON.stringify(requests)).not.toContain('next_required_action');
+  });
+
+  it('E.26: repeated unsupported Goal STOP on unfinished Guard becomes an explicit blocker, never goal-met', async () => {
+    const id = 'c-paint-e26-fail', turnId = 'g-paint-e26-fail';
+    const sessionId = await seed(id);
+    await appendEvent(sessionId, {
+      time: 1200, source: 'mcp', kind: 'tool_call', turnId,
+      call: {
+        callId: 'e26-guard-fail', tool: 'photoshop_guard_cycle_auto', requestId: 'request-paint-e26-fail',
+        conversationId: id, attribution: 'request_id', attributionMethod: 'request_id',
+        args: { text: '{}', chars: 2, truncated: false },
+        result: { text: '{"next_state":"continue_required"}', chars: 34, truncated: false },
+        outcome: 'ok', durationMs: 2, summary: { kind: 'other', title: 'Guard continued', tone: 'neutral' }
+      }
+    });
+    globalThis.fetch = vi.fn(async () => decision('stop'));
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId });
+    const view = await settled(id);
+    expect(view.stage).toBe('failed');
+    expect(view.error).toBe('painting_guard_unresolved_no_action');
+    expect(view.retryable).toBe(false);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(goal.goalOutcomeFor(id)).toBeNull();
   });
 
   // #2286: the run is over when the helper says the goal is met, so the app can let go of the session's browser tabs.

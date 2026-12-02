@@ -14,6 +14,31 @@ vi.mock('../src/main/config.js', async importOriginal => {
 });
 
 describe('browser-backed ChatGPT commands', () => {
+  it('suppresses Chrome debugger infobar only on explicitly opted-in cold launches, keeping renderer flags', async () => {
+    const chrome = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+    const launch = vi.fn(async () => ({ pid: 1 }));
+    const args = { browser: 'chrome' as const, platform: 'win32' as const,
+      env: { ProgramFiles: 'C:\\Program Files' }, usable: (file: string) => file === chrome, launch };
+    await openInPreferredBrowser('https://chatgpt.com/', { ...args, silentDebugger: false });
+    expect(launch).toHaveBeenLastCalledWith(chrome,
+      ['--disable-renderer-backgrounding', '--disable-background-timer-throttling', 'https://chatgpt.com/'], path.win32.dirname(chrome));
+    await openInPreferredBrowser('https://chatgpt.com/', { ...args, silentDebugger: true });
+    expect(launch).toHaveBeenLastCalledWith(chrome,
+      ['--silent-debugger-extension-api', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', 'https://chatgpt.com/'], path.win32.dirname(chrome));
+    await openBrowserSignIn('chrome', { ...args, silentDebugger: true });
+    expect(launch).toHaveBeenLastCalledWith(chrome,
+      ['--silent-debugger-extension-api', '--new-window', '--window-size=520,760', 'https://chatgpt.com/auth/login'], path.win32.dirname(chrome));
+    await openBrowserSignIn('chrome', { ...args, silentDebugger: false });
+    expect(launch).toHaveBeenLastCalledWith(chrome,
+      ['--new-window', '--window-size=520,760', 'https://chatgpt.com/auth/login'], path.win32.dirname(chrome));
+  });
+  it.each(['edge', 'brave', 'firefox'] as const)('never adds Chrome silence flag to %s', async browser => {
+    const pathArg = preferredBrowserCandidates('win32', { ProgramFiles: 'C:\\Program Files' }, undefined, browser)[0]!;
+    const launch = vi.fn(async () => ({ pid: 1 }));
+    await openInPreferredBrowser('https://chatgpt.com/', { browser, platform: 'win32',
+      env: { ProgramFiles: 'C:\\Program Files' }, usable: candidate => candidate === pathArg, launch, silentDebugger: true });
+    expect(JSON.stringify(launch.mock.calls)).not.toContain('silent-debugger-extension-api');
+  });
   it.each(['chrome', 'edge', 'brave'] as const)('opens sign-in in the selected %s family with its normal profile', async browser => {
     const env = { ProgramFiles: 'C:\\Program Files' };
     const executable = preferredBrowserCandidates('win32', env, undefined, browser)[0]!;

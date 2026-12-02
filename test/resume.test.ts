@@ -35,7 +35,7 @@ vi.mock('electron', () => ({
 
 const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { initSecretsPath, setSecret } = await import('../src/main/secrets.js');
-const { bridgePort, pendingCommands, resetBridgeForTests, resumeJobFor, setBrowserOpener, startBridge, stopBridge } =
+const { bridgePort, pendingCommands, resetBridgeForTests, resumeJobFor, setBrowserOpener, setBrowserPairingApprover, startBridge, stopBridge } =
   await import('../src/main/bridge.js');
 const durable = await import('../src/main/durable.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableSoon } = durable;
@@ -167,6 +167,9 @@ afterAll(async () => {
 
 beforeEach(async () => {
   resetBridgeForTests();
+  // These handoff cases assume an already-approved extension. A local COS
+  // security patch requires a trusted desktop approver for initial pairing.
+  setBrowserPairingApprover(async () => true);
   resetRecorderForTests();
   resetSessionStoreForTests();
   // Each case models one independent app history. Reusing CHAT_A/CHAT_B while retaining
@@ -478,9 +481,10 @@ describe('one press, one transaction', () => {
     expect(one.body.handoffId).toBe(two.body.handoffId);
     expect(three.body.handoffId).toBe(one.body.handoffId);
     expect((await sessionHandoffCount(sessionId)) - before).toBe(1);
-    // And one replacement chat, not three.
+    // Exactly one pending successor, not three. The bridge offers its opening
+    // to the source browser first; an OS-level open is only a bounded fallback.
     expect(pendingCommands()).toHaveLength(1);
-    expect(opened).toHaveLength(1);
+    expect(opened).toHaveLength(0);
   });
 
   it('reports a rejected handoff WAL write as retryable while the continuation still awaits its brief', async () => {

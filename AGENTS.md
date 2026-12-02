@@ -1314,6 +1314,15 @@ chats receive no project file. Missing AGENTS is fine; an unsafe/unreadable/bina
 preparation visibly. Full prompt budgeting and
 hidden framing are described in §6.
 
+The FORK's Read + Plugins restriction belongs only to local COS projects (`projects.ts`,
+`permissionMode`, admission in `mcp/kernel.ts`). Native ChatGPT Project membership does not
+add a second permissions gate. The former sidebar mirror, snapshot protocol and its policies
+are retired. Only `chatgpt-project-catalog.ts` owns durable `chatgpt-projects`; its author
+workspace-aware format is preserved. A legacy mirror array is never offered without fresh
+workspace evidence; its bytes are archived by `recoverDurable` before the first replacement.
+Existing session metadata and the retired chat catalog are left on disk, without being used
+for routing, grouping or permissions. Browser Queue and other FORK policies remain active.
+
 ### Projects on a server (SSH, #1469)
 
 A `Root` and a `LocalProject` may carry `remote: RemoteFolder` (`src/shared/types.ts`): `host` as
@@ -1863,22 +1872,24 @@ Browser Send puts a Chat On Steroids Core app mention in front of the text, beca
 (Plus in Chat mode, #861) attach the app to a message only when the message mentions it.
 `ui.mentionCore` (Settings › General, default on, delivered to the page with the activity reply) can
 leave the mention off the user's own prompts, which on other accounts start plain questions with a
-probe tool call (#952). Workers, Continue recovery, Goal and Loop always keep Core,
-because they need the app to answer. A Goal helper decision (`purpose: 'decision'`)
-never gets an app mention. A fresh-turn continue (`purpose: 'rotation'`, #1402)
-also keeps Core.
+probe tool call (#952). In this fork, workers, Continue/recovery, Finish owner,
+Goal, Loop and fresh-turn rotation **always keep Core**, even if the ordinary
+Core preference is off or an individual request supplies `coreMention: false`.
+A Goal helper decision (`purpose: 'decision'`) never gets an app mention.
 An independent default-off `ui.mentionPlugins` preference selects **Plugins instead of Core**
-for ordinary user-authored prompts COS sends; Goal/Loop and fresh-turn continues follow the
-Core mention as before, workers and recovery always select Core, and decision helpers still
-select neither. The Plugins token comes only from this page's provider system hints and
-must name exactly one of this installation's proven Plugins app IDs (`connectorApps`), so a
-provider rename keeps working and a same-named different ID cannot replace it. Before any
-Plugins ID is proven, the existing exact-name match (including the optional computer suffix)
-remains available, but only after the app has supplied this installation's connector names.
-Missing, duplicate or foreign IDs
-produce no Plugins token, never a guessed or other-computer attachment; the prompt then
-keeps the Core mention (when that is on), so an account that attaches apps only on mention
-(#861) never loses its tools to a missing Plugins app. App-managed
+only for ordinary COS-managed messages; it never overrides Goal/Loop, workers,
+recovery, Finish owners or fresh-turn rotation. Picture requests from ordinary
+messages may suppress app mentions. Decision helpers still select neither app.
+The Plugins identity must belong to this installation's proved Plugins surface
+(`connectorApps`) when one is known. Matching a unique proven App ID survives
+provider renames and works before configured names arrive; same-named foreign IDs
+never replace it. Before the first proven
+ID, an unambiguous exact configured Plugins name (including the computer suffix)
+may match the provider's app list. When the page never loads system hints, a
+unique already-proven Plugins ID under the configured name may be used only if
+there is no complete contradictory app list. Missing, duplicate or foreign IDs
+produce no invented Plugins token; ordinary managed prompts keep Core if enabled.
+App-managed
 picture requests still suppress mentions; directly typed ChatGPT messages are untouched.
 The provider can withhold or cache tool declarations even with an authentic mention;
 this is not a repair of stale tool catalogs or ChatGPT-side exposure decisions.
@@ -1959,6 +1970,11 @@ attachments, not part of a combined companion claim, the last 24 h, at most 5, n
 claimed message itself). The page re-reads it after model selection, where ChatGPT may restore it. The page compares with whitespace removed, also
 Markdown-unescaped, and replaces that text as a whole; edited or unlisted text stays the person's
 draft (#1922: a rotation continue left in the box refused every later message).
+If a fresh-turn rotation cannot confirm its native Send receipt, it may withdraw only its exact
+untouched text in the same chat, even after one React composer remount. A trusted edit in a
+replacement form, changed text, attachment, navigation or ambiguous Send preserves the draft;
+cleanup never authorizes replay. `captureComposerDraft` observes trusted edits on the replacement
+form as well as the original editor.
 Browser repairs recognise one more leftover in an occupied composer (#2074): each repair offer
 carries `ownSent` (`ownSentResidue`: the app's own automatic sends in that chat that ChatGPT
 received, `automaticSendKind` with a `messageId`, as `{ text, messageId }`; no images, attachments or
@@ -3996,6 +4012,16 @@ A responsive page flushes native progress and Stop before the main claim, then r
 captured work/question/document after the claim. An explicit veto or navigation prevents the
 browser action. An unresponsive page supplies no new proof; the original main-process grant
 still requires independent validation. These checks use existing RPC and repair owners.
+The page's tool guard distinguishes the app-wide `pendingTools` count from `pendingOwnTools`, the
+subset whose exact owner is this chat; both are returned even when `/activity` has no live recorder
+attachment. `/status` hands out `recoveryToolHold`, and `/repairs/claim` recomputes it immediately
+before action. Exact-owner calls and approval cards remain unbounded vetoes. Calls with unknown
+ownership get one three-minute clock (`UNKNOWN_CALL_HOLD_MS`) shared with the silence grant: the
+first silence sweep or pre-action authorization check starts it, an unattributed incident keeps
+its original start time, and repeated claims never reset it. The total `pendingTools` count still
+serves compaction's machine-settle barrier. A newer Extension uses the bridge's bounded boolean
+and exact count; if an older Bridge omits those fields, it conservatively falls back to total
+`pendingTools` rather than assuming no call is running.
 A veto names its reason (`why`: page-changed, stop-requested, tool-running, sending, page-busy,
 compaction, draft, changed). The extension reports it with `/status?repairHeld=<token>&why=`, which
 hands nothing out and changes no repair; the app logs each token and reason once (#820).
@@ -4809,7 +4835,10 @@ policy derives from the configured master/default and objective. Deliberate On r
 latest eligible stable reply with a new acceptance identity; Off retires that obligation and
 its pending attempt. Objective text survives Off/completion for later reuse. Repeated On → Off
 → On → Off must operate on current durable authority, not an old callback's enabled snapshot.
-Master Off clears ordinary chat overrides while keeping internal helper-role records.
+Master Off clears ordinary chat overrides while keeping internal helper-role records. A staged
+named objective save is instead left explicitly Off with a durable revoked-token marker
+so repeated master stops cannot erase its fence and arm partially stored text by inheritance.
+A plain mode switch cannot lift this fence; retry the named objective save explicitly.
 
 **Durable control publication.** `setGoalSwitchNow` and `setGoalObjectiveNow` use
 `saveGoalControl`: serialize the save, stage its snapshot outside the accepted maps, and
@@ -4820,6 +4849,16 @@ Failed or superseded saves repair disk from the current accepted projection rath
 rolling memory back over newer changes. `test/goal-control-race.test.ts` covers delayed and
 rejected renames, supersession, movement, rebasing and corrective-write failures. This is the
 per-ledger publication boundary; master/config/secret changes remain separate ledgers (§21).
+
+Named saves stage Off with a `pendingObjective` token; only durable objective and reply acceptance permit On.
+Master Off, restart, resume or malformed markers retain a revoked (`null`) Off fence; only named retry removes it.
+Master Off waits for durable repair; other settings steps continue on error. Stale switch receipts have no side effects.
+At 400 rows evict only safe ordinary preferences after durable acceptance; protect helpers, fences and Off with objectives.
+Rejected admissions retain Off fences above 400; refuse new saves without safe eviction, allow existing retries while Off. No cross-file rollback.
+For normal Compact & Resume and resume-shadow repair, move interrupted text only behind a durable destination Off fence.
+Failed writes preserve source text; a newer destination objective wins, with source Off and a durable `resumeRetainedFor` disposition.
+Normal committed lineage may retire an empty moved source fence; historical shadow sources retain it.
+The browser applies a named-save reply and releases its busy guard only within the owning visit.
 
 Deliberate On files/rearms an obligation **only when the chat is idle**: a proven eligible final
 or an exhausted model-specific silence/failure window with no current work. Generating chats,

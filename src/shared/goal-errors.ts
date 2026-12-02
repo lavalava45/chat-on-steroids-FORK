@@ -23,6 +23,8 @@ const explanations: Readonly<Record<string, string>> = {
   goal_final_not_confirmed: 'The app has not confirmed a final answer eligible for automatic continuation. Check the source chat for ongoing work or an error.',
   astra_finish_only: 'This chat continues through the finish tool. A final browser answer does not trigger another message with the current setting.',
   goal_disabled: 'Goal/Loop is off for this chat. Turn it on to allow continuation.',
+  painting_guard_unresolved_no_action: 'PaintPilot Guard still reports unfinished or blocked artwork, but the continuation helper could not produce a safe next action. Automatic retries are paused to avoid repeating ineffective painting or uncertain Photoshop operations. Inspect the latest Guard blocker and restart Goal deliberately when a concrete correction is available.',
+  goal_completion_evidence_unresolved: 'A trusted tool still reports unfinished or uncertain work, but the Goal helper could not produce a safe continuation. Automatic retries are paused. Review the blocker before resuming.',
   goal_worker_chat: 'Workers cannot run their own Goal/Loop. Enable continuation in the parent chat instead.',
   conversation_superseded: 'This chat was replaced by Compact & Resume. Continue in its successor chat.',
   chat_blocked: 'This chat is blocked in the app. Unblock it there before enabling continuation.',

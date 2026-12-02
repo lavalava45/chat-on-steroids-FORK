@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "이 대화는 Chat On Steroids 앱에서 차단되었습니다. 도구 호출이 거부되고 Goal, Loop, 자동 압축이 꺼집니다. 해제하려면 앱 사이드바에서 이 대화의 ⋯ 메뉴를 열고 ‘차단 해제’를 선택하세요."
   },
+  "content_manual_plugins_button": {
+    "message": "이 채팅의 수동 메시지에 Plugins 사용"
+  },
+  "content_manual_plugins_off": {
+    "message": "이 채팅의 수동 메시지에 Plugins를 켭니다. 앱 토큰이 초안에 표시되며 메시지는 전송되지 않습니다."
+  },
+  "content_manual_plugins_on": {
+    "message": "이 채팅에서 Plugins가 켜졌습니다. 새 수동 초안에 앱 토큰이 표시됩니다. 클릭하면 끌 수 있으며 이미 삽입된 토큰은 직접 삭제할 수 있습니다."
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "이 컴퓨터의 Plugins 앱이 ChatGPT에서 확인되지 않았습니다. @ 메뉴에서 선택하거나 앱 목록이 로드될 때까지 기다리세요."
+  },
   "content_chat_still_opening": {
     "message": "이 대화가 아직 열리는 중입니다 — 다시 시도하세요"
   },

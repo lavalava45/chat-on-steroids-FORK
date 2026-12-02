@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "Bu sohbet Chat On Steroids uygulamasında engellenmiş: araç çağrıları reddedilir; Hedef, Döngü ve otomatik sıkıştırma kapalıdır. Engeli kaldırmak için uygulamanın kenar çubuğunda bu sohbetin ⋯ menüsünü açın ve “Engeli kaldır”ı seçin."
   },
+  "content_manual_plugins_button": {
+    "message": "Bu sohbette elle gönderilen mesajlarda Plugins"
+  },
+  "content_manual_plugins_off": {
+    "message": "Bu sohbette elle yazılan mesajlar için Plugins’i açın. Uygulama belirteci taslakta görünür. Mesaj gönderilmez."
+  },
+  "content_manual_plugins_on": {
+    "message": "Bu sohbette Plugins açık. Yeni elle yazılan taslaklara görünür uygulama belirteci eklenir. Kapatmak için tıklayın; mevcut belirteci kendiniz kaldırabilirsiniz."
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "Bu bilgisayarın Plugins uygulaması ChatGPT tarafından doğrulanmadı. @ menüsünden seçin veya uygulama listesini bekleyin."
+  },
   "content_chat_still_opening": {
     "message": "bu sohbet hâlâ açılıyor — yeniden deneyin"
   },

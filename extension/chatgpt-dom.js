@@ -876,7 +876,15 @@ var CLF_DOM = (() => {
     let files = [];
     const events = ['input', 'change', 'keydown', 'pointerdown', 'paste', 'drop'];
     const changed = event => { if (event.isTrusted) touched = true; };
+    // React may replace the whole form, not just the editor. A trusted edit in
+    // that replacement must revoke the old lease before a withdrawal rebinds.
+    const replacementChanged = event => {
+      if (!event.isTrusted || !event.target?.nodeType) return;
+      const nextHost = composerBox() || composerActions()?.host;
+      if (nextHost && nextHost !== host && nextHost.contains(event.target)) touched = true;
+    };
     for (const name of events) host?.addEventListener(name, changed, true);
+    for (const name of events) document.addEventListener(name, replacementChanged, true);
     const same = () => !touched && stillCurrent() && composer() === box && box?.isConnected && compact(editorText(box)) === insertedText;
     const ownsAttachments = () => {
       if (!same() || !host) return false;
@@ -943,7 +951,10 @@ var CLF_DOM = (() => {
         if (touched || current !== box || !box?.isConnected || compact(editorText(box)) !== insertedText || hasComposerAttachments()) return false;
         return clearPromptExact(value);
       },
-      dispose() { for (const name of events) host?.removeEventListener(name, changed, true); }
+      dispose() {
+        for (const name of events) host?.removeEventListener(name, changed, true);
+        for (const name of events) document.removeEventListener(name, replacementChanged, true);
+      }
     };
   }
 
@@ -2728,7 +2739,8 @@ var CLF_DOM = (() => {
   }
 
   /**
-   * Mentions the Core app at the end of an app-owned prompt, right before Send (#861).
+   * Mentions an app at the end of an app-owned prompt right before Send (#861),
+   * or at the beginning of a person's manual draft while preserving their caret.
    *
    * On some accounts ChatGPT attaches a connector to a message only when the message mentions
    * it, so a worker or Loop prompt arrived with no CoS tools at all. The editor turns this
@@ -2737,7 +2749,7 @@ var CLF_DOM = (() => {
    * exactly what was approved (send it unchanged), or false when the prompt could not be
    * restored (do not send).
    */
-  function addAppMention(box, mention) {
+  function addAppMention(box, mention, atStart = false) {
     // Not safe(): it maps null, which means "send unchanged" here, to its fallback.
     try {
       const path = typeof mention?.path === 'string' && /^app:\/\/asdk_app_[A-Za-z0-9_-]{1,160}$/.test(mention.path) ? mention.path : null;
@@ -2757,14 +2769,37 @@ var CLF_DOM = (() => {
       // difference alone must never stop a prompt that was already approved.
       const expected = plain();
       const before = new Set(box.querySelectorAll('[app-mention-path]'));
-      box.focus();
       const selection = document.getSelection();
+      const originalCaret = atStart && document.activeElement === box && selection?.rangeCount &&
+        box.contains(selection.getRangeAt(0).commonAncestorContainer)
+        ? selection.getRangeAt(0).cloneRange() : null;
+      box.focus();
       if (!selection || document.activeElement !== box) return null;
-      selection.selectAllChildren(box);
-      selection.collapseToEnd();
-      if (!document.execCommand('insertHTML', false, ` ${token.outerHTML}`)) return plain() === expected ? null : false;
+      // Rich-text composers put authored words in <p> nodes. Keep the chip in
+      // that same first paragraph; a loose span before <p> can be normalized
+      // away by the provider editor on its next repaint.
+      if (atStart) selection.selectAllChildren(box.firstElementChild?.localName === 'p' ? box.firstElementChild : box);
+      else selection.selectAllChildren(box);
+      if (atStart) selection.collapseToStart();
+      else selection.collapseToEnd();
+      if (!document.execCommand('insertHTML', false, atStart ? `${token.outerHTML} ` : ` ${token.outerHTML}`))
+        return plain() === expected ? null : false;
       const added = [...box.querySelectorAll('[app-mention-path]')].find(node => !before.has(node) && node.getAttribute('app-mention-path') === path);
-      if (added && plain() === expected) return added;
+      if (added && plain() === expected) {
+        if (atStart) {
+          // Native insertion moves the selection beside the chip. Return it to the
+          // user's original typed character, not between the chip and the word.
+          // The editor may replace text nodes while normalizing the chip.
+          if (originalCaret && box.contains(originalCaret.startContainer) && box.contains(originalCaret.endContainer)) {
+            selection.removeAllRanges();
+            selection.addRange(originalCaret);
+          } else {
+            selection.selectAllChildren(box);
+            selection.collapseToEnd();
+          }
+        }
+        return added;
+      }
       // The editor kept the markup as text, or changed the prompt: take the edit back and send
       // the prompt as it was. Only a prompt that cannot be restored is not sent.
       document.execCommand('undo', false);
@@ -2774,6 +2809,19 @@ var CLF_DOM = (() => {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * User-visible draft action, never Send. Reuses the exact native mention
+   * transaction employed by COS-owned sends, but refuses to override an
+   * existing app token (including one the user selected from ChatGPT's menu).
+   */
+  function mentionInManualDraft(mention) {
+    const box = composer();
+    if (!box?.isConnected || !composerVisible() || !composerWritable() ||
+        generating() || stopButton()) return false;
+    if (box.querySelector(APP_MENTION_CHIP)) return false;
+    return Boolean(addAppMention(box, mention, true));
   }
 
   /** Runs `run` on a later task. A message is not throttled like a timer in a background tab. */
@@ -4589,6 +4637,7 @@ var CLF_DOM = (() => {
     dismissAnnouncements,
     accessNoticeSince,
     composer,
+    mentionInManualDraft,
     composerSubmitReady,
     clearRevivalResidue,
     clearResumeResidue,

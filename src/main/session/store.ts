@@ -1314,7 +1314,11 @@ function applyToSummary(summary: SessionSummary, event: SessionEvent, identity: 
       finish.decisionSeq = Math.max(finish.decisionSeq, event.finishControl.workSeq!);
     }
     if (event.finishControl) finish.conversationId = event.finishControl.conversationId;
-    if (event.finishControl?.state === 'released') finish.released = true;
+    if (event.finishControl?.state === 'released') {
+      finish.released = true;
+      if (event.finishControl.goalCompletionRevision && /^[a-f0-9]{64}$/.test(event.finishControl.goalCompletionRevision))
+        finish.goalCompletion = { at: event.time, revision: event.finishControl.goalCompletionRevision };
+    }
   }
   noteFinishWork(summary, event);
   if (event.kind === 'turn_end' && (!event.turnId || summary.activeTurnId === event.turnId)) summary.activeTurnId = null;
@@ -1432,6 +1436,11 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
           ...(denied.length ? { retiredImageAssetIds: mergedRetiredAssetIds(event.retiredImageAssetIds, denied) } : {})
         };
       }
+      if (admitted.kind === 'progress' && admitted.finishControl?.goalCompletionRevision &&
+          (admitted.finishControl.state !== 'released' || admitted.source !== 'app' ||
+            entry.summary.conversationId !== admitted.finishControl.conversationId ||
+            entry.summary.activeTurnId !== admitted.turnId || entry.summary.finishTurn?.turnId !== admitted.turnId ||
+            entry.summary.finishTurn?.released)) throw new Error('Goal finish authority changed before its durable release');
       const full = { ...admitted, seq: entry.nextSeq } as SessionEvent;
       const line = `${JSON.stringify(full)}\n`;
       if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
@@ -3064,6 +3073,10 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
         : null;
     const { [META_HISTORY_SEQ]: _historySeq, [META_CANONICAL_PROJECTION]: canonicalProjection, [META_TOKEN_ESTIMATE]: tokenEstimate, ...publicFields } = parsed;
     const publicSummary = publicFields as SessionSummary;
+    const stop = publicSummary.hostStopRequestedTurn;
+    if (stop !== undefined && (!stop || typeof stop.conversationId !== 'string' ||
+        typeof stop.turnId !== 'string' || stop.conversationId.length > 128 || stop.turnId.length > 128))
+      delete publicSummary.hostStopRequestedTurn;
     if (publicSummary.retiredChatAt !== undefined) {
       const retired = publicSummary.retiredChatAt;
       publicSummary.retiredChatAt = retired && typeof retired === 'object' && !Array.isArray(retired)
@@ -3763,6 +3776,24 @@ export async function getSession(id: string): Promise<SessionSummary | null> {
   assertSessionId(id);
   const summary = await readAuthoritativeSummary(id);
   return summary ? { ...summary } : null;
+}
+
+/** Persist native Stop intent before an ACK or timeout can retire its command.
+ * The stop belongs to one exact turn; new turns cannot inherit it.
+ */
+export async function markHostStopRequestedTurn(id: string, conversationId: string, turnId: string): Promise<boolean> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'host stop intent', async () => {
+    const current = entry.summary;
+    if (current.conversationId !== conversationId || current.activeTurnId !== turnId) return false;
+    if (current.hostStopRequestedTurn?.conversationId === conversationId &&
+        current.hostStopRequestedTurn.turnId === turnId) return true;
+    const staged: SessionSummary = { ...current, hostStopRequestedTurn: { conversationId, turnId } };
+    await writeSummary(staged, entry.historySeq);
+    entry.summary = staged;
+    publishCachedSummary(staged, false);
+    return true;
+  });
 }
 
 /** Positive absence check for session-owned work; unreadable metadata is never proof of deletion. */

@@ -441,6 +441,158 @@
   min-width: 0;
 }
 
+/* Authored follow-ups use the app's durable outbox, never ChatGPT's native Stop button. */
+.clf-queue-button, .clf-queue-mode {
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.clf-queue-mode {
+  max-width: 105px;
+  /* ChatGPT's dark theme can be different from the Windows theme. The platform
+     popup otherwise stays light while its unselected options inherit white text. */
+  color-scheme: dark;
+}
+[data-clf-theme='light'] .clf-queue-mode { color-scheme: light; }
+/* Preserve native select keyboard/change semantics, while owning the popup's
+   surface rather than leaving its palette to the operating-system theme. */
+.clf-queue-mode, .clf-queue-mode::picker(select) { appearance: base-select; }
+.clf-queue-mode::picker(select) {
+  margin: 0;
+  padding: 4px;
+  min-width: anchor-size(width);
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  border: 1px solid var(--clf-app-line);
+  border-radius: 10px;
+  background: var(--clf-app-card);
+  color: var(--clf-app-ink);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
+}
+.clf-queue-mode option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--clf-app-card);
+  color: var(--clf-app-ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.clf-queue-mode option:is(:hover, :focus-visible) {
+  background: var(--clf-app-hover);
+  outline: none;
+}
+.clf-queue-mode option:checked {
+  background: color-mix(in srgb, var(--clf-app-accent) 16%, var(--clf-app-card));
+}
+.clf-queue-mode option::checkmark {
+  order: 1;
+  margin-inline-start: auto;
+  color: var(--clf-app-ink);
+}
+.clf-queue-button:disabled { opacity: 0.4; cursor: default; }
+.clf-queue-button:focus-visible, .clf-queue-mode:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.clf-queue-notice { font-size: 11px; max-width: 120px; line-height: 1.2; }
+.clf-queue-notice[hidden] { display: none; }
+
+/* The native ChatGPT Queue owns one real, live COS outbox; this floating panel
+   lives outside the composer so ChatGPT's clipped/animated toolbar cannot hide it. */
+.clf-queue-list-button {
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.clf-queue-list-button:disabled { opacity: 0.4; cursor: default; }
+.clf-queue-list-button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.clf-queue-panel {
+  position: fixed;
+  z-index: 2147483100;
+  max-height: min(52vh, 470px);
+  overflow: auto;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 14px;
+  box-shadow: 0 12px 42px rgba(0, 0, 0, .24);
+  background: var(--main-surface-primary, var(--surface-primary, Canvas));
+  color: var(--text-primary, CanvasText);
+  padding: 12px;
+  font: 13px/1.45 system-ui, sans-serif;
+  text-align: start;
+}
+.clf-queue-panel-header, .clf-queue-panel-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 7px;
+}
+.clf-queue-panel-header { margin-bottom: 9px; }
+.clf-queue-panel-actions { justify-content: flex-start; flex-wrap: wrap; margin-top: 8px; }
+.clf-queue-panel button {
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 7px;
+  padding: 4px 9px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.clf-queue-panel button:disabled { opacity: .4; cursor: default; }
+.clf-queue-panel button:focus-visible, .clf-queue-panel textarea:focus-visible {
+  outline: 2px solid currentColor; outline-offset: 2px;
+}
+.clf-queue-panel-item {
+  padding: 10px 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+}
+.clf-queue-panel-status { font-size: 11px; opacity: .72; margin-bottom: 5px; }
+.clf-queue-panel-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 110px; overflow: auto; }
+.clf-queue-panel textarea {
+  display: block; box-sizing: border-box; width: 100%; resize: vertical;
+  padding: 8px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 8px; background: transparent; color: inherit; font: inherit;
+}
+.clf-queue-panel-error { padding: 7px; color: #c94949; overflow-wrap: anywhere; }
+.clf-queue-panel-empty { margin: 10px 0; opacity: .7; }
+
+/* User-owned, per-chat Plugins draft preparation. It never acts as Send. */
+.clf-manual-plugins {
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  padding: 3px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.clf-manual-plugins[aria-pressed='true'] {
+  background: color-mix(in srgb, currentColor 15%, transparent);
+  border-color: currentColor;
+}
+.clf-manual-plugins:disabled { opacity: 0.4; cursor: default; }
+.clf-manual-plugins:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.clf-manual-plugins[hidden] { display: none; }
+
 /*
  * The hover text, built to ChatGPT's own measurements.
  *

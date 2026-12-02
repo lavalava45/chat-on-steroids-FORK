@@ -15,7 +15,7 @@ const source = z.object({
   command: z.string().max(4096).optional(), args: z.array(z.string().max(4096)).max(128).optional(),
   url: z.string().max(4096).optional(), path: z.string().max(4096).optional(), auth: z.literal('oauth').optional()
 }).strict();
-const patch = z.object({ source: source.optional(), name: z.string().min(1).max(100).optional(), config: values.optional(), credentials: values.optional(), longestCallSeconds: z.number().int().min(1).max(MAX_PLUGIN_LONGEST_CALL_SECONDS).optional() }).strict();
+const patch = z.object({ source: source.optional(), name: z.string().min(1).max(100).optional(), config: values.optional(), credentials: values.optional(), longestCallSeconds: z.number().int().min(1).max(MAX_PLUGIN_LONGEST_CALL_SECONDS).optional(), sessionScope: z.enum(['shared', 'conversation']).optional() }).strict();
 const install = patch.extend({ catalogId: z.string().max(80).optional() });
 const identity = z.object({ id: z.string().min(1).max(80) });
 type Register = <T>(channel: string, fn: (payload: unknown) => Promise<T>) => void;
@@ -31,6 +31,13 @@ export function registerPluginIpc(
     if (error) throw new Error('Could not open the bundled Third-party Notices file.');
   });
   handle('plugins:snapshot', async () => pluginManager.snapshot());
+  handle('plugins:publicationLimits', async payload => {
+    const limits = z.object({
+      maxTools: z.number().int().min(1).max(2048),
+      schemaBytes: z.number().int().min(4096).max(8 * 1024 * 1024),
+    }).strict().parse(payload);
+    return pluginManager.configurePublicationLimits(limits);
+  });
   handle('plugins:install', async payload => { await pluginManager.install(install.parse(payload)); return pluginManager.snapshot(); });
   handle('plugins:configure', async payload => {
     const input = identity.extend({ patch }).strict().parse(payload);

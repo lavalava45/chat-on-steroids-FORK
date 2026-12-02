@@ -10,7 +10,7 @@
  * The workspace is kept as a short hash of ChatGPT's account id, never the id itself.
  */
 import { createHash } from 'node:crypto';
-import { readDurable, writeDurableNow } from './durable.js';
+import { readDurable, recoverDurable, writeDurableNow } from './durable.js';
 import { logWarn } from './logger.js';
 import { listProjects } from './projects.js';
 import { CHATGPT_PROJECT_ID, type ChatgptProjectChoice } from '../shared/projects.js';
@@ -24,7 +24,7 @@ const REFRESH_MS = 24 * 3_600_000;
 
 /** `space`: the workspace's hash, or '' for none (a personal account sets no workspace). */
 interface Entry { id: string; name: string; seenAt: number; space: string }
-interface Catalog { current: string; entries: Entry[] }
+interface Catalog { current: string; entries: Entry[]; legacyMirror?: boolean }
 
 let writes: Promise<unknown> = Promise.resolve();
 
@@ -57,7 +57,16 @@ async function readCatalog(forWrite = false): Promise<Catalog> {
     if (!name || typeof entry.seenAt !== 'number' || !Number.isFinite(entry.seenAt)) continue;
     entries.push({ id: entry.id, name, seenAt: entry.seenAt, space: typeof entry.space === 'string' && /^[0-9a-f]{16}$/.test(entry.space) ? entry.space : '' });
   }
-  return { current, entries: entries.slice(0, MAX_PROJECTS) };
+  // The retired FORK mirror used this same key for an array. It carried no workspace
+  // proof, so don't offer those rows as current-account Projects. Preserve the original
+  // bytes before a fresh author catalog replaces it; no mirror policy is imported.
+  return { current, entries: entries.slice(0, MAX_PROJECTS), legacyMirror: Array.isArray(raw) };
+}
+
+async function saveCatalog(previous: Catalog, current: string, entries: Entry[]): Promise<void> {
+  const next = { version: 1, current, projects: entries };
+  if (previous.legacyMirror) await recoverDurable(CHATGPT_PROJECT_CATALOG, next);
+  else await writeDurableNow(CHATGPT_PROJECT_CATALOG, next);
 }
 
 function cleanName(value: unknown): string {
@@ -85,7 +94,7 @@ export function noteChatgptProjects(reported: ReadonlyArray<{ id: unknown; name:
     const previous = await readCatalog(true);
     if (!seen.length) {
       if (previous.current === space) return false;
-      await writeDurableNow(CHATGPT_PROJECT_CATALOG, { version: 1, current: space, projects: previous.entries });
+      await saveCatalog(previous, space, previous.entries);
       return true;
     }
     const next = [...seen, ...previous.entries.filter(entry => !seen.some(other => other.id === entry.id))].slice(0, MAX_PROJECTS);
@@ -93,7 +102,7 @@ export function noteChatgptProjects(reported: ReadonlyArray<{ id: unknown; name:
     const changed = shape({ current: space, entries: next }) !== shape(previous);
     const stale = seen.some(entry => (previous.entries.find(other => other.id === entry.id)?.seenAt ?? 0) < now - REFRESH_MS);
     if (!changed && !stale) return false;
-    await writeDurableNow(CHATGPT_PROJECT_CATALOG, { version: 1, current: space, projects: next });
+    await saveCatalog(previous, space, next);
     return changed;
   });
   writes = operation.catch(() => undefined);

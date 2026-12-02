@@ -13,6 +13,7 @@ export type PluginSource = {
 };
 export const DEFAULT_PLUGIN_LONGEST_CALL_SECONDS = 120;
 export const MAX_PLUGIN_LONGEST_CALL_SECONDS = 1800;
+export interface PluginPublicationLimits { maxTools: number; schemaBytes: number }
 export interface PluginConfigPatch {
   config?: Record<string, string>;
   credentials?: Record<string, string>;
@@ -20,6 +21,9 @@ export interface PluginConfigPatch {
   name?: string;
   /** Per-installation overall MCP tool call limit, not a server environment variable. */
   longestCallSeconds?: number;
+  /** Optional conservative ownership for stateful servers. A live session may
+   * only be called from the same proven ChatGPT conversation until Restart. */
+  sessionScope?: 'shared' | 'conversation';
 }
 export interface PluginInstallRequest extends PluginConfigPatch {
   catalogId?: string;
@@ -60,6 +64,7 @@ export interface PluginView {
   source: PluginSource;
   config: Record<string, string>;
   longestCallSeconds: number;
+  sessionScope?: 'shared' | 'conversation';
   credentialKeys: string[];
   fields?: PluginField[];
   version: string;
@@ -75,4 +80,5 @@ export interface PluginSnapshot {
   plugins: PluginView[];
   catalog: PluginCatalogEntry[];
   schemaRevision: number;
+  publicationLimits?: PluginPublicationLimits;
 }

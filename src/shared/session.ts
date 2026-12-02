@@ -534,7 +534,7 @@ export type SessionEvent =
    */
   | (BaseEvent & { kind: 'progress'; message: StoredText; progressId?: string; origin?: number;
       /** Set by foldProgress: when its newest update came; `time` stays when it began. */
-      updatedAt?: number; reason?: 'helper_stop_unverified'; finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number } })
+      updatedAt?: number; reason?: 'helper_stop_unverified'; finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number; goalCompletionRevision?: string } })
   /**
    * Visible ChatGPT-native tool activity that never passed through this MCP server.
    *
@@ -836,6 +836,8 @@ export interface SessionSummary {
   lastTurnOutcome: TurnOutcome | null;
   /** Durable open-turn projection. Undefined only on pre-1.8.8 metadata. */
   activeTurnId?: string | null;
+  /** Durable user Stop intent for an exact frontend turn, retained until superseded by a new Stop. */
+  hostStopRequestedTurn?: { conversationId: string; turnId: string };
   /** A pre-Send automatic handoff refusal lasts until a different turn or frontend. */
   autoCompactionRefusal?: { conversationId: string; turnId: string | null };
   /** Constant-size projection of app finish receipts for the most recently started turn. */
@@ -850,6 +852,7 @@ export interface SessionSummary {
     decisionSeq: number;
     decisionInputRevision: string | null;
     decisionAt?: number;
+    goalCompletion?: { at: number; revision: string };
   } | null;
   /** Agents seen in this session, prime first. Empty when no swarm ran. */
   agents: string[];

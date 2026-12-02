@@ -917,6 +917,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       defaultChatReasoning: ($<HTMLSelectElement>('defaultChatReasoning').value || undefined) as Config['ui']['defaultChatReasoning'],
       chatBrowser: $<HTMLSelectElement>('chatBrowser').value as ChatBrowser,
+      chromeSilentDebugger: $<HTMLInputElement>('chromeSilentDebugger').checked,
       cosBrowserMinimize: $<HTMLSelectElement>('cosBrowserMinimize').value === 'tray' ? 'tray' : 'taskbar',
       desktopAsk: ($<HTMLSelectElement>('desktopAsk').value || 'off') as NonNullable<Config['ui']['desktopAsk']>,
       desktopUnattributed: $<HTMLInputElement>('desktopUnattributed').checked,
@@ -1904,6 +1905,9 @@ function apply(next: AppState): void {
   );
   applyValue($<HTMLInputElement>('binaryPath'), config.tunnel.binaryPath, previousState?.config.tunnel.binaryPath);
   applyValue($<HTMLSelectElement>('chatBrowser'), config.ui.chatBrowser ?? 'chrome', previousState?.config.ui.chatBrowser ?? 'chrome');
+  applyChecked($<HTMLInputElement>('chromeSilentDebugger'), config.ui.chromeSilentDebugger === true, previousState?.config.ui.chromeSilentDebugger === true);
+  $('chromeSilentDebuggerRow').hidden = (config.ui.chatBrowser ?? 'chrome') !== 'chrome';
+  $('chromeSilentDebuggerLaunchRow').hidden = (config.ui.chatBrowser ?? 'chrome') !== 'chrome';
   applyValue($<HTMLSelectElement>('cosBrowserMinimize'), config.ui.cosBrowserMinimize ?? 'taskbar', previousState?.config.ui.cosBrowserMinimize ?? 'taskbar');
   applyValue($<HTMLSelectElement>('desktopAsk'), config.ui.desktopAsk ?? 'off', previousState?.config.ui.desktopAsk ?? 'off');
   applyChecked($<HTMLInputElement>('desktopUnattributed'), config.ui.desktopUnattributed === true, previousState?.config.ui.desktopUnattributed === true);
@@ -3152,6 +3156,11 @@ for (const id of [
 ]) {
   $(id).addEventListener('change', () => void save());
 }
+$('launchChromeWithSetting').addEventListener('click', async () => {
+  // Don't launch against an unsaved checkbox state; never forcibly close the person's browser.
+  if (!(await save())) return;
+  await run(api.openSetupBrowser('chrome', 'chatgpt'));
+});
 $('sendCheckUrl').addEventListener('input', () => { sendCheckValid(); });
 $('connectorSuffix').addEventListener('input', () => { connectorSuffixValid(); });
 // #1802: turning sounds on plays one, so the person hears what they chose.

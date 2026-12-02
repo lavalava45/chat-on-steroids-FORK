@@ -806,6 +806,8 @@
   let job = null;
   /** Local tool calls the app still has running. Only ever a hint from /activity. */
   let pendingTools = 0;
+  /** Subset whose owner is proved to be this exact chat; unknown calls have a separate bridge deadline. */
+  let pendingOwnTools = 0;
   let operationProgress = null;
   let pressedAt = 0;
   let localError = '';
@@ -1005,6 +1007,9 @@
       : event.data.name === 'Chat On Steroids Core' ? [{ name: event.data.name, path: valid(event.data.path) }] : [];
     corePluginList = event.data.pluginList === true;
     reportCorePlugin();
+    // The Plugins button can become available only after system hints arrive.
+    // A Core status change is not required to repaint the manual draft control.
+    renderManualPlugins();
   });
   // The same list is the app's proof that this install's plugin exists in this account, so Setup
   // can call it done without a test message. Told once per state: the list comes again on every
@@ -1059,14 +1064,37 @@
         (proven.length ? !proven.includes(knownOwnCore.path) : !ownNamesKnown || knownOwnCore.name !== own)) return null;
     return { path: knownOwnCore.path, name: knownOwnCore.name };
   }
-  /** This page's unique proven Plugins app; configured names are only a first-enrollment fallback. */
+  /**
+   * Select only this installation's Plugins app. Upstream proven-ID matching
+   * survives a ChatGPT rename; the fork also supports verified identities on
+   * pages that never load system hints and refuses ambiguous IDs.
+   */
   function currentPluginsMention() {
-    const proven = CLF_DOM.connectorApps().filter(app => app.surface === 'plugins').map(app => `app://${app.appId}`);
-    const matches = proven.length
-      ? coreCandidates.filter(entry => entry.path && proven.includes(entry.path))
-      : ownNamesKnown ? coreCandidates.filter(entry => entry.name === CLF_DOM.connectorNames()[2]) : [];
-    const match = matches.length === 1 ? matches[0] : null;
-    return match?.path ? { path: match.path, name: match.name } : null;
+    const own = CLF_DOM.connectorNames()[2];
+    const proven = CLF_DOM.connectorApps().filter(app => app.surface === 'plugins');
+    const otherNames = ownNamesKnown ? CLF_DOM.connectorNames().slice(0, 2) : [];
+    // Proven IDs outrank names. A foreign app taking our former name cannot
+    // hijack the selected Plugins surface.
+    const byId = coreCandidates.filter(entry => entry.path && !otherNames.includes(entry.name) &&
+      proven.some(app => 'app://' + app.appId === entry.path));
+    if (byId.length === 1) return { path: byId[0].path, name: byId[0].name };
+    if (byId.length > 1) return null;
+    // A proven App ID needs no configured name; the provider can publish its
+    // app list before this installation's names arrive on a newly loaded tab.
+    if (!ownNamesKnown) return null;
+    // Some pages never request native system_hints. With no complete page list,
+    // a unique Plugins ID actually served by this installation can still
+    // supply the opt-in chip, never a guessed app or a Core/Desktop identity.
+    const learned = proven.filter(app => app.name === own);
+    if (!corePluginList && learned.length === 1 &&
+        !coreCandidates.some(entry => entry.path === 'app://' + learned[0].appId) &&
+        !otherNames.includes(own) && !coreCandidates.some(entry => entry.name === own)) {
+      return { path: 'app://' + learned[0].appId, name: own };
+    }
+    // Name-only matching is for first enrollment before an ID is proven.
+    if (proven.length || otherNames.includes(own)) return null;
+    const named = coreCandidates.filter(entry => entry.name === own);
+    return named.length === 1 && named[0].path ? { path: named[0].path, name: named[0].name } : null;
   }
   /**
    * Whether ordinary app-owned prompts carry the Core mention (ui.mentionCore).
@@ -1074,13 +1102,12 @@
    * Some accounts attach an app to a chat only when a message mentions it (#861), so the mention
    * stays on by default. On others ChatGPT reads it as "use this app now" and opens a plain
    * question with a probe call (#952); those users can switch it off. Workers and
-   * Continue recovery, Goal and Loop always keep Core; only ordinary user's prompts
-   * may select Plugins by explicit opt-in.
+   * Continue recovery and Goal/Loop automation always keep Core.
    * Goal's decision helper never gets an app token: it must not use tools.
    */
   let mentionCore = true;
   // Explicit opt-in: prefer Plugins instead of Core on ordinary COS-managed sends.
-  // Goal, Loop, workers and recovery still need Core. A missing/ambiguous Plugins identity is
+  // Workers, Goal/Loop automation and recovery still need Core. A missing/ambiguous Plugins identity is
   // never replaced with another computer's app or an invented app id.
   let mentionPlugins = false;
   function sendSubmittedText(stillCurrent, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null,
@@ -1292,6 +1319,8 @@
   let pendingObjectiveSend = null;
   /** Set while a specific goal is being saved or its opening message written. */
   let objectiveBusy = false;
+  let objectiveStopTask = null;
+  let objectiveSaveOwner = null;
   /** The last specific-goal failure, in the app's words, until the next attempt replaces it. */
   let objectiveError = '';
   /**
@@ -2062,6 +2091,7 @@
     since = 0;
     job = null;
     pendingTools = 0;
+    pendingOwnTools = 0;
     operationProgress = null;
     // An SPA move into another identified chat leaves this document facing a full transcript
     // it has never seen, exactly as a reload does. Until the app has said which of those user
@@ -2099,6 +2129,8 @@
     pendingObjectiveMode = 'goal';
     pendingObjectiveSend = null;
     objectiveBusy = false;
+    objectiveStopTask = null;
+    objectiveSaveOwner = null;
     objectiveError = '';
     removeStagePanel();
     generating = false;
@@ -3009,9 +3041,9 @@
             const stored = reply.data && typeof reply.data.objective === 'string' ? reply.data.objective : carried;
             const switched =
               reply.data && typeof reply.data.mode === 'string' && typeof reply.data.enabled === 'boolean'
-                ? { enabled: reply.data.enabled, mode: reply.data.mode, own: true }
+                ? { enabled: reply.data.enabled, configuredEnabled: reply.data.enabled, mode: reply.data.mode, own: true }
                 : null;
-            goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored };
+            goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored, objectiveSavePending: false };
           } else {
             objectiveError = replyError(reply) || t('content_goal_save_failed', 'the goal could not be saved to this chat');
           }
@@ -7615,6 +7647,7 @@
       job = data.job || null;
       operationProgress = data.progress || null;
       pendingTools = Number.isFinite(Number(data.pendingTools)) ? Number(data.pendingTools) : 0;
+      pendingOwnTools = Number.isFinite(Number(data.pendingOwnTools)) ? Number(data.pendingOwnTools) : pendingTools;
       // The durable response can arrive after boot's empty/refused activity
       // reply. Until this document has owned a turn, exact question proof may
       // still restore it through this same feed, even after native completion.
@@ -7894,8 +7927,8 @@
     // One setting, one control. The app sends the mode beside `enabled`, so there is a single
     // value to read and the slider can only ever be in one of its three positions.
     const mode = goal && goal.mode === 'loop' ? 'loop' : 'goal';
-    const goalOn = Boolean(goal && (goal.configuredEnabled ?? goal.enabled)) && mode === 'goal';
-    const loopOn = Boolean(goal && (goal.configuredEnabled ?? goal.enabled)) && mode === 'loop';
+    const goalOn = Boolean(goal && !goal.objectiveSavePending && (goal.configuredEnabled ?? goal.enabled)) && mode === 'goal';
+    const loopOn = Boolean(goal && !goal.objectiveSavePending && (goal.configuredEnabled ?? goal.enabled)) && mode === 'loop';
     // Whether this chat has moved its own switch, which is what tells an Off somebody chose
     // here from an Off inherited from the app-wide setting. Only the second lets a saved goal
     // speak for the chat — see goalArmedFor() in src/main/goal.ts, which this mirrors.
@@ -7909,14 +7942,15 @@
       : '';
     // Is anything driving this chat at all? A saved goal is enough on its own, but only for a
     // chat that has never moved its own switch — the same rule the app applies.
-    const armed = own ? goalOn || loopOn : goalOn || loopOn || Boolean(objective);
+    const armed = goal?.objectiveSavePending !== true && (own ? goalOn || loopOn : goalOn || loopOn || Boolean(objective));
     const running = armed && hasKey && !blocked;
     // Which instruction would actually drive this chat, which is not the same question as
     // which switch is on. A chat that runs only because it carries a goal, with the standing
     // switch off, is driven as a Goal and may therefore stop. This mirrors goalDrivingMode()
     // in src/main/goal.ts exactly, and it is what the task editor below is labelled from — a
     // sheet that named the mode differently from the app would be worse than naming none.
-    const driving = loopOn ? 'loop' : 'goal';
+    const retrySave = !fresh && !blocked && goal?.objectiveSavePending === true;
+    const driving = retrySave ? mode : loopOn ? 'loop' : 'goal';
     // The slider's position: the one word for everything above. Off is a real position and not
     // merely "neither switch", which is why `armed` and not `enabled` decides it.
     const position = blocked ? 'off' : !armed ? 'off' : loopOn ? 'loop' : 'goal';
@@ -8065,7 +8099,7 @@
          * open editor is the one way a save could otherwise reach past an Off and switch the
          * chat back on behind the slider that had just turned it off.
          */
-        savable: fresh || position !== 'off',
+        savable: fresh || position !== 'off' || retrySave,
         /** Shown instead of the links once a goal exists, so it can be read without opening it. */
         summary: objective ? clampLine(objective, 120) : '',
         /** The mode this chat is being driven in right now, so the editor saves into it. */
@@ -8101,9 +8135,9 @@
                   : t('content_task_add', 'add task'),
                 // Off is not a mode this task could be saved into, so it is not offered as one.
                 // Picking Goal or Loop first is the same order the slider reads in.
-                disabled: position === 'off',
+                disabled: position === 'off' && !retrySave,
                 hint:
-                  position === 'off'
+                  position === 'off' && !retrySave
                     ? t('content_task_pick_mode_first', 'Pick Goal or Loop above first — Off writes nothing.')
                     : objective
                       ? t(
@@ -8393,6 +8427,393 @@
   }
 
   let control = null;
+  // One request identity per unchanged draft. A timed-out HTTP response must never
+  // turn the next click into a second, independently deliverable queued message.
+  let queueRequest = null;
+  let queueSending = false;
+  let browserQueue = { chat: '', count: 0, items: [] };
+  let browserQueueFetchedAt = 0;
+  let browserQueueFetching = false;
+  let browserQueueOpen = false;
+  let browserQueueBusy = false;
+  let browserQueueError = '';
+  let browserQueueEditing = null;
+  let browserQueuePanel = null;
+
+  // ChatGPT's "Ask ChatGPT" adds a *native quote context* beside, not inside,
+  // #prompt-textarea. Reading only textContent of the editor silently drops it.
+  // Capture the person's deliberate source selection at the provider's Ask action;
+  // never infer a quotation from arbitrary page or clipboard contents.
+  let recentAssistantSelection = null;
+  let askChatGptQuote = null;
+  let unreadableAskQuoteChat = '';
+  const QUOTE_SELECTION_MAX_AGE_MS = 60_000;
+  function selectedAssistantExcerpt() {
+    const selection = document.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+    const text = String(selection).trim();
+    if (!text || text.length > 16000) return null;
+    const element = node => node?.nodeType === 1 ? node : node?.parentElement;
+    const anchor = element(selection.anchorNode), focus = element(selection.focusNode);
+    const sourceSelector = '[data-message-author-role="assistant"], [data-testid^="conversation-turn-"], [data-turn-key]';
+    const source = anchor?.closest(sourceSelector);
+    if (!source || source !== focus?.closest(sourceSelector) ||
+        source.closest('form') || source.closest('[data-clf-composer]') ||
+        source.getAttribute('data-message-author-role') === 'user' ||
+        (!source.matches('[data-message-author-role="assistant"]') &&
+          (!anchor?.closest('.markdown') || !focus?.closest('.markdown')))) return null;
+    const chat = managedQueueChat();
+    return chat ? { chat, text, time: Date.now() } : null;
+  }
+  listen(document, 'selectionchange', () => {
+    const selected = selectedAssistantExcerpt();
+    if (selected) recentAssistantSelection = selected;
+  }, true);
+  listen(document, 'click', event => {
+    if (!event.isTrusted && !TEST_MODE) return;
+    const node = event.target?.closest?.('button, [role="button"], [role="menuitem"]');
+    if (!node || node.closest('[data-clf-composer]')) return;
+    const label = String(node.getAttribute('aria-label') || node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (/^(?:Ask ChatGPT|Спросить ChatGPT)(?:\b|$)/i.test(label)) {
+      const selection = selectedAssistantExcerpt() || recentAssistantSelection;
+      if (selection && selection.chat === managedQueueChat() &&
+          Date.now() - selection.time < QUOTE_SELECTION_MAX_AGE_MS) {
+        askChatGptQuote = { ...selection, time: Date.now() };
+        unreadableAskQuoteChat = '';
+      } else unreadableAskQuoteChat = managedQueueChat();
+    } else if (/^(?:remove|dismiss|clear|отменить|убрать|удалить).*(?:quote|quotation|selection|citation|цитат|выделен)/i.test(label)) {
+      askChatGptQuote = null;
+      unreadableAskQuoteChat = '';
+    }
+  }, true);
+
+  function composerNativeQuote() {
+    const editor = CLF_DOM.composer(), form = editor?.closest('form');
+    if (!form) return { present: false, text: '' };
+    // A generic reference can be an app, link, attachment or another composer
+    // control. Only quotation-specific evidence may block a plain queued draft.
+    const outsideEditor = node => !editor.contains(node) && !node.contains(editor) &&
+      !node.closest('[data-clf-composer], [hidden], [aria-hidden="true"], [inert], [app-mention-path], [data-prompt-link-href^="app://"]');
+    const controlSelector = 'button, [role="button"], [role="menuitem"], input, select, textarea, svg';
+    const candidates = [...form.querySelectorAll(
+      'blockquote, [data-quoted-text], [data-testid*="quoted" i], [data-testid*="quote" i], [data-testid*="selected-text" i]'
+    )].filter(node => outsideEditor(node) && !node.closest(controlSelector));
+    // Nested wrappers describe one excerpt. Prefer its innermost text, without
+    // copying the provider's dismiss button label into the user's quotation.
+    const leaves = candidates.filter(node => !candidates.some(other => other !== node && node.contains(other)));
+    if (!leaves.length) {
+      const quoteRemoval = [...form.querySelectorAll('button[aria-label], [role="button"][aria-label]')].some(node =>
+        outsideEditor(node) &&
+        /^(?:remove|dismiss|clear|отменить|убрать|удалить)(?:\s|$).*?(?:\bquote(?:d|s)?\b|\bquotation\b|\bselected text\b|\bselection\b|цитат|выделен)/i.test(node.getAttribute('aria-label') || ''));
+      return { present: quoteRemoval, text: '' };
+    }
+    if (leaves.length !== 1) return { present: true, text: '' };
+    const node = leaves[0];
+    const copy = node.cloneNode(true);
+    for (const decoration of copy.querySelectorAll(controlSelector + ', [hidden], [aria-hidden="true"], [inert], style, script, noscript, template')) decoration.remove();
+    const text = String(node.getAttribute('data-quoted-text') || copy.textContent || '').trim();
+    return { present: true, text: text.length <= 16000 ? text : '' };
+  }
+  function queuedComposerDraft() {
+    const authored = (CLF_DOM.composer()?.textContent || '').trim();
+    const chat = managedQueueChat();
+    const native = composerNativeQuote();
+    const captured = askChatGptQuote?.chat === chat ? askChatGptQuote.text : '';
+    // If the provider renders a quote that we cannot identify unambiguously,
+    // refuse to queue rather than secretly omitting its context.
+    const quote = captured || native.text;
+    const unsupported = (native.present || unreadableAskQuoteChat === chat) && !quote;
+    const quoted = quote ? quote.split(/\r?\n/).map(line => `> ${line}`).join('\n') : '';
+    return { authored, quote: !!quote, unsupported,
+      text: quote ? `${quoted}\n\n${authored}` : authored };
+  }
+
+  function managedQueueChat() {
+    const where = composerChat();
+    return where.state === 'chat' && !agent && bootstrap !== 'worker' ? where.id : '';
+  }
+  function closeBrowserQueue() {
+    browserQueueOpen = false;
+    browserQueueEditing = null;
+    if (browserQueuePanel) browserQueuePanel.remove();
+    browserQueuePanel = null;
+    if (control?.queueList) control.queueList.setAttribute('aria-expanded', 'false');
+  }
+  function queueActionButton(label, action, disabled = false) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.disabled = disabled;
+    button.addEventListener('click', event => {
+      event.preventDefault(); event.stopPropagation();
+      if (event.isTrusted || TEST_MODE) void action();
+    });
+    return button;
+  }
+  function placeBrowserQueue() {
+    if (!browserQueuePanel || !control?.queueList?.isConnected) return;
+    const rect = control.queueList.getBoundingClientRect();
+    const width = Math.min(390, window.innerWidth - 16);
+    browserQueuePanel.style.width = `${width}px`;
+    browserQueuePanel.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width))}px`;
+    browserQueuePanel.style.bottom = `${Math.max(8, window.innerHeight - rect.top + 8)}px`;
+  }
+  function renderBrowserQueue() {
+    const chat = managedQueueChat();
+    if (control?.queueList) {
+      const count = chat && browserQueue.chat === chat ? browserQueue.count : 0;
+      const caption = `Queue (${count})`;
+      const disabled = !chat || !status.connected || !status.paired;
+      if (control.queueList.textContent !== caption) control.queueList.textContent = caption;
+      if (control.queueList.disabled !== disabled) control.queueList.disabled = disabled;
+      const expanded = String(browserQueueOpen);
+      if (control.queueList.getAttribute('aria-expanded') !== expanded)
+        control.queueList.setAttribute('aria-expanded', expanded);
+    }
+    if (!browserQueueOpen || !chat || !control?.queueList?.isConnected) {
+      if (browserQueueOpen) closeBrowserQueue();
+      return;
+    }
+    if (!browserQueuePanel) {
+      browserQueuePanel = document.createElement('section');
+      browserQueuePanel.className = 'clf-queue-panel';
+      browserQueuePanel.setAttribute('role', 'dialog');
+      browserQueuePanel.setAttribute('aria-label', 'Queued messages in this chat');
+      browserQueuePanel.addEventListener('pointerdown', event => event.stopPropagation());
+      document.body.append(browserQueuePanel);
+    }
+    if (browserQueueEditing && browserQueuePanel.querySelector('[data-queue-edit]')) {
+      // Preserve the user's live textarea, caret and focus through polling.
+      if (browserQueueError) {
+        const status = browserQueuePanel.querySelector('.clf-queue-panel-error') || document.createElement('div');
+        status.className = 'clf-queue-panel-error';
+        status.setAttribute('role', 'status');
+        status.textContent = browserQueueError;
+        browserQueuePanel.insertBefore(status, browserQueuePanel.children[1] || null);
+      }
+      placeBrowserQueue();
+      return;
+    }
+    const panel = browserQueuePanel;
+    panel.replaceChildren();
+    const header = document.createElement('div');
+    header.className = 'clf-queue-panel-header';
+    const title = document.createElement('strong');
+    title.textContent = `Queued messages (${browserQueue.chat === chat ? browserQueue.count : 0})`;
+    header.append(title, queueActionButton('Close', closeBrowserQueue));
+    panel.append(header);
+    if (browserQueueError) {
+      const error = document.createElement('div');
+      error.className = 'clf-queue-panel-error'; error.setAttribute('role', 'status');
+      error.textContent = browserQueueError; panel.append(error);
+    }
+    const items = browserQueue.chat === chat ? browserQueue.items : [];
+    if (!items.length) {
+      const empty = document.createElement('p');
+      empty.className = 'clf-queue-panel-empty';
+      empty.textContent = browserQueueFetching ? 'Loading queue…' : 'No waiting messages in this chat.';
+      panel.append(empty);
+    }
+    const queued = items.filter(item => item.state === 'queued');
+    for (const item of items) {
+      const row = document.createElement('article'); row.className = 'clf-queue-panel-item';
+      const badge = document.createElement('div'); badge.className = 'clf-queue-panel-status';
+      badge.textContent = item.state === 'queued'
+        ? item.delivery === 'after-goal' ? 'After Goal' : 'After turn'
+        : 'Handed to browser · no longer editable';
+      row.append(badge);
+      if (browserQueueEditing?.id === item.id) {
+        const field = document.createElement('textarea');
+        field.dataset.queueEdit = '1'; field.rows = 3;
+        field.value = browserQueueEditing.text;
+        field.addEventListener('input', () => { if (browserQueueEditing?.id === item.id) browserQueueEditing.text = field.value; });
+        row.append(field);
+        const actions = document.createElement('div'); actions.className = 'clf-queue-panel-actions';
+        actions.append(
+          queueActionButton('Save', () => manageBrowserQueue('edit', { id: item.id, text: field.value }), browserQueueBusy || !field.value.trim()),
+          queueActionButton('Discard', () => { browserQueueEditing = null; renderBrowserQueue(); })
+        );
+        row.append(actions);
+      } else {
+        const body = document.createElement('div'); body.className = 'clf-queue-panel-text'; body.dir = 'auto';
+        body.textContent = item.text; row.append(body);
+        if (item.state === 'queued') {
+          const actions = document.createElement('div'); actions.className = 'clf-queue-panel-actions';
+          const index = queued.findIndex(entry => entry.id === item.id);
+          const move = (delta) => {
+            const ids = queued.map(entry => entry.id);
+            [ids[index], ids[index + delta]] = [ids[index + delta], ids[index]];
+            return manageBrowserQueue('reorder', { ids });
+          };
+          actions.append(
+            queueActionButton('Edit', () => { browserQueueEditing = { id: item.id, text: item.text }; renderBrowserQueue(); }, browserQueueBusy),
+            queueActionButton('↑', () => move(-1), browserQueueBusy || index === 0 || browserQueue.count > 100),
+            queueActionButton('↓', () => move(1), browserQueueBusy || index === queued.length - 1 || browserQueue.count > 100),
+            queueActionButton('Remove', () => manageBrowserQueue('cancel', { id: item.id }), browserQueueBusy)
+          );
+          row.append(actions);
+        }
+      }
+      panel.append(row);
+    }
+    if (browserQueue.count > 100) {
+      const limit = document.createElement('p'); limit.textContent = 'Showing the first 100 messages; edit order in COS.';
+      panel.append(limit);
+    }
+    placeBrowserQueue();
+  }
+  async function refreshBrowserQueue(force = false) {
+    const chat = managedQueueChat();
+    if (browserQueue.chat !== chat) {
+      if (browserQueue.chat) closeBrowserQueue();
+      browserQueue = { chat, count: 0, items: [] };
+      browserQueueFetchedAt = 0;
+    }
+    if (!chat || !status.connected || !status.paired) {
+      if (browserQueue.chat !== chat) { browserQueue = { chat, count: 0, items: [] }; browserQueueFetchedAt = 0; closeBrowserQueue(); }
+      return;
+    }
+    if (browserQueueFetching || browserQueueBusy ||
+        (!force && (document.visibilityState === 'hidden' || Date.now() - browserQueueFetchedAt < 15000))) return;
+    browserQueueFetchedAt = Date.now();
+    browserQueueFetching = true;
+    const current = () => alive && managedQueueChat() === chat;
+    try {
+      const reply = await ask({ type: 'queue_manage', action: 'list', conversationId: chat }, current);
+      if (!current()) return;
+      if (reply?.ok === true && reply.data?.ok === true && Array.isArray(reply.data.items)) {
+        browserQueue = { chat, count: reply.data.count, items: reply.data.items };
+        browserQueueError = '';
+      } else if (force) browserQueueError = reply?.data?.error || reply?.error || 'Queue unavailable';
+    } catch {
+      if (force && current()) browserQueueError = 'Queue unavailable';
+    } finally {
+      browserQueueFetching = false;
+      if (current()) renderBrowserQueue();
+    }
+  }
+  async function manageBrowserQueue(action, args) {
+    const chat = managedQueueChat();
+    if (!chat || browserQueueBusy) return;
+    browserQueueBusy = true; browserQueueError = '';
+    try {
+      const reply = await ask({ type: 'queue_manage', action, conversationId: chat, ...args }, () => alive && managedQueueChat() === chat);
+      if (!alive || managedQueueChat() !== chat) return;
+      if (reply?.ok !== true || reply.data?.ok !== true) {
+        browserQueueError = reply?.data?.error || reply?.error || 'Queue changed; refresh and try again';
+      } else {
+        browserQueueEditing = null;
+      }
+    } catch { if (managedQueueChat() === chat) browserQueueError = 'Queue operation failed'; }
+    finally {
+      browserQueueBusy = false;
+      browserQueueFetchedAt = 0;
+      if (managedQueueChat() === chat) await refreshBrowserQueue(true);
+    }
+  }
+  // Explicit and per-conversation. Never intercept Send: this mode prepares a visible
+  // draft token only after a person enables it and edits the *same* chat.
+  const MANUAL_PLUGINS_KEY = 'cosManualPlugins:';
+  let manualPluginsChat = '';
+  let manualPluginsEnabled = false;
+  let manualPluginsReady = false;
+  let manualPluginsDraft = null;
+  let manualPluginsAttempted = false;
+  function manualPluginsCurrentChat() {
+    const where = composerChat();
+    return where.state === 'chat' && !agent && bootstrap !== 'worker' ? where.id : '';
+  }
+  function syncManualPluginsChat() {
+    const id = manualPluginsCurrentChat();
+    if (id === manualPluginsChat) return;
+    manualPluginsChat = id;
+    manualPluginsEnabled = false;
+    manualPluginsReady = !id;
+    manualPluginsDraft = null;
+    manualPluginsAttempted = false;
+    if (!id) return;
+    if (!globalThis.chrome?.storage?.local?.get) {
+      manualPluginsReady = true;
+      return;
+    }
+    void chrome.storage.local.get(MANUAL_PLUGINS_KEY + id).then(rows => {
+      if (!alive || manualPluginsChat !== id) return;
+      manualPluginsEnabled = rows?.[MANUAL_PLUGINS_KEY + id] === true;
+      manualPluginsReady = true;
+      renderManualPlugins();
+    }).catch(() => {
+      if (manualPluginsChat === id) { manualPluginsReady = true; renderManualPlugins(); }
+    });
+  }
+  function writeManualPlugins(enabled) {
+    const id = manualPluginsChat;
+    if (!id || !manualPluginsReady) return;
+    manualPluginsEnabled = enabled;
+    manualPluginsDraft = null;
+    manualPluginsAttempted = false;
+    if (globalThis.chrome?.storage?.local?.set) {
+      void chrome.storage.local.set({ [MANUAL_PLUGINS_KEY + id]: enabled }).catch(() => undefined);
+    }
+    renderManualPlugins();
+  }
+  function prepareManualPluginsDraft() {
+    if (!manualPluginsEnabled || !manualPluginsReady || manualPluginsCurrentChat() !== manualPluginsChat) return false;
+    const box = CLF_DOM.composer(), mention = currentPluginsMention();
+    if (!box?.isConnected || !mention) return false;
+    if (box.querySelector('[app-mention-path], [data-prompt-link-href^="app://"]')) {
+      manualPluginsAttempted = true;
+      return false;
+    }
+    if (manualPluginsAttempted && manualPluginsDraft === box) return false;
+    manualPluginsDraft = box;
+    manualPluginsAttempted = true;
+    return CLF_DOM.mentionInManualDraft(mention);
+  }
+  function renderManualPlugins() {
+    if (!control?.plugins) return;
+    syncManualPluginsChat();
+    const id = manualPluginsCurrentChat();
+    const available = Boolean(currentPluginsMention());
+    const button = control.plugins;
+    setHidden(button, !id);
+    const disabled = !id || !manualPluginsReady || (!manualPluginsEnabled && !available);
+    if (button.disabled !== disabled) button.disabled = disabled;
+    setAttr(button, 'aria-pressed', String(Boolean(id && manualPluginsEnabled)));
+    const label = manualPluginsEnabled ? 'Plugins ✓' : 'Plugins';
+    if (button.textContent !== label) button.textContent = label;
+    setAttr(button, 'data-clf-tip', !available
+      ? t('content_manual_plugins_unavailable', 'This installation’s Plugins app is not confirmed in ChatGPT. Choose it from the native @ menu or wait for the app list.')
+      : manualPluginsEnabled
+        ? t('content_manual_plugins_on', 'Plugins is enabled for this chat. New manual drafts receive a visible app token. Click to disable; an existing token remains yours to remove.')
+        : t('content_manual_plugins_off', 'Enable Plugins for manual messages in this chat. The exact app token will be visible in your draft. No message is sent.'));
+  }
+  // A person can delete the chip or choose a different @ app. Do not fight them:
+  // once we attempted this draft, we cannot attempt again until the editor
+  // has genuinely become empty and a new draft begins.
+  function resetManualPluginsDraftIfEmpty() {
+    if (!manualPluginsEnabled) return;
+    const box = CLF_DOM.composer();
+    if (!box?.isConnected || manualPluginsCurrentChat() !== manualPluginsChat) return;
+    if (!(box.textContent || '').trim() && !box.querySelector('[app-mention-path], [data-prompt-link-href^="app://"]')) {
+      manualPluginsDraft = null;
+      manualPluginsAttempted = false;
+    }
+  }
+  listen(document, 'input', event => {
+    if ((!event.isTrusted && !TEST_MODE) || event.isComposing || !manualPluginsEnabled) return;
+    const box = CLF_DOM.composer();
+    if (!box || (event.target !== box && !box.contains(event.target))) return;
+    if (event.inputType?.startsWith('delete')) {
+      resetManualPluginsDraftIfEmpty();
+      return;
+    }
+    if (!String(box.textContent || '').trim()) { resetManualPluginsDraftIfEmpty(); return; }
+    // Let ChatGPT/React finish processing the actual human input first. The
+    // provider may otherwise redraw the editor *after* we inserted the token.
+    setTimeout(() => {
+      if (alive && box === CLF_DOM.composer() && manualPluginsCurrentChat() === manualPluginsChat) prepareManualPluginsDraft();
+    }, 0);
+  }, true);
   /** Local phase of a ChatGPT-native compaction this tab is driving. '' when idle. */
   let nativePhase = '';
   /** Guards the whole native run: one press, one interrupt, one injected prompt. */
@@ -8453,6 +8874,126 @@
     meter.append(meterFill);
     button.append(meter);
 
+    const plugins = document.createElement('button');
+    plugins.type = 'button';
+    plugins.className = 'clf-manual-plugins';
+    plugins.textContent = 'Plugins';
+    plugins.hidden = true;
+    plugins.setAttribute('aria-label', t('content_manual_plugins_button', 'Plugins for manual messages in this chat'));
+    plugins.setAttribute('aria-pressed', 'false');
+    plugins.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.isTrusted && !TEST_MODE) return;
+      if (!manualPluginsReady || !manualPluginsCurrentChat() || manualPluginsChat !== manualPluginsCurrentChat()) return;
+      if (!manualPluginsEnabled && !currentPluginsMention()) return;
+      const enable = !manualPluginsEnabled;
+      writeManualPlugins(enable);
+      if (enable && (CLF_DOM.composer()?.textContent || '').trim()) prepareManualPluginsDraft();
+    });
+
+    const queueMode = document.createElement('select');
+    queueMode.className = 'clf-queue-mode';
+    queueMode.setAttribute('aria-label', 'When to deliver queued message');
+    for (const [value, label] of [['after-turn', 'After turn'], ['after-goal', 'After Goal']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      queueMode.append(option);
+    }
+    const queue = document.createElement('button');
+    queue.type = 'button';
+    queue.className = 'clf-queue-button';
+    queue.textContent = 'Queue';
+    queue.setAttribute('aria-label', 'Queue message in Chat On Steroids');
+    const queueList = document.createElement('button');
+    queueList.type = 'button';
+    queueList.className = 'clf-queue-list-button';
+    queueList.textContent = 'Queue (0)';
+    queueList.setAttribute('aria-label', 'Show queued messages in this chat');
+    queueList.setAttribute('aria-haspopup', 'dialog');
+    queueList.setAttribute('aria-expanded', 'false');
+    queueList.addEventListener('click', event => {
+      event.preventDefault(); event.stopPropagation();
+      if (!event.isTrusted && !TEST_MODE) return;
+      if (browserQueueOpen) closeBrowserQueue();
+      else {
+        browserQueueOpen = true;
+        browserQueueError = '';
+        renderBrowserQueue();
+        void refreshBrowserQueue(true);
+      }
+    });
+    document.addEventListener('pointerdown', event => {
+      if (!browserQueueOpen) return;
+      if (browserQueuePanel?.contains(event.target) || queueList.contains(event.target)) return;
+      closeBrowserQueue();
+    }, true);
+    document.addEventListener('keydown', event => {
+      if (browserQueueOpen && event.key === 'Escape') closeBrowserQueue();
+    }, true);
+    const queueNotice = document.createElement('span');
+    queueNotice.className = 'clf-queue-notice';
+    queueNotice.setAttribute('role', 'status');
+    queueNotice.hidden = true;
+    queueMode.addEventListener('change', () => renderControl());
+    queue.addEventListener('click', async event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if ((!event.isTrusted && !TEST_MODE) || queueSending) return;
+      const where = composerChat();
+      const draft = queuedComposerDraft();
+      const text = draft.text;
+      const delivery = queueMode.value;
+      if (draft.unsupported) {
+        queueNotice.hidden = false;
+        queueNotice.textContent = 'Cannot read the selected ChatGPT quotation. It was not queued; copy the quote into your message first.';
+        return;
+      }
+      if (where.state !== 'chat' || !draft.authored || CLF_DOM.hasComposerAttachments() ||
+          !status.connected || !status.paired || text.length > 16000 ||
+          (delivery === 'after-goal' && !(goalConfig?.enabled && goalConfig?.mode === 'goal'))) return;
+      const owner = where.id, ownerEpoch = epoch;
+      const current = () => alive && epoch === ownerEpoch && composerChat().id === owner;
+      const lease = CLF_DOM.captureComposerDraft(draft.authored, current);
+      const same = queueRequest?.conversationId === owner && queueRequest.text === text && queueRequest.delivery === delivery;
+      const request = same ? queueRequest : {
+        id: crypto.randomUUID(), dueAt: Date.now(), conversationId: owner, text, delivery
+      };
+      queueRequest = request;
+      queueSending = true;
+      queueNotice.hidden = false;
+      queueNotice.textContent = 'Queuing…';
+      renderControl();
+      try {
+        const result = await ask({ type: 'queue_input', ...request }, current);
+        if (result?.ok && result?.data?.ok === true) {
+          queueRequest = null;
+          if (draft.quote && current()) { askChatGptQuote = null; unreadableAskQuoteChat = ''; }
+          if (current() && !result.stale && !CLF_DOM.hasComposerAttachments() && lease.withdraw()) {
+            // The native Ask ChatGPT quote chip remains provider-owned. Never
+            // click its dismiss control or imply the entire draft was cleared.
+            queueNotice.textContent = draft.quote
+              ? 'Queued with quotation as text. Dismiss the quote in ChatGPT before writing another message.' : 'Queued';
+          } else {
+            queueNotice.textContent = 'Queued — draft was preserved; clear it manually';
+          }
+          browserQueueFetchedAt = 0;
+          void refreshBrowserQueue(true);
+        } else {
+          // Leave the authored draft and the stable id intact, including after a timeout.
+          queueNotice.textContent = result?.data?.message || result?.data?.error || result?.error || 'Queue unavailable';
+        }
+      } catch {
+        // No accepted receipt: retain both the typed draft and its stable retry id.
+        queueNotice.textContent = 'Queue unavailable — retry';
+      } finally {
+        queueSending = false;
+        lease.dispose();
+        renderControl();
+      }
+    });
+
     // Every handler stops the event: the composer's own container turns a stray click into
     // "focus the textarea", and inside a form an unstopped click would try to submit.
     button.addEventListener('click', (event) => {
@@ -8481,8 +9022,8 @@
     );
     blocked.hidden = true;
 
-    root.append(blocked, pill, button);
-    return { root, blocked, pill, text, button, cancel, meter, meterFill };
+    root.append(blocked, pill, queueNotice, plugins, queueMode, queue, queueList, button);
+    return { root, blocked, pill, text, button, plugins, cancel, meter, meterFill, queue, queueMode, queueNotice, queueList };
   }
 
   function currentState() {
@@ -8537,6 +9078,8 @@
       else spot.host.append(control.root);
     }
     renderControl();
+    renderManualPlugins();
+    resetManualPluginsDraftIfEmpty();
   }
 
   /**
@@ -8612,6 +9155,8 @@
     ) {
       return;
     }
+    const forId = conversationId, forEpoch = epoch;
+    const current = () => alive && epoch === forEpoch && conversationId === forId;
     menuBusy = true;
     renderMenu();
     try {
@@ -8619,8 +9164,8 @@
         type: 'settings_set',
         ...(conversationId ? { conversationId } : {}),
         [key]: on
-      });
-      if (reply && reply.ok === true && reply.data) {
+      }, current);
+      if (current() && reply && reply.ok === true && reply.data) {
         context = readContext(reply.data.context) || context;
         if (reply.data.goal) goalConfig = { ...(goalConfig || {}), ...reply.data.goal };
       }
@@ -8642,10 +9187,13 @@
    * makes Off mean off here rather than deferring to the task still saved beside it.
    */
   async function setMode(next, now) {
-    if (menuBusy || next === now) return;
+    const stoppingPending = next === 'off' && (objectiveBusy || goalConfig?.objectiveSavePending === true);
+    if (menuBusy || (next === now && !stoppingPending)) return;
     if (next === 'goal') return void setSetting('goal', true);
     if (next === 'loop') return void setSetting('loop', true);
-    return void setSetting(now === 'loop' ? 'loop' : 'goal', false);
+    const stop = setSetting(now === 'loop' ? 'loop' : 'goal', false);
+    if (stoppingPending && objectiveBusy) objectiveStopTask = stop;
+    return void stop;
   }
 
   function menuView() {
@@ -8722,9 +9270,13 @@
    */
   async function saveObjective(text, mode) {
     if (objectiveBusy) return;
+    const saveEpoch = epoch;
     const which = mode === 'loop' ? 'loop' : 'goal';
     const goal = String(text || '').trim();
+    const owner = {};
+    objectiveSaveOwner = owner;
     objectiveBusy = true;
+    objectiveStopTask = null;
     objectiveError = '';
     renderMenu();
     try {
@@ -8748,21 +9300,41 @@
         await openWithObjective(goal, which);
         return;
       }
-      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which });
+      const current = () => alive && objectiveSaveOwner === owner && epoch === saveEpoch &&
+        conversationId === where.id && CLF_DOM.conversationId() === where.id;
+      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which }, current);
+      if (!current()) return;
       if (!reply || reply.ok !== true) {
         objectiveError = replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer');
+        expediteActivityPull(); // repaint the accepted mode after a failed/superseded save
         return;
       }
       const stored = reply.data && typeof reply.data.objective === 'string' ? reply.data.objective : goal;
+      if (!objectiveStopTask && goalConfig?.objectiveSavePending) {
+        await pullActivity();
+        if (!current() || (!objectiveStopTask && (goalConfig?.objectiveSavePending || goalConfig?.objective !== stored ||
+            goalConfig?.mode !== reply.data?.mode || (goalConfig?.configuredEnabled ?? goalConfig?.enabled) !== reply.data?.enabled))) {
+          expediteActivityPull();
+          return;
+        }
+      }
+      if (objectiveStopTask) {
+        // A first Off could reach the app before this Save began; reassert only within this visit.
+        await objectiveStopTask;
+        if (!current()) return;
+        await ask({ type: 'settings_set', conversationId: where.id, [which]: false }, current);
+        expediteActivityPull();
+        return;
+      }
       // The switch the app just pinned, taken from its answer rather than assumed from the
       // button: what the sheet draws is what was actually written down.
       // Pinning the mode is this chat answering for itself, so the sheet stops reading the saved
       // task as the thing that speaks for it — which is what makes a clear here land on Off.
       const switched =
         reply.data && typeof reply.data.mode === 'string' && typeof reply.data.enabled === 'boolean'
-          ? { enabled: reply.data.enabled, mode: reply.data.mode, own: true }
+          ? { enabled: reply.data.enabled, configuredEnabled: reply.data.enabled, mode: reply.data.mode, own: true }
           : null;
-      goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored };
+      goalConfig = { ...(goalConfig || {}), ...(switched || {}), objective: stored, objectiveSavePending: false };
       menuEditing = false;
       menuDraft = '';
       if (!stored) return;
@@ -8786,10 +9358,15 @@
         }
       }
     } finally {
-      objectiveBusy = false;
-      renderMenu();
-      renderControl();
-      injectStage();
+      if (objectiveSaveOwner === owner) {
+        objectiveSaveOwner = null;
+        objectiveBusy = false;
+        if (alive && epoch === saveEpoch) {
+          renderMenu();
+          renderControl();
+          injectStage();
+        }
+      }
     }
   }
 
@@ -9319,7 +9896,22 @@
 
   function renderControl() {
     if (!control || !control.root.isConnected) return;
+    void refreshBrowserQueue();
+    renderBrowserQueue();
     const state = currentState();
+    const queueDraft = queuedComposerDraft();
+    const queueText = queueDraft.text;
+    const canQueue = composerChat().state === 'chat' && !agent && bootstrap !== 'worker' &&
+      status.connected && status.paired && !queueSending && !!queueDraft.authored &&
+      queueText.length <= 16000 && !CLF_DOM.hasComposerAttachments() &&
+      (control.queueMode.value !== 'after-goal' || (goalConfig?.enabled && goalConfig?.mode === 'goal'));
+    if (control.queue.disabled !== !canQueue) control.queue.disabled = !canQueue;
+    if (control.queueMode.disabled !== queueSending) control.queueMode.disabled = queueSending;
+    setAttr(control.queue, 'data-clf-tip', queueDraft.unsupported
+      ? 'ChatGPT quotation cannot be read: queue will refuse until you copy it into the message'
+      : control.queueMode.value === 'after-goal'
+      ? 'Queue until the current Goal has been confirmed complete, not merely one answer'
+      : 'Queue after the current answer without interrupting it');
     const busy = state.mode === 'busy' || state.mode === 'waiting';
     setHidden(control.root, state.mode === 'hidden');
     setData(control.root, 'clfMode', state.mode);
@@ -10782,17 +11374,40 @@
       // React may replace the editor node while the durable send permit is pending.
       // Reacquire the current editable composer and verify the exact frozen prompt: an
       // unchanged draft survives remounts, while changed or user-owned text still fails closed.
-      const sendComposer = editable();
-      if (!sameSource() || !sendComposer || squeeze(CLF_DOM.composerText(sendComposer)) !== squeeze(prompt)) {
-        CLF_DOM.clearPromptExact(prompt);
+      let sendComposer = editable();
+      let awaitedRemount = false;
+      if (!sendComposer && automaticTicket && sameSource()) {
+        awaitedRemount = true;
+        // This is still the pre-dispatch checkpoint. A React editor remount cannot
+        // cancel a durable automatic ticket or prove that its text was changed.
+        console.info('Chat On Steroids: automatic handoff waiting for the source editor to remount.');
+        sendComposer = await waitPageView(editable, () => current() && sameSource(), INTERRUPT_WAIT_MS);
+      }
+      if (!current()) {
+        console.info('Chat On Steroids: source handoff stopped because the source document or chat changed.');
+        return;
+      }
+      if (!sameSource()) {
+        console.info('Chat On Steroids: source handoff stopped because the source chat changed.');
         return void (await abandonBeforeSend(
-          t(
-            'content_compact_message_box_changed_preserved',
-            'The message box changed before the handoff could be sent. Its draft was preserved.'
-          ),
+          t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.'),
           true
         ));
       }
+      if (!sendComposer) {
+        console.info('Chat On Steroids: source editor still unavailable; automatic handoff remains pre-dispatch.');
+        return void (await abandonBeforeSend(
+          t('content_compact_message_box_changed_preserved', 'The message box changed before the handoff could be sent. Its draft was preserved.')
+        ));
+      }
+      if (squeeze(CLF_DOM.composerText(sendComposer)) !== squeeze(prompt)) {
+        console.info('Chat On Steroids: source handoff stopped because the draft changed before dispatch.');
+        return void (await abandonBeforeSend(
+          t('content_compact_message_box_changed_preserved', 'The message box changed before the handoff could be sent. Its draft was preserved.'),
+          true
+        ));
+      }
+      if (awaitedRemount) console.info('Chat On Steroids: source handoff editor remounted with the original draft; proceeding to dispatch.');
       rememberUserSend();
       const sent = await sendSubmittedText(current, true, async stillSending => {
         if (!stillSending() || !current() || !sameSource()) return false;
@@ -13300,6 +13915,16 @@
     const storageChanged = (changes, areaName) => {
       if (!alive) return;
       if (areaName !== 'local' || !changes) return;
+      const manualKey = MANUAL_PLUGINS_KEY + manualPluginsChat;
+      if (manualPluginsChat && changes[manualKey] && manualPluginsReady) {
+        const enabled = changes[manualKey].newValue === true;
+        if (manualPluginsEnabled !== enabled) {
+          manualPluginsEnabled = enabled;
+          manualPluginsDraft = null;
+          manualPluginsAttempted = false;
+          renderManualPlugins();
+        }
+      }
       let changed = false;
       if (changes[RENDER_STREAM_KEY]) {
         const value = changes[RENDER_STREAM_KEY].newValue;
@@ -13800,7 +14425,9 @@
     // repair can say why instead of only "the page changed" (#1086).
     const changed = !expected ? null : expected.turnId !== turnId ? 'turn' : expected.questionId !== questionId ? 'question'
       : expected.revision !== turnProgressRevision ? 'progress' : null;
-    return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'], [pendingTools !== 0, 'tool-running'],
+    const toolHold = message.recoveryToolHold === true || pendingOwnTools > 0 ||
+      (typeof message.recoveryToolHold !== 'boolean' && pendingTools !== 0);
+    return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'], [toolHold, 'tool-running'],
       [desktopInputBusy, 'sending'], [nativeBusy, 'page-busy'], [job?.busy, 'compaction'], [draft(), 'draft'],
       [changed, 'changed']],
     { revision: turnProgressRevision, turnId, questionId,
@@ -14126,6 +14753,13 @@
     let sent = false;
     let draft = null;
     let withdrawableRecoveryDraft = false;
+    let rotationDraftText = null;
+    // A failed fresh-turn Send can remount the editor without delivering a receipt.
+    // Withdraw only this operation's untouched, exact text in the same document/chat.
+    // Withdrawing residue is not proof of delivery failure and never authorizes a replay.
+    const withdrawRotationDraft = () => rotationDraftText !== null && draft && target &&
+      alive && epoch === forEpoch && CLF_DOM.conversationId() === target &&
+      CLF_DOM.composerLines() === rotationDraftText && !CLF_DOM.hasComposerAttachments() && draft.withdraw();
     let claimedSilence = null;
     // The first reason this attempt ended before Send, reported with its release (#820).
     let withdrawReason = null;
@@ -14315,6 +14949,8 @@
         ));
       const sendingTarget = submittedSendLifetime(target, forEpoch);
       draft = CLF_DOM.captureComposerDraft(input.text, () => sendAttempted ? sendingTarget() : onTarget());
+      if (input.purpose === 'rotation' && !input.images?.length && !input.attachments?.length)
+        rotationDraftText = CLF_DOM.composerLines();
       // #744: a recovery's own text survives a composer remount before Send is authorized. The
       // lease may follow it once; after authorization a lost editor stays a failure.
       let authorizing = false;
@@ -14414,14 +15050,14 @@
       }, matchesSubmittedBootstrap, DESKTOP_RECEIPT_MS, noteWithdraw,
       // A person's message asking for a picture goes out without the mention (the app decides:
       // ChatGPT switches its own image tool off for a message that mentions an app).
-      input.purpose === 'decision' || (input.coreMention === false && !input.recovery && !agent) ? null
-        : input.recovery || agent ? currentCoreMention()
-          // Plugins replaces Core only on ordinary prompts, and only this computer's own Plugins app;
-          // when that app is not found the message keeps Core rather than going out with no app.
-          // `automation` is 'off' on every ordinary message; only Goal and Loop sends are automated.
-          : mentionPlugins && !input.finishOwner && input.automation !== 'goal' && input.automation !== 'loop' && input.purpose !== 'rotation'
-            ? currentPluginsMention() ?? (mentionCore ? currentCoreMention() : null)
-            : mentionCore ? currentCoreMention() : null,
+      input.purpose === 'decision' ? null
+        : input.recovery || agent || input.finishOwner || input.automation === 'goal' || input.automation === 'loop' || input.purpose === 'rotation'
+          ? currentCoreMention()
+          // An explicit picture request may suppress an app mention, but cannot
+          // silently disable Core on a service-owned Goal/Loop/finish/recovery.
+          : input.coreMention === false ? null
+          : mentionPlugins ? currentPluginsMention() ?? (mentionCore ? currentCoreMention() : null)
+          : mentionCore ? currentCoreMention() : null,
       since => sentRequestSince(since, forEpoch), intoTurn);
       // #744: one retry when the editor was replaced before anything asked to send it.
       if (!(await nativeSend()) &&
@@ -14446,7 +15082,7 @@
           // exact copy of it is taken out of the composer.
           if ((input.purpose === 'rotation' || input.recovery) && onTarget() &&
               sendText(CLF_DOM.composerText()) === submittedText) {
-            try { await draft.clear(); } catch { /* An unclearable draft stays where it is. */ }
+            try { if (!await draft.clear()) withdrawRotationDraft(); } catch { /* An unclearable draft stays where it is. */ }
           }
           return fail('Native Send receipt was not confirmed.');
         }
@@ -14464,7 +15100,7 @@
         if (authorizing && answer?.data?.ok !== false && !sendAttempted && !receipt && !input.recovery && !claimedSilence &&
             onTarget()) {
           let withdrawn = false;
-          try { withdrawn = draft.withdraw(); } catch { /* Text not proven ours stays where it is. */ }
+          try { withdrawn = rotationDraftText !== null ? withdrawRotationDraft() : draft.withdraw(); } catch { /* Text not proven ours stays where it is. */ }
           if (withdrawn) return fail('Native Send was withdrawn before its click.');
         }
         return false;
@@ -14540,7 +15176,10 @@
       if (draft) {
         try {
           const cleared = !sendAttempted ? await draft.clear() : false;
-          if (!sendAttempted && !cleared && withdrawableRecoveryDraft) draft.withdraw();
+          if (!sendAttempted && !cleared) {
+            if (rotationDraftText !== null) withdrawRotationDraft();
+            else if (withdrawableRecoveryDraft) draft.withdraw();
+          }
         }
         catch { /* Unprovable cleanup preserves the draft; never keep the input slot busy. */ }
         finally { draft.dispose(); }
@@ -15202,6 +15841,37 @@
         }, { deferredRecovery: message.deferredRecovery === true });
         return true;
       }
+      if (message.type === 'clf-chat-resync') {
+        const id = message.conversationId;
+        const before = epoch;
+        const current = () => recorderHandle.healthy() && epoch === before && conversationId === id && CLF_DOM.conversationId() === id;
+        if (typeof id !== 'string' || !id || !current() || temporaryPlannerPage() ||
+            new URL(location.href).searchParams.get('temporary-chat') === 'true') { sendResponse({ ok: false, reason: 'wrong-document' }); return false; }
+        void (async () => {
+          // An exact document's fresh activity poll is the existing authority to
+          // reattach an already-recorded conversation. Do not fabricate a final.
+          const reply = await ask({ type: 'activity', conversationId: id, since });
+          if (!current()) return sendResponse({ ok: false, reason: 'wrong-document' });
+          if (reply?.ok !== true) return sendResponse({ ok: false, reason: 'bridge-unavailable' });
+          if (!reply.data?.sessionId) return sendResponse({ ok: false, reason: 'no-session' });
+          observe();
+          const refreshed = await refreshFiber();
+          if (!current()) return sendResponse({ ok: false, reason: 'wrong-document' });
+          if (refreshed !== true) return sendResponse({ ok: false, reason: 'fiber-unavailable' });
+          observe();
+          // A single flush transfers at most 200 observations. Drain successive
+          // batches without unbounded retries or leaving the exact document.
+          const deadline = Date.now() + 6000;
+          for (let batch = 0; batch < 32 && queue.length && current() && Date.now() < deadline; batch++) {
+            if (!await flush()) return sendResponse({ ok: false, reason: 'journal-pending' });
+          }
+          if (!current()) return sendResponse({ ok: false, reason: 'wrong-document' });
+          if (queue.length !== 0) return sendResponse({ ok: false, reason: 'journal-pending' });
+          expediteActivityPull();
+          sendResponse({ ok: true, conversationId: id });
+        })().catch(() => sendResponse({ ok: false, reason: 'recorder-error' }));
+        return true;
+      }
       if (message.type === 'clf-activity-wake') {
         if (typeof message.conversationId === 'string' && message.conversationId &&
             CLF_DOM.conversationId() !== message.conversationId) {
@@ -15381,6 +16051,7 @@
       noteGoalTurn,
       maybeSendGoalReply,
       GOAL_STABLE_MS,
+      INTERRUPT_WAIT_MS,
       emit,
       flush,
       observe,

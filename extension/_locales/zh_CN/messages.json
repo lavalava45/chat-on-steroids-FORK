@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "此聊天已在 Chat On Steroids 应用中被阻止：其工具调用会被拒绝，目标、循环 和自动压缩均已关闭。要解除阻止，请在应用侧边栏中打开此聊天的 ⋯ 菜单，然后选择“解除阻止”。"
   },
+  "content_manual_plugins_button": {
+    "message": "此聊天的手动消息使用 Plugins"
+  },
+  "content_manual_plugins_off": {
+    "message": "为此聊天的手动消息启用 Plugins。应用标记会显示在草稿中，不会发送消息。"
+  },
+  "content_manual_plugins_on": {
+    "message": "此聊天已启用 Plugins。新的手动草稿会显示应用标记。点击可关闭；已插入的标记可自行删除。"
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "ChatGPT 尚未确认此电脑的 Plugins 应用。请从 @ 菜单选择，或等待应用列表加载。"
+  },
   "content_chat_still_opening": {
     "message": "此聊天仍在打开中，请重试"
   },

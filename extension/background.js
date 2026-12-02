@@ -1298,14 +1298,9 @@ async function call(path, init = {}, retried = false) {
 /**
  * Gets this browser a bearer token, with nothing for the user to type.
  *
- * There used to be a six-digit code shown in the app and entered in the extension popup.
- * It bought nothing: the only callers that can reach the app at all are already on this
- * machine's loopback interface — the app refuses any web origin outright — so the code
- * was asking the user to prove something the network had already proved. What it did cost
- * was the first-run path, which failed until somebody found the popup.
- *
- * The token itself stays: it is what keeps a second local program from driving the bridge
- * by accident, and it is why the marker in a chat URL is harmless on its own.
+ * The app must explicitly approve each new pairing request. A loopback socket and
+ * a chrome-extension:// Origin do not establish that the calling extension is trusted.
+ * Already paired profiles keep their stored bearer token and reconnect normally.
  */
 function provision(reconnect = false) {
   // Singleflight. Everything that wants a token waits on the same request. Current
@@ -1348,7 +1343,7 @@ async function pairOnce(intent = connectionEpoch, reconnect = false) {
       cache: 'no-store',
       headers: { 'content-type': 'application/json', ...versionHeaders() },
       body: JSON.stringify(reconnect ? { reconnect: true } : { reuse: true })
-    });
+    }, 120_000);
     const data = await response.json().catch(() => ({}));
     if (!response.ok || typeof data.token !== 'string') {
       if (data && data.error === 'browser_disconnected') {
@@ -3142,6 +3137,53 @@ async function notifyActivityTabs(conversationId) {
   if (disconnected || epoch !== activityWakeEpoch || typeof chrome.tabs?.sendMessage !== 'function') return;
   for (const id of tabIds) queueActivityWakeTab(id, target);
 }
+// User-requested resync is limited to already-open, stable conversation tabs.
+// No reload, tab creation, Send, or inference of closure from missing replies.
+async function resyncOpenChats(socketCurrent, report = () => {}) {
+  const intent = connectionEpoch;
+  const current = () => socketCurrent() && intent === connectionEpoch && !!token && !disconnected;
+  const deadline = Date.now() + 9500;
+  await load();
+  if (!current()) return 'unavailable';
+  const inventory = await browserReply(() => chrome.tabs.query({ url: CHATGPT_TAB_URLS }), 3000);
+  if (!Array.isArray(inventory) || !current()) return 'unavailable';
+  const tabs = inventory.filter(tab =>
+    Number.isInteger(tab?.id) && conversationFromUrl(tab.url) && new URL(tab.url).searchParams.get('temporary-chat') !== 'true');
+  if (tabs.length > 99999) return 'unavailable';
+  let confirmed = 0;
+  const candidates = [];
+  for (const tab of tabs.slice(0, 64)) {
+    const reason = tab.discarded ? 'discarded' : tab.frozen ? 'frozen' : tab.pendingUrl || tab.status === 'loading' ? 'loading' : null;
+    if (reason) report(tab, reason); else candidates.push(tab);
+  }
+  // At most four parallel tab reads; all other tabs remain untouched and unconfirmed.
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, async () => {
+    while (current() && Date.now() < deadline && next < candidates.length) {
+      const tab = candidates[next++];
+      const id = conversationFromUrl(tab.url);
+      try {
+        const reply = await tabReply(tab.id, { type: 'clf-chat-resync', conversationId: id }, undefined, Math.min(7000, Math.max(1, deadline - Date.now())));
+        if (!current()) return;
+        if (reply?.ok !== true || reply.conversationId !== id) {
+          const reason = ['wrong-document', 'bridge-unavailable', 'no-session', 'fiber-unavailable', 'journal-pending', 'recorder-error'].includes(reply?.reason) ? reply.reason : reply?.ok ? 'wrong-document' : 'recorder-unavailable';
+          report(tab, reason); continue;
+        }
+        const latest = await browserReply(() => chrome.tabs.get(tab.id), Math.min(3000, Math.max(1, deadline - Date.now())));
+        if (!current() || !latest || latest.pendingUrl || latest.status === 'loading' || latest.discarded || latest.frozen ||
+            conversationFromUrl(latest.url) !== id || tabConversations[String(tab.id)] !== id) { report(tab, 'wrong-document'); continue; }
+        // Page flush proves worker custody, not app persistence. Only count a
+        // drained conversation journal (including its real terminal evidence).
+        const delivered = await browserReply(() => deliverConversationJournal(id), Math.max(1, deadline - Date.now()));
+        if (current() && delivered === true) { confirmed++; report(tab, 'confirmed'); }
+        else report(tab, 'journal-pending');
+      } catch { report(tab, 'recorder-error'); /* Absence grants no authority. */ }
+    }
+  }));
+  for (const tab of candidates.slice(next)) report(tab, 'deadline');
+  return current() ? tabs.length + ':' + confirmed : 'unavailable';
+}
+
 function connectWakeSocket() {
   if (!token || disconnected || !port || typeof WebSocket === 'undefined') return;
   // Which copy this is, never a credential: the token goes in the first message, below.
@@ -3162,6 +3204,16 @@ function connectWakeSocket() {
     else if (event.data === 'wake') {
       void pumpBrowserControl().catch(() => undefined);
       void maintain(true).catch(() => undefined);
+    } else if (typeof event.data === 'string' && /^chat-resync(?:-v2)?:[a-f0-9-]{36}$/i.test(event.data)) {
+      const request = event.data;
+      const current = () => wakeSocket === connection && connection.readyState === 1;
+      const details = request.startsWith('chat-resync-v2:');
+      void resyncOpenChats(current, (tab, reason) => {
+        const id = conversationFromUrl(tab.url);
+        if (details && current() && id && /^[a-z0-9-]{8,64}$/i.test(id)) connection.send('chat-resync-detail:' + request.split(':')[1] + ':' + tab.id + ':' + id + ':' + reason);
+      }).catch(() => 'unavailable').then(result => {
+        if (wakeSocket === connection && !disconnected && connection.readyState === 1) connection.send(request + ':' + result);
+      });
     } else if (event.data === 'activity') {
       void notifyActivityTabs(null).catch(() => undefined);
     } else if (typeof event.data === 'string' && event.data.startsWith('activity:')) {
@@ -3888,6 +3940,7 @@ async function maintainOnce() {
       continueFollows: entry?.continueFollows === true,
       suspended: entry?.reason === 'stalled',
       focus: Boolean(entry && entry.focus === true),
+      ...(typeof entry?.recoveryToolHold === 'boolean' ? { recoveryToolHold: entry.recoveryToolHold } : {}),
       // The app's own automatic sends in this chat, with their message ids (#2074): bounded, well-formed only.
       ...(Array.isArray(entry?.ownSent) ? { ownSent: entry.ownSent
         .filter((sent) => sent && typeof sent.text === 'string' && sent.text.length <= 100_000 &&
@@ -4017,7 +4070,7 @@ function repairChangeDetail(latest) {
 }
 
 async function performBrowserRepairs(repairs, policy) {
-  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
+  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent, recoveryToolHold } of repairs) {
     // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
     // may have created a tab, and the scan has to be the state immediately before the action or
     // the duplicate rule below is deciding on a tab list that no longer exists.
@@ -4070,7 +4123,8 @@ async function performBrowserRepairs(repairs, policy) {
         // leftover, not the person's draft (#2074).
         const own = Array.isArray(ownSent) ? { ownSent } : {};
         const check = inspectTurn ? await tabReply(target.id,
-          { type: 'clf-repair-check', conversationId, draftOnly, ...own }, documentId ? { documentId } : undefined) : null;
+          { type: 'clf-repair-check', conversationId, draftOnly,
+            ...(typeof recoveryToolHold === 'boolean' ? { recoveryToolHold } : {}), ...own }, documentId ? { documentId } : undefined) : null;
         if (check?.cleared === 'own-sent') await call(`/status?repairCleared=${encodeURIComponent(token)}`);
         if (check?.safe === false) {
           // The repair stays handed for the next pass; the app logs once why the page held it.
@@ -4078,9 +4132,15 @@ async function performBrowserRepairs(repairs, policy) {
           continue;
         }
         const claim = await call('/repairs/claim', { method: 'POST', body: JSON.stringify({ token }) });
-        if (!claim.ok || claim.data?.allowed !== true) continue;
+        if (!claim.ok || claim.data?.allowed !== true) {
+          if (claim.data?.recoveryToolHold === true)
+            await call(`/status?repairHeld=${encodeURIComponent(token)}&why=tool-running`);
+          continue;
+        }
         if (target && !suspended) {
           const latest = inspectTurn ? await tabReply(target.id, { type: 'clf-repair-check', conversationId, draftOnly, ...own,
+            ...(typeof claim.data?.recoveryToolHold === 'boolean' ? { recoveryToolHold: claim.data.recoveryToolHold }
+              : typeof recoveryToolHold === 'boolean' ? { recoveryToolHold } : {}),
             ...(check?.safe === true ? { expected: { revision: check.revision, turnId: check.turnId, questionId: check.questionId } } : {}) },
             documentId ? { documentId } : undefined) : null;
           const tab = await chrome.tabs.get(target.id);
@@ -4610,6 +4670,56 @@ function approvalQuery(message) {
 }
 
 const HANDLERS = {
+  /** An exact live ChatGPT tab, never a website, owns these queue controls. */
+  async queue_manage(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const tab = await chrome.tabs.get(source.tab);
+    const chatId = conversationFromUrl(tab.url);
+    if (!chatId || chatId !== message.conversationId || !ownsDocument(source))
+      return { ok: false, error: 'wrong_chat' };
+    const action = message.action;
+    if (!['list', 'edit', 'cancel', 'reorder'].includes(action)) return { ok: false, error: 'bad_queue_action' };
+    const payload = { conversationId: chatId, action };
+    if (action === 'edit' || action === 'cancel') {
+      if (!/^[a-f0-9-]{36}$/i.test(String(message.id || ''))) return { ok: false, error: 'bad_queue_id' };
+      payload.id = message.id;
+    }
+    if (action === 'edit') {
+      if (typeof message.text !== 'string' || !message.text.trim() || message.text.length > 16000)
+        return { ok: false, error: 'bad_queue_text' };
+      payload.text = message.text;
+    }
+    if (action === 'reorder') {
+      if (!Array.isArray(message.ids) || !message.ids.length || message.ids.length > 100 ||
+          message.ids.some(id => typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)))
+        return { ok: false, error: 'bad_queue_order' };
+      payload.ids = message.ids;
+    }
+    const result = await call('/input/queue-manage', { method: 'POST', body: JSON.stringify(payload) });
+    if (!ownsDocument(source) || conversationFromUrl((await chrome.tabs.get(source.tab)).url) !== chatId)
+      return { ...result, stale: true };
+    return result;
+  },
+  /** No browser page can bypass the extension's document and concrete chat identity. */
+  async queue_input(message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    const tab = await chrome.tabs.get(source.tab);
+    const chatId = conversationFromUrl(tab.url);
+    if (!chatId || chatId !== message.conversationId || !ownsDocument(source)) return { ok: false, error: 'wrong_chat' };
+    if (!/^[0-9a-f-]{36}$/i.test(String(message.id || '')) ||
+        !Number.isSafeInteger(message.dueAt) || typeof message.text !== 'string' ||
+        message.text.trim().length < 1 || message.text.length > 16000 ||
+        !['after-turn', 'after-goal'].includes(message.delivery)) return { ok: false, error: 'bad_queue_request' };
+    const result = await call('/input/queue', { method: 'POST', body: JSON.stringify({
+      id: message.id, dueAt: message.dueAt, text: message.text,
+      conversationId: chatId, delivery: message.delivery, afterGoal: message.delivery === 'after-goal'
+    }) });
+    // A navigation can invalidate a page while the app writes. The durable receipt
+    // still belongs to its original chat; never claim a stale draft was cleared.
+    if (!ownsDocument(source) || conversationFromUrl((await chrome.tabs.get(source.tab)).url) !== chatId)
+      return { ...result, stale: true };
+    return result;
+  },
   // Only the tab this worker opened for that exact request may report on it. Creating the Project
   // navigates that tab to the Project's own page, which drops the marker, so the owner is kept.
   async project_create(message, _sender, source) {
@@ -5681,6 +5791,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'stop_redeem',
     'stop_ack',
     'desktop_input',
+    'queue_input',
+    'queue_manage',
     'page_note',
     'model_catalog',
     'project_catalog',
