@@ -61,6 +61,8 @@ const CORRELATIONS_STATE = 'request-correlations';
 const CORRELATIONS_STATE_VERSION = 7;
 
 const byRequest = new Map<string, RequestCorrelation>();
+// Live turn evidence has the lifetime of its native request owner and is never restored.
+const pageTurns = new WeakMap<RequestCorrelation, string | null>();
 // Derived indexes, never independent ownership: every binding points to a native proof.
 const byProviderSession = new Map<string, string | null>();
 const pendingProviderSessions = new Map<string, { requestId: string; keys: Set<string> }>();
@@ -444,6 +446,19 @@ export function observeRequestCorrelations(
     logWarn(`request worker ownership reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);
   });
   return results;
+}
+
+export function recordRequestPageTurn(requestId: string, sessionId: string, conversationId: string, turnId: string): void {
+  const owner = byRequest.get(joinKey(requestId));
+  if (!owner || owner.sessionId !== sessionId || owner.conversationId !== conversationId) return;
+  const previous = pageTurns.get(owner);
+  if (previous === undefined) pageTurns.set(owner, turnId);
+  else if (previous !== turnId) pageTurns.set(owner, null);
+}
+
+export function requestPageTurn(requestId: string): string | null {
+  const owner = byRequest.get(joinKey(requestId));
+  return owner ? pageTurns.get(owner) ?? null : null;
 }
 
 /** Exact request-id lookup. An id no page has proved yet resolves to null. */

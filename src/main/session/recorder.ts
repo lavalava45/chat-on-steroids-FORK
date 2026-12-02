@@ -82,6 +82,8 @@ import {
   observeRequestCorrelations,
   onRequestCorrelation,
   requestCorrelation,
+  recordRequestPageTurn,
+  requestPageTurn,
   resetCorrelationRegistryForTests,
 } from './correlation.js';
 import { RESUME_CLAIM_WINDOW_MS, dispatchedResumeFromSession, dispatchedResumeMarkerIn, resumeOpeningChat } from './resume-gate.js';
@@ -95,7 +97,7 @@ interface LiveConversation {
   /** Recording-only workflow continuity, advanced solely by explicit continued turn ends. */
   recordingLineage?: RecordingLineage;
   /** Fresh page proof in this process, not reconstructed from historical turns. */
-  pageRequest?: { requestId: string; at: number; createAt?: number; turnId?: string; pageNamedTurn?: true };
+  pageRequest?: { requestId: string; at: number; createAt?: number; turnId?: string };
   questionId?: string;
   questionOrigin?: number;
   questionAt?: number;
@@ -952,6 +954,8 @@ function noteCallEvidence(
   let stored = false;
   for (const [index, call] of evidencedCalls.entries()) {
     const result = results[index]!;
+    if (turnId && (result === 'stored' || result === 'same'))
+      recordRequestPageTurn(call.requestId, sessionId, conversationId, turnId);
     if (result === 'refused') {
       // A note, not a problem. Nothing is lost when a claim is refused - the calls under this id
       // go on reaching the conversation that proved it - so this must not join the count of
@@ -976,7 +980,7 @@ function noteCallEvidence(
           requestId: call.requestId,
           at: observedAt,
           ...(createAt !== undefined ? { createAt } : {}),
-          ...(turnId ? { turnId, pageNamedTurn: true as const } : {})
+          ...(turnId ? { turnId } : {})
         };
       }
       logInfo(`request attribution: ${call.requestId} -> conversation ${conversationId}`);
@@ -992,7 +996,7 @@ function noteCallEvidence(
           requestId: call.requestId,
           at: observedAt,
           ...(createAt !== undefined ? { createAt } : {}),
-          turnId, pageNamedTurn: true
+          turnId
         };
       }
     }
@@ -1000,13 +1004,12 @@ function noteCallEvidence(
   return stored;
 }
 
-/** Only the live page binding for this native request can identify a late-starting turn. */
+/** Require an explicit page binding for this request and the current recorded turn. */
 export function liveRequestTurn(sessionId: string, conversationId: string, requestId: string): string | null {
   const live = conversations.get(conversationId);
   const owner = requestCorrelation(requestId);
-  if (!live || live.sessionId !== sessionId || owner?.sessionId !== sessionId ||
-      owner.conversationId !== conversationId || live.pageRequest?.requestId !== requestId ||
-      !live.pageRequest.pageNamedTurn || live.pageRequest.turnId !== live.turnId) return null;
+  if (!live?.turnId || live.sessionId !== sessionId || owner?.sessionId !== sessionId ||
+      owner.conversationId !== conversationId || requestPageTurn(requestId) !== live.turnId) return null;
   return live.turnId;
 }
 

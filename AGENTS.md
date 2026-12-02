@@ -976,6 +976,12 @@ messages and sequence anchors. Startup never restores exact ownership from provi
 Provisional placement retains the same request-id stream diagnostics as Unattributed activity:
 its log names an observed stream path, or says no matching trace was observed. A later trace
 is also logged through `request-trace.ts`; trace paths never establish caller ownership.
+
+For Stop and guarded Plugins writes, explicit browser request-to-turn evidence follows
+each native request owner in memory. A later request in the same chat cannot overwrite
+it. Contradictory turn claims disqualify the request. The guard still requires that
+the proven turn is presently active in the same session and checks Stop and Block.
+Conversation-only evidence and recovered history cannot authorize a turn.
 Storage failures during attribution repair use the existing repair timer for one delayed
 in-process retry (one second) per page-evidence/startup trigger. The retry rereads durable
 history and the exact correlation registry; it cannot promote calls without proof. A repeated

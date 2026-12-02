@@ -14,6 +14,8 @@ import {
   observeRequestCorrelation,
   observeRequestCorrelations,
   requestCorrelation,
+  recordRequestPageTurn,
+  requestPageTurn,
   awaitRequestCorrelation,
   restoreRequestCorrelations,
   resetCorrelationRegistryForTests
@@ -245,11 +247,18 @@ describe('request correlation ownership', () => {
       })
     ).toBe('same');
 
+    recordRequestPageTurn(refreshedId, 'session-a', 'conv-a', 'active-turn');
+    recordRequestPageTurn('wfr_fill_0', 'session-a', 'conv-a', 'old-turn');
+    expect(requestPageTurn('wfr_fill_0')).toBe('old-turn');
     observeRequestCorrelation(correlation('wfr_newest', 100_001));
 
     expect(requestCorrelation(refreshedId)?.conversationId).toBe('conv-a');
     expect(requestCorrelation(refreshedId)?.observedAt).toBe(100_000);
     expect(requestCorrelation('wfr_fill_0')).toBeNull();
+    expect(requestPageTurn(refreshedId)).toBe('active-turn');
+    expect(requestPageTurn('wfr_fill_0')).toBeNull();
+    observeRequestCorrelation(correlation('wfr_fill_0', 100_002));
+    expect(requestPageTurn('wfr_fill_0')).toBeNull();
   });
 
   // #2133: a page scan re-sights the same requests all the time, and every re-sighting that only moved a

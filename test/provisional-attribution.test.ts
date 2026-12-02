@@ -12,7 +12,7 @@ import { observeProviderSessionRequest, requestCorrelation, restoreRequestCorrel
 import { captureRecordingContext, flushRecorder, freshCallOrigin, liveRequestTurn, onSessionChange, recordChatObservations,
   recordRequestEvidence, recordToolCall, recordingContextCurrent, repairDeterministicAttribution,
   resetRecorderForTests, sessionForConversation } from '../src/main/session/recorder.js';
-import { flushSessions, getSession, indexedSessions, initSessionStore, readAsset, readEvents, rebindSession,
+import { flushSessions, getSession, indexedSessions, initSessionStore, markHostStopRequestedTurn, readAsset, readEvents, rebindSession,
   resetSessionStoreForTests, unsetSessionRootForTests } from '../src/main/session/store.js';
 import { dispatch, ok } from '../src/main/mcp/kernel.js';
 import { withInboundRequestId } from '../src/main/mcp/inbound.js';
@@ -79,6 +79,7 @@ it('does not grant a late Stop-status caller the mutation authority of a newer t
   await recordChatObservations(chat, [{ kind: 'turn_end', time: Date.now(), turnId: 'turn-a', outcome: 'completed' },
     { kind: 'turn_start', time: Date.now() + 1, turnId: 'turn-b' }]);
   await proveTurn('new-request', 'turn-b');
+  await Promise.all([proveTurn('parallel-request-1', 'turn-b'), proveTurn('parallel-request-2', 'turn-b')]);
   expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
   const server = new McpServer({ name: 'stop-test', version: '1' });
   const registrar = createRegistrar(server, { roots: [], caps: DEFAULT_CAPABILITIES, readOnly: false, sessionTools: false, agentTools: false, exposedFinishTool: false }, 'core');
@@ -91,9 +92,19 @@ it('does not grant a late Stop-status caller the mutation authority of a newer t
     return trackInFlight(context, () => runInCallContext(context, () => invoke({} as never)));
   };
   try {
-    expect((await check('new-request')).structuredContent).toEqual({ state: 'running', turnId: 'turn-b', safeToMutate: true, sessionId, conversationId: chat, nativeCancellationConfirmed: false });
+    const running = { state: 'running', turnId: 'turn-b', safeToMutate: true, sessionId, conversationId: chat, nativeCancellationConfirmed: false };
+    for (const result of await Promise.all(['new-request', 'parallel-request-1', 'parallel-request-2'].map(check)))
+      expect(result.structuredContent).toEqual(running);
     expect((await check(oldRequest)).structuredContent).toMatchObject({ state: 'unknown', safeToMutate: false });
     expect((await check(null)).structuredContent).toMatchObject({ state: 'unknown', safeToMutate: false });
+    await begin('chat-other');
+    expect(liveRequestTurn(sessionId, chat, 'page-chat-other-turn-a')).toBeNull();
+    await proveTurn(oldRequest, 'turn-b');
+    expect(liveRequestTurn(sessionId, chat, oldRequest)).toBeNull();
+    expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
+    expect(await markHostStopRequestedTurn(sessionId, chat, 'turn-b')).toBe(true);
+    for (const result of await Promise.all(['new-request', 'parallel-request-1'].map(check)))
+      expect(result.structuredContent).toMatchObject({ state: 'stop_requested', safeToMutate: false });
   } finally { await server.close(); }
 });
 
