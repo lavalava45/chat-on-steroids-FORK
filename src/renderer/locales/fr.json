@@ -1944,6 +1944,8 @@
   "For developers": "Pour les développeurs",
   "Troubleshooting details and access for tools on this computer.": "Détails de dépannage et accès pour les outils de cet ordinateur.",
   "Show turn boundaries and recovery events in the chat.": "Afficher les limites de tour et les événements de récupération dans la discussion.",
+  "Trace turn identity": "Tracer l’identité des tours",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "Consigner dans app.log les preuves détaillées des requêtes et des tours du navigateur pour le diagnostic. Ne modifie ni Stop ni les autorisations.",
   "Local control API": "API de contrôle locale",
   "Let agents on this computer read app status and chats.": "Permettre aux agents de cet ordinateur de lire l’état de l’app et les chats.",
   "Allow actions": "Autoriser les actions",

@@ -20874,8 +20874,11 @@ describe('connector identity through the bridge', () => {
     const info = vi.spyOn(logger, 'logInfo');
     const scan = 'empty generating=0 startedGenerating=0 turns=0 ownedPageTurn=0 activeLocalTurnId=none activeTurnIndex=-1';
     const shell = 'pageTurn=test-turn result=no-mapping live=absent mapping=absent selected=3 currentPath=-1 pathResult=not-checked requests=0';
-    vi.stubEnv('COS_TRACE_STOP_TURN', conversationId);
+    const before = getConfig();
+    await saveConfig({ ...before, ui: { ...before.ui, traceStopTurns: true } });
     try {
+      expect((await request('GET', '/settings')).body.stopTurnTrace).toBe('1');
+      expect((await request('GET', '/activity?conversationId=' + conversationId)).body.stopTurnTrace).toBe('1');
       const reply = await request('POST', '/events', { body: { conversationId,
         events: [{ kind: 'request_trace', fiberScan: scan, shellRequestTrace: shell },
           { kind: 'request_trace', fiberScan: 'invalid', shellRequestTrace: 'invalid' }] } });
@@ -20885,8 +20888,15 @@ describe('connector identity through the bridge', () => {
       expect(info.mock.calls.map(([line]) => line).filter(line => line.includes('shell-request/')))
         .toEqual([`stop-turn trace - chat=${conversationId} shell-request/test-turn: ${shell}`]);
       expect(await findSessionByConversation(conversationId)).toBeNull();
+      await saveConfig({ ...before, ui: { ...before.ui, traceStopTurns: false } });
+      expect((await request('GET', '/settings')).body.stopTurnTrace).toBe('');
+      expect((await request('GET', '/activity?conversationId=' + conversationId)).body.stopTurnTrace).toBe('');
+      info.mockClear();
+      await request('POST', '/events', { body: { conversationId,
+        events: [{ kind: 'request_trace', fiberScan: scan, shellRequestTrace: shell }] } });
+      expect(info.mock.calls.map(([line]) => line).filter(line => line.startsWith('stop-turn trace '))).toEqual([]);
     } finally {
-      vi.unstubAllEnvs();
+      await saveConfig(before);
       info.mockRestore();
     }
   });

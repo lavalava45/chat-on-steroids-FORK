@@ -1880,6 +1880,8 @@
   "For developers": "Dành cho nhà phát triển",
   "Troubleshooting details and access for tools on this computer.": "Chi tiết khắc phục sự cố và quyền truy cập cho công cụ trên máy này.",
   "Show turn boundaries and recovery events in the chat.": "Hiển thị ranh giới lượt và sự kiện khôi phục trong cuộc trò chuyện.",
+  "Trace turn identity": "Theo dõi định danh lượt",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "Ghi bằng chứng chi tiết về yêu cầu và lượt của trình duyệt vào app.log để khắc phục sự cố. Không thay đổi thao tác dừng hoặc quyền.",
   "Local control API": "API điều khiển cục bộ",
   "Let agents on this computer read app status and chats.": "Cho phép tác nhân trên máy này đọc trạng thái ứng dụng và các cuộc trò chuyện.",
   "Allow actions": "Cho phép thao tác",

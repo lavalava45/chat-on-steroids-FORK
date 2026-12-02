@@ -1912,6 +1912,8 @@
   "For developers": "Für Entwickler",
   "Troubleshooting details and access for tools on this computer.": "Details zur Fehlersuche und Zugriff für Tools auf diesem Computer.",
   "Show turn boundaries and recovery events in the chat.": "Durchlaufgrenzen und Wiederherstellungen im Chat anzeigen.",
+  "Trace turn identity": "Durchlaufidentität protokollieren",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "Detaillierte Browseranfragen und Durchlaufnachweise zur Fehlersuche in app.log protokollieren. Stop und Berechtigungen bleiben unverändert.",
   "Local control API": "Lokale Steuerungs-API",
   "Let agents on this computer read app status and chats.": "Agenten auf diesem Computer dürfen App-Status und Chats lesen.",
   "Allow actions": "Aktionen erlauben",

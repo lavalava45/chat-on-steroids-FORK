@@ -1880,6 +1880,8 @@
   "For developers": "開発者向け",
   "Troubleshooting details and access for tools on this computer.": "トラブルシューティングの詳細と、このコンピューター上のツールへのアクセス。",
   "Show turn boundaries and recovery events in the chat.": "ターンの境界と復旧イベントをチャットに表示します。",
+  "Trace turn identity": "ターン識別のトレース",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "トラブルシューティング用にブラウザーのリクエストとターンの詳細な証拠を app.log に記録します。停止や権限は変更しません。",
   "Local control API": "ローカル制御API",
   "Let agents on this computer read app status and chats.": "このコンピューター上のエージェントにアプリの状態とチャットの読み取りを許可します。",
   "Allow actions": "操作を許可",

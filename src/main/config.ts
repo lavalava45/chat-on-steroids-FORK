@@ -384,6 +384,7 @@ const configSchema = z.object({
       return false;
     }),
     developerMode: z.boolean().optional(),
+    traceStopTurns: z.boolean().default(false).catch(false),
     playfulStatus: z.boolean().optional(),
     playfulContinue: z.boolean().optional(),
     announceTurns: z.boolean().optional(),
@@ -713,7 +714,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     ui: { minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', chromeSilentDebugger: false, turnNotifications: true, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', followUp: 'steer', enterSends: true, browserBridgePort: 'auto', autoContinue: true, followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
-      chatBrowser: 'chrome' },
+      chatBrowser: 'chrome', traceStopTurns: false },
     sessions: { ...DEFAULT_SESSIONS },
     compaction: { ...DEFAULT_COMPACTION },
     multiAgent: { ...FIRST_LAUNCH_MULTI_AGENT },

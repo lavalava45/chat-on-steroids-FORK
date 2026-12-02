@@ -22118,6 +22118,26 @@ describe('one live isolated-world recorder per document', () => {
     else expect(scans).toEqual([]);
   });
 
+  it('changes turn tracing on an existing page without a reload and reports again after re-enabling', async () => {
+    let enabled = false;
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, stopTurnTrace: enabled ? '1' : '' } })
+    });
+    const scan = async () => {
+      await live!.hook.pullActivity();
+      await replyFiber([], [], null, true, live!, false, new Set(), true);
+      await live!.hook.flush();
+      return emitted(live!.sent, 'request_trace').filter(row => row.event.fiberScan?.startsWith('presentation-only')).length;
+    };
+    expect(await scan()).toBe(0);
+    enabled = true;
+    expect(await scan()).toBe(1);
+    enabled = false;
+    expect(await scan()).toBe(1);
+    enabled = true;
+    expect(await scan()).toBe(2);
+  });
+
   it('reports streaming and recorder busy while an approval card hides Stop', async () => {
     live = await harness();
     const card = live.document.createElement('div');

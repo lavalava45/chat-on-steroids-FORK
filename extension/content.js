@@ -3945,6 +3945,14 @@
   let stopTurnTraceSelector = '';
   const lastFiberScanTraces = new Map();
   const lastShellRequestTraces = new Map();
+  function setStopTurnTraceSelector(value) {
+    const next = typeof value === 'string' ? value : '';
+    if (next === stopTurnTraceSelector) return;
+    stopTurnTraceSelector = next;
+    stopTurnTraces.clear();
+    lastFiberScanTraces.clear();
+    lastShellRequestTraces.clear();
+  }
   const sightingsReported = new Set();
   /** Exact request ids the app has ACKed as owned by a concrete conversation. */
   const requestOwnersConfirmed = new Map();
@@ -4850,7 +4858,7 @@
       traceScan('route-changed', answer);
       return false;
     }
-    for (const trace of answer.shellRequestTraces) {
+    for (const trace of (stopTurnTraceSelector === '1' || stopTurnTraceSelector === askedConversation) ? answer.shellRequestTraces : []) {
       if (!trace || typeof trace.turnId !== 'string' || !/^[a-z0-9_-]{1,80}$/i.test(trace.turnId) ||
           ![trace.result, trace.live, trace.mapping, trace.pathResult].every(value => typeof value === 'string' && /^[a-z-]{1,65}$/.test(value)) ||
           ![trace.selected, trace.currentPath, trace.requests].every(value => Number.isInteger(value) && value >= -1 && value <= 9999)) continue;
@@ -7478,7 +7486,7 @@
       context = readContext(reply.data.context) || context;
       if (typeof reply.data.followOutput === 'boolean') followOutput = reply.data.followOutput;
       if (typeof reply.data.mentionCore === 'boolean') mentionCore = reply.data.mentionCore;
-      if (typeof reply.data.stopTurnTrace === 'string') stopTurnTraceSelector = reply.data.stopTurnTrace;
+      setStopTurnTraceSelector(reply.data.stopTurnTrace);
       if (typeof reply.data.mentionPlugins === 'boolean') mentionPlugins = reply.data.mentionPlugins;
       if (reply.data.goal && typeof reply.data.goal === 'object') {
         goalConfig = {
@@ -7746,7 +7754,7 @@
       context = readContext(data.context);
       if (typeof data.followOutput === 'boolean') followOutput = data.followOutput;
       if (typeof data.mentionCore === 'boolean') mentionCore = data.mentionCore;
-      if (typeof data.stopTurnTrace === 'string') stopTurnTraceSelector = data.stopTurnTrace;
+      setStopTurnTraceSelector(data.stopTurnTrace);
       if (typeof data.mentionPlugins === 'boolean') mentionPlugins = data.mentionPlugins;
       // The goal loop's settings and, while one is running, the draft itself: its stage, the
       // text OpenRouter has streamed so far, and — once it is `ready` — the message to type.

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as store from '../src/main/session/store.js';
 import { getLog } from '../src/main/logger.js';
 import { positionOf } from '../src/shared/chronology.js';
-import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
+import { defaultConfig, getConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { flushDurable, initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { observeProviderSessionRequest, requestCorrelation, restoreRequestCorrelations, resetCorrelationRegistryForTests } from '../src/main/session/correlation.js';
 import { captureRecordingContext, flushRecorder, freshCallOrigin, liveRequestTurn, onSessionChange, recordChatObservations,
@@ -63,7 +63,8 @@ it('requires the page to identify the exact request and live turn for a delayed 
 });
 
 it('traces an unbound request and its later exact page turn without changing the verdict', async () => {
-  vi.stubEnv('COS_TRACE_STOP_TURN', 'chat-a');
+  const before = getConfig();
+  await saveConfig({ ...before, ui: { ...before.ui, traceStopTurns: true } });
   try {
     const session = await begin();
     const requestId = 'page-chat-a-turn-a';
@@ -77,7 +78,7 @@ it('traces an unbound request and its later exact page turn without changing the
       expect.stringContaining('recorder: owner=same offered=turn-a accepted=turn-a'),
       expect.stringContaining('live-request-turn: sameSession=true active=turn-a proven=turn-a')
     ]));
-  } finally { vi.unstubAllEnvs(); }
+  } finally { await saveConfig(before); }
 });
 
 it('does not grant a late Stop-status caller the mutation authority of a newer turn', async () => {

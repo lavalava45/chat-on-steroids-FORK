@@ -143,7 +143,7 @@ import {
   type ChatObservation,
   type PageCallEvidence
 } from './session/recorder.js';
-import { noteRequestTraces, traceStopRequest, type RequestTrace } from './session/request-trace.js';
+import { noteRequestTraces, stopTurnTraceSelector, traceStopRequest, type RequestTrace } from './session/request-trace.js';
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
 import { approvalAnswerFor, approvalCardWaiting, noteApprovalCard, parseApprovalCard, parseApprovalResult, resetApprovalWaits, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT } from '../shared/approval-wait.js';
@@ -4403,7 +4403,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const revived = noteAgentAlive(id, 'page');
     if (revived?.report) await recordAgentMessage(revived.report, 'sent', id);
     const parsed = parseObservations(body['events']);
-    if (process.env.COS_TRACE_STOP_TURN === '1' || process.env.COS_TRACE_STOP_TURN === id) {
+    if (stopTurnTraceSelector()) {
       const wire = body['events'];
       for (const event of Array.isArray(wire) ? wire.slice(0, 500) : []) {
         if (event?.kind !== 'tool_evidence' || !Array.isArray(event.calls)) continue;
@@ -4820,6 +4820,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           userAnchors: [],
           bootstrapMessageId: null,
           nextSince: Number.isFinite(since) ? Math.max(0, since) : 0,
+          stopTurnTrace: stopTurnTraceSelector(),
           job: null,
           // Keep the tool-ownership contract identical when the durable session has no live
           // recorder attachment. The page may still be handed a repair for this conversation.
@@ -5087,7 +5088,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // "Follow new output" applies to the ChatGPT page too; the page owns the scrolling.
         followOutput: getConfig().ui.followOutput !== false,
         mentionCore: getConfig().ui.mentionCore !== false,
-        stopTurnTrace: process.env.COS_TRACE_STOP_TURN ?? '',
+        stopTurnTrace: stopTurnTraceSelector(),
         mentionPlugins: getConfig().ui.mentionPlugins === true,
         // This chat was opened by the app, so its first user message is not the user's —
         // it is the handoff brief or the worker bootstrap this app typed. The page uses
@@ -5903,7 +5904,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         context: contextView(),
         followOutput: getConfig().ui.followOutput !== false,
         mentionCore: getConfig().ui.mentionCore !== false,
-        stopTurnTrace: process.env.COS_TRACE_STOP_TURN ?? '',
+        stopTurnTrace: stopTurnTraceSelector(),
         mentionPlugins: getConfig().ui.mentionPlugins === true,
         goal: {
           enabled: getConfig().goal.enabled,

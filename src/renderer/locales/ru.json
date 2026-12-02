@@ -1978,6 +1978,8 @@
   "For developers": "Для разработчиков",
   "Troubleshooting details and access for tools on this computer.": "Сведения для диагностики и доступ для инструментов на этом компьютере.",
   "Show turn boundaries and recovery events in the chat.": "Показывать в чате границы ходов и события восстановления.",
+  "Trace turn identity": "Трассировка идентификации ходов",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "Записывать в app.log подробные сведения о привязке запросов браузера к ходам для диагностики. Не изменяет Stop и разрешения.",
   "Local control API": "Локальный API управления",
   "Let agents on this computer read app status and chats.": "Разрешить агентам на этом компьютере читать состояние приложения и чаты.",
   "Allow actions": "Разрешить действия",

@@ -1912,6 +1912,8 @@
   "For developers": "Geliştiriciler için",
   "Troubleshooting details and access for tools on this computer.": "Sorun giderme ayrıntıları ve bu bilgisayardaki araçlar için erişim.",
   "Show turn boundaries and recovery events in the chat.": "Tur sınırlarını ve kurtarma olaylarını sohbette göster.",
+  "Trace turn identity": "Tur kimliğini izle",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "Sorun giderme için tarayıcı istekleri ve tur kanıtlarını ayrıntılı olarak app.log dosyasına kaydet. Durdurma veya izinleri değiştirmez.",
   "Local control API": "Yerel kontrol API'si",
   "Let agents on this computer read app status and chats.": "Bu bilgisayardaki ajanların uygulama durumunu ve sohbetleri okumasına izin ver.",
   "Allow actions": "Eylemlere izin ver",

@@ -44,6 +44,20 @@ describe('browser bridge port config', () => {
 });
 
 describe('settings migration', () => {
+  it('defaults turn tracing off for fresh, legacy and damaged settings and persists both choices', async () => {
+    const fresh = defaultConfig();
+    expect(fresh.ui.traceStopTurns).toBe(false);
+    const { traceStopTurns: _, ...legacyUi } = fresh.ui;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, ui: legacyUi }), 'utf8');
+    expect((await loadConfig()).ui.traceStopTurns).toBe(false);
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, ui: { ...fresh.ui, traceStopTurns: 'yes' } }), 'utf8');
+    expect((await loadConfig()).ui.traceStopTurns).toBe(false);
+    for (const traceStopTurns of [true, false]) {
+      await saveConfig({ ...fresh, ui: { ...fresh.ui, traceStopTurns } });
+      expect((await loadConfig()).ui.traceStopTurns).toBe(traceStopTurns);
+    }
+  });
+
   it('defaults unattributed notice suppression to off and preserves an explicit choice', async () => {
     const fresh = defaultConfig();
     expect(fresh.mcp.suppressUnattributedNotices).toBe(false);

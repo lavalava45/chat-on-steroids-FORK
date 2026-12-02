@@ -1880,6 +1880,8 @@
   "For developers": "開發者選項",
   "Troubleshooting details and access for tools on this computer.": "疑難排解資訊，以及本機工具的存取權。",
   "Show turn boundaries and recovery events in the chat.": "在聊天中顯示回合邊界和恢復事件。",
+  "Trace turn identity": "追蹤回合身分",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "將詳細的瀏覽器請求和回合證據寫入 app.log 以排查問題。不改變停止操作或權限。",
   "Local control API": "本機控制 API",
   "Let agents on this computer read app status and chats.": "允許這台電腦上的代理讀取應用程式狀態與聊天。",
   "Allow actions": "允許操作",

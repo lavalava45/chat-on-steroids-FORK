@@ -1880,6 +1880,8 @@
   "For developers": "개발자용",
   "Troubleshooting details and access for tools on this computer.": "문제 해결 정보와 이 컴퓨터의 도구를 위한 접근 권한입니다.",
   "Show turn boundaries and recovery events in the chat.": "채팅에 턴 경계와 복구 이벤트를 표시합니다.",
+  "Trace turn identity": "턴 식별 추적",
+  "Log detailed browser request and turn evidence to app.log for troubleshooting. Does not change Stop or permissions.": "문제 해결을 위해 브라우저 요청 및 턴의 상세 증거를 app.log에 기록합니다. 중지 또는 권한은 변경하지 않습니다.",
   "Local control API": "로컬 제어 API",
   "Let agents on this computer read app status and chats.": "이 컴퓨터의 에이전트가 앱 상태와 채팅을 읽을 수 있도록 허용합니다.",
   "Allow actions": "작업 허용",

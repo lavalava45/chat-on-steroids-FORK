@@ -2327,6 +2327,25 @@ it('shows startup bind errors in the existing Setup status and clears them after
   expect(status.textContent).toContain('8768'); expect(status.textContent).not.toContain('EADDRINUSE');
 });
 
+it('saves the independent turn identity trace switch and reflects a later Off state', async () => {
+  const calls: any[] = [];
+  const mounted = await mountChat({}, [], { saveSettings: (patch: any) => {
+    calls.push(structuredClone(patch));
+    return Promise.resolve({ ok: true, data: { ...mounted.state, config: { ...mounted.state.config, ...structuredClone(patch) } } });
+  } });
+  const w = mounted.window;
+  const control = w.document.getElementById('traceStopTurns') as HTMLInputElement;
+  expect(control.checked).toBe(false);
+  control.checked = true;
+  control.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await waitFor(() => expect(calls[0]?.ui.traceStopTurns).toBe(true));
+  await settle();
+  expect((w.document.getElementById('developerMode') as HTMLInputElement).checked).toBe(false);
+  control.checked = false;
+  control.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await waitFor(() => expect(calls[1]?.ui.traceStopTurns).toBe(false));
+});
+
 it('keeps a switch the person changed while its save is pending, even after focus moved and an older state arrived', async () => {
   // CodeRabbit on #1443: an older state push used to reset the switch once focus had left it,
   // and the next save then read the reset value and undid the person's choice.

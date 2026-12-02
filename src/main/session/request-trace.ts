@@ -1,4 +1,5 @@
 import { logInfo } from '../logger.js';
+import { getConfig } from '../config.js';
 
 /**
  * #1752 diagnostics. A connector call can carry a request id that no page reported as its turn's
@@ -12,10 +13,16 @@ export interface RequestTrace { requestId: string; path: string }
 const MAX = 256;
 const stopTraceStates = new Map<string, string>();
 
-/** Opt-in diagnostic only. Select a single conversation, or use 1 for a fresh-chat run. */
+/** The saved developer setting is the only authority; the wire value retains the existing protocol. */
+export function stopTurnTraceSelector(): string {
+  if (getConfig().ui.traceStopTurns === true) return '1';
+  stopTraceStates.clear();
+  return '';
+}
+
+/** Opt-in diagnostic only; never participates in request or Stop authority. */
 export function traceStopRequest(conversationId: string, requestId: string, stage: string, detail: string): void {
-  const selector = process.env.COS_TRACE_STOP_TURN;
-  if (selector !== '1' && selector !== conversationId) return;
+  if (!stopTurnTraceSelector()) return;
   const key = `${conversationId}/${requestId}/${stage}`;
   if (stopTraceStates.get(key) === detail) return;
   stopTraceStates.set(key, detail);

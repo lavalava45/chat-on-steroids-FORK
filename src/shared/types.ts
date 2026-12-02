@@ -176,6 +176,8 @@ export interface UiPrefs {
   finishHoldOnStop?: boolean;
   finishLeadMinutes?: number;
   developerMode?: boolean;
+  /** Opt-in, bounded diagnostic logging of exact browser request/turn evidence. */
+  traceStopTurns?: boolean;
   /** Rotating joke words instead of "Working" in a chat's status line. Off by default. */
   playfulStatus?: boolean;
   /** Screen readers hear "Reply finished" when a turn completes in the open chat. Off by default. */

@@ -7066,6 +7066,14 @@ file in the PR (CONTRIBUTING.md "Clean contents"). Keep security reproductions/p
 session material out of public docs and fixtures; follow `SECURITY.md`. Do not package, install,
 commit or publish merely because a source/documentation task was requested.
 
+Settings → General → For developers → Trace turn identity is a separate opt-in diagnostic
+(`ui.traceStopTurns`, false for fresh, legacy and damaged settings). The config is authoritative;
+the Bridge projects its current value in /settings and /activity even without a recorder attachment.
+The companion resets its diagnostic deduplication on a setting change. The bounded trace in app.log
+covers shell mapping and request metadata, Fiber scans and exact request-to-turn admission;
+it records identifiers, decision codes and counts, not message content. Neither the trace nor
+its switch can prove ownership or grant tool access. A normal EXE launch needs no diagnostic script.
+
 Runtime data is under Electron userData: `%APPDATA%/chat-on-steroids` on Windows,
 `~/Library/Application Support/chat-on-steroids` on macOS and the XDG config location on Linux.
 Inspect exact session/state files (§4), never edit live ledgers as a repair shortcut. `logger.ts`
