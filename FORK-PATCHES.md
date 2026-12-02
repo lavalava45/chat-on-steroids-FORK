@@ -24,6 +24,15 @@
 - Retired ChatGPT Projects mirror, two-profile/dual-slot experiments, obsolete discovery wording WIP: not included.
 - Old fail-first test trees are not active tests. Retained one additional meaningful regression for late anonymous calls; corresponding tests from other trees already present in integrated source.
 
+## Совместимость разметки и диагностика Stop — 02.12.2026
+
+- Upstream [#2363](https://github.com/totec448-spec/chat-on-steroids/pull/2363) `85e37ab3` перенесён коммитом `e8e876f5`. Он восстанавливает чтение обменов при ключе первого сообщения и позиционных ключах поиска.
+- Upstream [#2367](https://github.com/totec448-spec/chat-on-steroids/pull/2367) `2605deed` перенесён коммитом `7cd54bd6`. DOM-адаптер и Fiber распознают основной контейнер с `data-app-shell-focus-area="main"`. Оба исходных коммита имеют общей базой `23c6d1b5`. #2330 не является их зависимостью. Оба переноса сохраняют оригинальные ссылки на коммиты через `cherry-pick -x`.
+- `5623e854` остаётся в истории. `63e0fb8c` добавляет диагностику `refreshFiber()` через существующий канал `request_trace`. При `COS_TRACE_STOP_TURN=1` или заданном ID чата лог показывает результат сканирования, число читаемых обменов, `generating` до и после ожидания, `ownedPageTurn`, `activeLocalTurnId` и `activeTurnIndex`. Пустые, недоступные и презентационные сканы видны до выхода из соответствующей ветки. Смена сеанса по-прежнему отбрасывает снимок. Диагностика не участвует в допуске к записи.
+- Проверки прошли на `63e0fb8c`. Семь наборов дали 332 PASS, включая все 181 shell-тест, Stop, корреляцию, Continue, права Plugins и гонки Goal. Целевой прогон Bridge и content-script дал 27 PASS, включая Compact & Resume и новые тесты пустого скана. Прошли TypeScript, сборка Windows x64 и packaged native smoke.
+- Portable собрана в `COS/_cos-build-2.1.57-20261202-shell-stop-trace/release/win-unpacked`. Проверены основной ASAR и расширение `110f1caa8386`. Для живой диагностики этот отпечаток должен появиться в строке подключения в `app.log`.
+- Открыт живой P0. Тесты воспроизводят исправленные варианты разметки. Для реального запроса требуется повторный `session_stop_status` в Chrome с включённой диагностикой и проверка цепочки от `fiber-scan` до решения Stop.
+
 ## Stabilization — 2026-12-02
 
 Five fork-specific failures reproduced before fixing, with focused regressions passing after the fixes:
