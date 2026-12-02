@@ -16,6 +16,8 @@
 | Goal completion evidence | goal-completion-evidence.ts, goal-completion-adapters.ts, goal.ts, session/finish.ts | Native test/patch receipts and PaintPilot adapter; no automatic STOP on proven debt. goal-completion-evidence, goal-native-completion, painting-guard-continuation. |
 | Plugins owner transfer / publication | plugins/manager.ts, exposure.ts, retained-results.ts, mcp/surfaces.ts, tools-plugins.ts | Rebind, exact ownership, bounded fairness/publication, retained results. plugins-manager, plugin-exposure-budget, plugin-retained-results. |
 | Optional quiet Chrome / legacy project migration | browser.ts, config.ts, renderer, chatgpt-project-catalog.ts | Preserve actual upstream native project ownership; no retired mirror. browser, chatgpt-project-link, renderer tests. |
+| Developer Trace | request-trace.ts, bridge.ts, config/IPC, extension/content.js | `b759a568`; persistent opt-in, bounded diagnostics, no permission changes. |
+| Local Control API automation | control-actions.ts, bridge.ts, goal.ts, shared/control-api.ts | Exact current conversation, existing durable mode switch, live action permission, Stop/Block/role fences; control-api-actions and goal-control-race tests. |
 
 ## Excluded or upstream-owned
 

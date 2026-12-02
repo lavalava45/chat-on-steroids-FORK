@@ -1522,13 +1522,16 @@ export async function setGoalSwitchNow(
   on: boolean,
   afterTurn?: boolean,
   /** Who changed it, for the log line an accepted change writes (#1882). */
-  from?: string, accepted?: (current: () => boolean) => void
+  from?: string, accepted?: (current: () => boolean) => void,
+  /** External exact-conversation policy writes can require admission and absolute Normal. */
+  options?: { assertAdmission: (targetConversationId: string) => void; allModesOff?: boolean }
 ): Promise<{ enabled: boolean; mode: GoalMode }> {
+  options?.assertAdmission(conversationId);
   if (goalObjectiveSavePending(conversationId)) {
     invalidateGoalControlWrites(pendingGoalObjectives, [conversationId]);
     invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
   }
-  if (!on && goalSwitchFor(conversationId).mode === which) {
+  if (!on && (options?.allModesOff || goalSwitchFor(conversationId).mode === which)) {
     invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
   }
   return saveGoalControl<{ enabled: boolean; mode: GoalMode }>(
@@ -1537,11 +1540,13 @@ export async function setGoalSwitchNow(
     GOAL_SWITCHES_STATE,
     snapshotGoalSwitches,
     (targetConversationId) => {
+      options?.assertAdmission(targetConversationId);
       const before = goalSwitches.get(targetConversationId);
       if (before?.role === 'decision') return { result: { enabled: false, mode: before.mode } };
       const was = goalSwitchFor(targetConversationId);
       const fenced = hasObjectiveFence(before);
-      const next = fenced ? { enabled: false, mode: on ? which : was.mode } : applyGoalSwitch(was, which, on);
+      const next = fenced || (!on && options?.allModesOff)
+        ? { enabled: false, mode: on ? which : was.mode } : applyGoalSwitch(was, which, on);
       const staged = new Map(goalSwitches);
       staged.set(targetConversationId, { enabled: next.enabled, mode: next.mode,
         ...(fenced ? { pendingObjective: null } : {}),
@@ -1551,6 +1556,7 @@ export async function setGoalSwitchNow(
       return {
         snapshot: goalSwitchesSnapshot(staged),
         publish: () => {
+          options?.assertAdmission(targetConversationId);
           const armedBefore = goalArmedFor(targetConversationId);
           publishGoalSwitches(staged);
           accepted?.(() => goalSwitches.get(targetConversationId) === staged.get(targetConversationId));

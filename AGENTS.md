@@ -6540,7 +6540,15 @@ null and ChatGPT its own selection), `POST /v1/inputs/{id}/cancel`, and
 `stopSessionTurn` exactly as the Stop button does (Goal/Loop off, a 202 with the chat's `live`,
 409 `turn_not_running` when that answer is no longer running; the recorded `turn_end` is the proof
 it ended. When the record holds the turn open and no browser holds the chat, `endUnreachableTurn` ends it
-as `stopped` in the record, since no page ever will, and the Stop's own cleanup follows, #2284). They need a second switch, `controlApi.allowActions`, off by
+as `stopped` in the record, since no page ever will, and the Stop's own cleanup follows, #2284).
+`POST /v1/sessions/{id}/automation` takes the current `conversationId` plus `mode` (`off`, `goal`,
+`loop`). It uses the same `setSessionAutomation` owner as the app, with an exact-session
+mutation fence for the durable switch and live admission checks at staging and publication.
+Normal disables the mode current at that boundary. A stale or moving session, worker/helper,
+or revoked actions permission is refused; On also refuses a blocked chat, a Stop in admission
+or pending for that exact turn, or an unfinished named-objective save. It never changes the
+objective, Block or Stop authority, or starts a new chat. Success returns the current projected
+`live` mode, not proof of a Goal decision or subsequent Send. They need a second switch, `controlApi.allowActions`, off by
 default, which never outlives `enabled`: the config schema enforces it on load and on every write
 (`enabled:false` stores `allowActions:false`, and each field repairs on its own), and the settings
 merge mirrors it. Turning the API off revokes actions, and turning it back on leaves them off. The

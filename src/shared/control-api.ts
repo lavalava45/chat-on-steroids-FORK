@@ -30,7 +30,7 @@ export const CONTROL_API_ROUTES = [
  */
 export const CONTROL_API_ACTION_ROUTES = ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel',
   'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack',
-  'POST /v1/sessions/{id}/stop'] as const;
+  'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation'] as const;
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
 export interface ControlApiEndpoint {
@@ -397,5 +397,17 @@ export interface ControlApiStopResult {
    * The chat right after the request. `stopPending` is true until the browser presses Stop or the
    * request expires; only the recorded `turn_end` proves the answer ended.
    */
+  live: ControlApiLive;
+}
+
+/** Exact current provider chat, as returned by GET /v1/sessions/{id}. */
+export interface ControlApiAutomationRequest {
+  conversationId: string;
+  mode: 'off' | 'goal' | 'loop';
+}
+
+export interface ControlApiAutomationResult {
+  conversationId: string;
+  /** Accepted/current live state, not proof of a subsequent Goal decision or Send. */
   live: ControlApiLive;
 }

@@ -95,6 +95,16 @@ it('withholds objective-based activation until its actual rename succeeds', asyn
   expect((await storedControls()).objectives).toEqual([{ conversationId: SOURCE, objective: 'Finish the accepted task' }]);
 });
 
+it('an absolute Normal admission disables whichever mode is current at the serialized write boundary', async () => {
+  await goal.setGoalSwitchNow(SOURCE, 'loop', true);
+  // The caller captured Goal before a concurrent mode change. Normal is not a mode-specific toggle.
+  const normal = await goal.setGoalSwitchNow(SOURCE, 'goal', false, undefined, 'the control API', undefined,
+    { assertAdmission: () => undefined, allModesOff: true });
+  expect(normal).toEqual({ enabled: false, mode: 'loop' });
+  expect(goal.goalArmedFor(SOURCE)).toBe(false);
+  expect((await storedControls()).switches).toContainEqual(expect.objectContaining({ conversationId: SOURCE, enabled: false, mode: 'loop' }));
+});
+
 it.each([false, true])('never restores a cleared switch after a delayed save (rename rejected=%s)', async reject => {
   await goal.setGoalSwitchNow(SOURCE, 'goal', true);
   const gate = delayedWrite(goal.GOAL_SWITCHES_STATE, reject);

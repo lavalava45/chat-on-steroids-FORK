@@ -11,7 +11,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionControlsView } from '../src/main/bridge.js';
 import type { ToolCallRecord } from '../src/shared/session.js';
-import { makeTempDir, removeTempDir } from './helpers.js';
+import { faultGate, makeTempDir, removeTempDir } from './helpers.js';
 
 const gate = vi.hoisted(() => ({ actions: true, enabled: true }));
 
@@ -56,13 +56,14 @@ vi.mock('../src/main/browser-startup.js', async (importOriginal) => {
 const { initConfigPath } = await import('../src/main/config.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
 const { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
-const { appendEvent, createSession, initSessionStore, observeSessionModel, resetSessionStoreForTests } = await import('../src/main/session/store.js');
+const { appendEvent, createSession, initSessionStore, markHostStopRequestedTurn, observeSessionModel, rebindSession, resetSessionStoreForTests } = await import('../src/main/session/store.js');
 const input = await import('../src/main/session/input.js');
 const startInput = await import('../src/main/session/start-input.js');
 const bridge = await import('../src/main/bridge.js');
 const startup = await import('../src/main/browser-startup.js');
 const connection = await import('../src/main/connection.js');
 const { setChatBlocked } = await import('../src/main/session/blocked-chats.js');
+const goal = await import('../src/main/goal.js');
 const controlActions = await import('../src/main/control-actions.js');
 const chatModels = await import('../src/main/chat-models.js');
 const controlApi = await import('../src/main/control-api.js');
@@ -230,6 +231,8 @@ describe('with actions switched off', () => {
         await post('/v1/inputs/ffffffff-ffff-4fff-8fff-ffffffffffff/cancel', { anything: 1 }),
         await post('/v1/inputs/not-even-an-id/cancel'),
         await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' }),
+        await post('/v1/sessions/' + chatSession + '/automation', { mode: 'goal', conversationId: CHAT }),
+        await post('/v1/sessions/not-even-an-id/automation', { nonsense: true }),
         await call('POST', '/v1/inputs', { body: 'not json', headers: { 'content-type': 'text/plain' } })
       ];
       for (const reply of replies) {
@@ -262,7 +265,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -1248,6 +1251,119 @@ describe('stopping an answer', () => {
       expect(stops).not.toHaveBeenCalled();
     } finally {
       stops.mockRestore();
+    }
+  });
+});
+
+describe('controlling automation of an exact session', () => {
+  const route = (id: string) => '/v1/sessions/' + id + '/automation';
+  const change = (id: string, conversationId: string, mode: string) => post(route(id), { conversationId, mode });
+
+  it('uses the durable app switch for Goal, Loop and Normal without changing another session', async () => {
+    const chat = randomUUID(), other = randomUUID();
+    const sessionId = await makeSession('API automation', chat);
+    await makeSession('Unaffected', other);
+    for (const mode of ['goal', 'loop', 'off', 'off']) {
+      const reply = await change(sessionId, chat, mode);
+      expect(reply.status).toBe(200);
+      expect(reply.body).toMatchObject({ conversationId: chat, live: { automation: mode } });
+      expect(goal.goalSwitchFor(chat)).toMatchObject({ own: true, enabled: mode !== 'off' });
+      expect((await call('GET', '/v1/sessions/' + sessionId + '?live=1')).body.live.automation).toBe(mode);
+      expect(goal.goalSwitchFor(other).own).toBe(false);
+    }
+    await flushDurable();
+    const saved = JSON.parse(await fs.readFile(path.join(dir, 'state', 'goal-switches.json'), 'utf8'));
+    expect(saved.switches).toContainEqual(expect.objectContaining({ conversationId: chat, enabled: false, mode: 'loop' }));
+    expect(await outbox()).toEqual([]);
+  });
+
+  it('rejects malformed bodies, unauthorized calls, stale identities, missing and non-controllable sessions', async () => {
+    const chat = randomUUID(), sessionId = await makeSession('API automation validation', chat);
+    expect((await post(route(sessionId), { conversationId: chat, mode: 'normal' })).body.error).toBe('invalid_body');
+    expect((await post(route(sessionId), { mode: 'goal' })).body.error).toBe('invalid_body');
+    expect((await post(route(sessionId), { conversationId: chat, mode: 'goal', objective: 'unexpected' })).body.error).toBe('invalid_body');
+    expect((await call('POST', route(sessionId), { auth: false, body: JSON.stringify({ conversationId: chat, mode: 'goal' }) })).status).toBe(401);
+    expect((await call('GET', route(sessionId))).status).toBe(405);
+    expect((await change('nosuchsession', chat, 'goal')).body.error).toBe('session_not_found');
+    expect((await change('INVALID-ID', chat, 'goal')).status).toBe(404);
+    expect((await change(sessionId, randomUUID(), 'goal')).body.error).toBe('conversation_changed');
+    const unattached = await makeSession('Unattached', null);
+    expect((await change(unattached, chat, 'goal')).body.error).toBe('no_chat');
+    for (const kind of ['worker', 'helper']) {
+      const child = randomUUID();
+      const id = await makeSession(kind, child, { kind, fromSessionId: sessionId, agentId: kind, task: 't' });
+      expect((await change(id, child, 'goal')).body.error).toBe('session_not_controllable');
+      expect((await change(id, child, 'off')).body.error).toBe('session_not_controllable');
+    }
+    const replacement = randomUUID();
+    expect(await rebindSession(sessionId, chat, replacement)).toBe(true);
+    expect((await change(sessionId, chat, 'goal')).body.error).toBe('conversation_changed');
+    expect(goal.goalSwitchFor(replacement).own).toBe(false);
+  });
+
+  it('does not enable blocked chats or undo an exact Stop; a newer turn can be enabled deliberately', async () => {
+    const chat = randomUUID(), sessionId = await answeringSession('Stop-fenced API chat', chat, 'stopped-turn');
+    setChatBlocked(chat, true);
+    try {
+      expect((await change(sessionId, chat, 'goal')).body.error).toBe('chat_blocked');
+      expect((await change(sessionId, chat, 'loop')).body.error).toBe('chat_blocked');
+      expect((await change(sessionId, chat, 'off')).status).toBe(200);
+    } finally { setChatBlocked(chat, false); }
+    expect(await markHostStopRequestedTurn(sessionId, chat, 'stopped-turn')).toBe(true);
+    expect((await change(sessionId, chat, 'goal')).body.error).toBe('stop_pending');
+    expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+    await appendEvent(sessionId, { kind: 'turn_end', source: 'extension', time: Date.now(), turnId: 'stopped-turn', outcome: 'stopped' });
+    await appendEvent(sessionId, { kind: 'turn_start', source: 'extension', time: Date.now(), turnId: 'new-turn' });
+    expect((await change(sessionId, chat, 'goal')).status).toBe(200);
+    expect((await change(sessionId, chat, 'off')).status).toBe(200);
+  });
+
+  it('keeps an unfinished named Goal save fenced rather than arming it through the API', async () => {
+    const chat = randomUUID(), sessionId = await makeSession('Named Goal save', chat);
+    await goal.beginNamedGoalSave(chat, 'goal');
+    expect(goal.goalObjectiveSavePending(chat)).toBe(true);
+    expect((await change(sessionId, chat, 'goal')).body.error).toBe('goal_objective_pending');
+    expect((await change(sessionId, chat, 'loop')).body.error).toBe('goal_objective_pending');
+    expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+    expect(goal.goalObjectiveSavePending(chat)).toBe(true);
+    expect((await change(sessionId, chat, 'off')).status).toBe(200);
+    expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+  });
+
+  it.each(['permissions', 'block', 'stop'] as const)('rejects On if %s is revoked while its real durable write is in flight', async reason => {
+    const chat = randomUUID(), sessionId = await answeringSession('Race API chat', chat, 'turn-race');
+    const pause = faultGate(), rename = fs.rename.bind(fs);
+    let first = true;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (first && path.basename(String(to)) === 'goal-switches.json') {
+        first = false;
+        await pause.hold();
+      }
+      return rename(from, to);
+    });
+    const request = change(sessionId, chat, 'goal');
+    let stopping: Promise<SessionControlsView> | undefined;
+    try {
+      await pause.entered;
+      if (reason === 'permissions') gate.actions = false;
+      if (reason === 'block') setChatBlocked(chat, true);
+      if (reason === 'stop') stopping = bridge.stopSessionTurn(sessionId, 'turn-race');
+      pause.release();
+      const answer = await request;
+      expect(answer.status).toBe(reason === 'permissions' ? 403 : 409);
+      expect(answer.body.error).toBe(reason === 'permissions' ? 'actions_disabled' : reason === 'block' ? 'chat_blocked' : 'stop_pending');
+      if (stopping) await stopping;
+      expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+      await flushDurable();
+      const saved = JSON.parse(await fs.readFile(path.join(dir, 'state', 'goal-switches.json'), 'utf8'));
+      expect(saved.switches).not.toContainEqual(expect.objectContaining({ conversationId: chat, enabled: true }));
+    } finally {
+      pause.release();
+      await request.catch(() => undefined);
+      await stopping?.catch(() => undefined);
+      spy.mockRestore();
+      gate.actions = true;
+      if (reason === 'block') setChatBlocked(chat, false);
     }
   });
 });

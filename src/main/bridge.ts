@@ -153,6 +153,7 @@ import {
   conversationWasSuperseded,
   findSessionByConversation,
   getSession,
+  withSessionMutationFence,
   markHostStopRequestedTurn,
   readSessionPlan,
   readSessionUserRequests,
@@ -2894,6 +2895,17 @@ export function hostStopRequestedFor(sessionId: string, turnId: string): boolean
   return commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === turnId) ||
     commandReceipts.some(r => r.stopTurn?.sessionId === sessionId && r.stopTurn.turnId === turnId);
 }
+/** The Stop owner has a short admission phase before the durable command exists.
+ * A control API On must not re-arm automation while that phase is still turning it Off. */
+const stopAdmissions = new Map<string, number>();
+async function duringStopAdmission<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+  stopAdmissions.set(sessionId, (stopAdmissions.get(sessionId) ?? 0) + 1);
+  try { return await work(); } finally {
+    const remaining = (stopAdmissions.get(sessionId) ?? 1) - 1;
+    if (remaining > 0) stopAdmissions.set(sessionId, remaining);
+    else stopAdmissions.delete(sessionId);
+  }
+}
 const hostStopListeners = new Set<(sessionId: string, turnId: string) => void>();
 export function onHostStopRequested(listener: (sessionId: string, turnId: string) => void): () => void {
   hostStopListeners.add(listener);
@@ -2935,6 +2947,11 @@ async function stoppableTurn(sessionId: string): Promise<string | null> {
 export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: string,
   before: Pick<SessionControlsView, 'conversationId' | 'automation'> | null = null,
   from = 'the app'): Promise<{ ended: boolean; resumeGoesOn: boolean }> {
+  return duringStopAdmission(sessionId, () => endOwnWorkAfterStopImpl(sessionId, expectedTurnId, before, from));
+}
+async function endOwnWorkAfterStopImpl(sessionId: string, expectedTurnId: string,
+  before: Pick<SessionControlsView, 'conversationId' | 'automation'> | null,
+  from: string): Promise<{ ended: boolean; resumeGoesOn: boolean }> {
   const id = await controlledConversation(sessionId);
   // Bound to the chat the Stop was pressed for: a Compact & Resume that moved the session to a new chat
   // meanwhile is not that chat's to stop (CodeRabbit on #2066).
@@ -2990,6 +3007,10 @@ async function turnNoPageHolds(sessionId: string, conversationId: string, turnId
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   /** `from` names who sent a person's Stop (the app or the control API), for the log (#1882). */
   options: { rotation?: boolean; from?: string; expectedConversationId?: string } = {}): Promise<SessionControlsView> {
+  return duringStopAdmission(sessionId, () => stopSessionTurnImpl(sessionId, expectedTurnId, options));
+}
+async function stopSessionTurnImpl(sessionId: string, expectedTurnId: string,
+  options: { rotation?: boolean; from?: string; expectedConversationId?: string }): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
   const assertCurrent = async () => {
     const latest = await getSession(sessionId);
@@ -3272,14 +3293,37 @@ function retryWaitingTabReleases(conversationId?: string): void {
 }
 export async function setSessionAutomation(sessionId: string, automation: SessionControlsView['automation'], afterTurn?: boolean,
   /** Who changed it, for the log (#1882). */
-  from?: string): Promise<SessionControlsView> {
+  from?: string,
+  /** External policy writes must still name the exact chat and have live authorization at commit. */
+  admission?: { conversationId: string; allowed: () => boolean }): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
+  if (admission && admission.conversationId !== id) throw new Error('conversation_changed');
   if (automation !== 'off' && goalBlockReason(id)) throw new Error(goalWorkerChat(id) ? 'worker_goal_disabled' : 'chat_blocked');
   const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
   const wasOn = goalSwitchFor(id).enabled;
   // The existing reply setter retires drafts and durably closes the pickup for Off.
   let owns = () => false;
-  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from, check => { owns = check; });
+  const write = (assertAdmission?: (targetConversationId: string) => void) =>
+    setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from, check => { owns = check; },
+      assertAdmission ? { assertAdmission, allModesOff: automation === 'off' } : undefined);
+  const held = admission ? await withSessionMutationFence(sessionId, async summary => {
+    const assertAdmission = (target: string) => {
+      if (!admission.allowed()) throw new Error('actions_disabled');
+      if (target !== id || summary.conversationId !== id) throw new Error('conversation_changed');
+      if (summary.origin?.kind === 'worker' || summary.origin?.kind === 'helper' || goalWorkerChat(id))
+        throw new Error('worker_goal_disabled');
+      if (continuationForSession(sessionId)) throw new Error('conversation_changed');
+      if (automation !== 'off') {
+        if (isChatBlocked(id)) throw new Error('chat_blocked');
+        if (stopAdmissions.has(sessionId) || stopRequestedFor(id) ||
+            (summary.activeTurnId && (hostStopRequestedFor(sessionId, summary.activeTurnId) ||
+              (summary.hostStopRequestedTurn?.conversationId === id && summary.hostStopRequestedTurn.turnId === summary.activeTurnId))))
+          throw new Error('stop_pending');
+        if (goalObjectiveSavePending(id)) throw new Error('goal_objective_pending');
+      }
+    };
+    return write(assertAdmission);
+  }) : await write();
   if (owns() && !loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
   const keyPresent = held.enabled && await goalKeyPresent(mode);
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
@@ -13943,6 +13987,7 @@ export function workerBriefForTests(agent: string, task: string): string {
 }
 
 export function resetBridgeForTests(): void {
+  stopAdmissions.clear();
   resetApprovalWaits();
   clearCompanionDiagnostics();
   for (const command of commands) if (command.timer) clearTimeout(command.timer);
