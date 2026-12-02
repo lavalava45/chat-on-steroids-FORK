@@ -14231,15 +14231,34 @@
   }
   function publishDesktopDecision(decision) {
     if (desktopDecision !== decision || decision.accepted || decision.publishing || !decision.response || (!decision.conversationId && !decision.temporary) || !alive || epoch !== decision.epoch || CLF_DOM.conversationId() !== decision.conversationId) return;
+    const forConversation = decision.conversationId;
+    const forEpoch = decision.epoch;
+    const response = decision.response;
+    const current = () => desktopDecision === decision && !decision.accepted && alive &&
+      epoch === forEpoch && decision.epoch === forEpoch && decision.conversationId === forConversation &&
+      CLF_DOM.conversationId() === forConversation && decision.response === response && !stopRequestedAt &&
+      (!decision.temporary || temporaryPlannerPage());
     decision.publishing = true;
-    void ask({ type: 'desktop_input', id: decision.id, owner: decision.owner, lifetime: decision.temporary ? 'temporary-planner' : undefined, response: decision.response }).then((reply) => {
-      if (reply?.data?.ok === true && desktopDecision === decision && alive && epoch === decision.epoch && CLF_DOM.conversationId() === decision.conversationId) {
-        // Keep the exact receipt if immediate closure was vetoed; maintenance may retire it.
-        // Its owner/text proves later safe closure without publishing the answer twice.
-        if (decision.temporary) decision.accepted = true;
-        else desktopDecision = null;
+    // The final has already been proved. Retry its exact idempotent receipt, never the native
+    // prompt: a missed transport reply must not strand decision.response until the Goal timeout.
+    // Reuse the bounded Send ACK schedule; a settled refusal or retired visit grants no retry.
+    void (async () => {
+      for (let attempt = 0; attempt <= ACK_RETRY_DELAYS_MS.length; attempt++) {
+        if (attempt > 0) await sleep(ACK_RETRY_DELAYS_MS[attempt - 1]);
+        if (!current()) return;
+        const reply = await ask({ type: 'desktop_input', id: decision.id, owner: decision.owner,
+          lifetime: decision.temporary ? 'temporary-planner' : undefined, response }, current);
+        if (!current()) return;
+        if (reply?.data?.ok === true) {
+          // Keep the exact receipt if immediate closure was vetoed; maintenance may retire it.
+          if (decision.temporary) decision.accepted = true;
+          else desktopDecision = null;
+          return;
+        }
+        if (reply && (reply.error === 'stale_document' ||
+            (reply.status !== 0 && !(reply.status >= 500 && reply.status < 600)))) return;
       }
-    }).finally(() => { decision.publishing = false; });
+    })().finally(() => { decision.publishing = false; });
   }
   function completeDesktopDecision() {
     const decision = desktopDecision;

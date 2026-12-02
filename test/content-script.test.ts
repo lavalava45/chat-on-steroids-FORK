@@ -2067,6 +2067,60 @@ describe('desktop input delivery and helper ownership', () => {
     expect(await live.runtimeMessage({ type: 'clf-close-temporary-planner', id: inputId, owner: 'input-owner' })).toEqual({ safe: true });
     expect(await live.runtimeMessage({ type: 'clf-close-temporary-planner', id: 'another-input', owner: 'input-owner' })).toEqual({ safe: false });
   });
+  it.each([
+    ['lost worker reply', null, 2],
+    ['unreachable bridge', { ok: false, status: 0, error: 'app_not_found' }, 2],
+    ['bridge server failure', { ok: false, status: 503 }, 2],
+    ['settled refusal', { ok: false, status: 409, data: { error: 'input_not_pending' } }, 1],
+    ['cancelled decision', { ok: true, status: 200, data: { ok: false } }, 1],
+    ['stale document', { ok: false, status: 0, error: 'stale_document' }, 1],
+    ['disconnected browser', { ok: false, status: 401, error: 'disconnected' }, 1],
+    ['navigation', null, 1],
+    ['persistent outage', null, 5]
+  ] as const)('publishes the same temporary planner answer with bounded transport recovery (%s)', async (scenario, firstReply, expected) => {
+    const canonical = '{"action":"continue","reply":"exact final answer"}';
+    const routed = 'f0f00020-2222-4222-8222-222222222222';
+    let sends = 0, publications = 0;
+    live = await harness(`https://chatgpt.com/?temporary-chat=true&cos-input=${inputId}`, {
+      desktop_input: message => {
+        if (typeof message.response === 'string') {
+          publications++;
+          if (scenario === 'navigation') live!.dom.reconfigure({ url: 'https://chatgpt.com/c/ffffffff-ffff-4fff-8fff-ffffffffffff' });
+          return publications === 1 || scenario === 'persistent outage' ? firstReply : { ok: true, data: { ok: true } };
+        }
+        return { ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed({ purpose: 'decision', lifetime: 'temporary-planner' }) } };
+      }
+    });
+    const toggle = live.document.createElement('button');
+    toggle.setAttribute('aria-label', 'Temporary chat');
+    toggle.innerHTML = '<svg><use href="/sprite.svg#chat-temp-checked"></use></svg>';
+    Object.defineProperty(toggle, 'getClientRects', { value: () => [{}] });
+    live.document.body.append(toggle);
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      sends++;
+      userTurn(live!.document, 'retry-user', text);
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+    });
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null })).toEqual({ ok: true });
+    live.dom.reconfigure({ url: `https://chatgpt.com/c/${routed}?temporary-chat=true` });
+    live.hook.observe(); await settle();
+    const section = assistantTurn(live.document, 'retry-final', []);
+    prose(live.document, section, 'retry-message', canonical);
+    live.hook.noteGoalTurn((live.window as any).CLF_DOM.turns().find((item: any) => item.id === 'retry-final'), 'completed', 'retry-final');
+    const bindings = [
+      { section: live.document.querySelector('[data-turn-id="retry-user"]') as HTMLElement,
+        turn: { conversationId: routed, messages: [{ role: 'user', messageId: 'm-retry-user', rawMessageId: 'm-retry-user', rawText: text }] } },
+      { section, turn: { turnId: 'retry-final', conversationId: routed, endMessageId: 'retry-message',
+        messages: [{ role: 'assistant', messageId: 'retry-message', rawMessageId: 'retry-message', rawText: canonical }] } }
+    ];
+    await bindFiberTurns(bindings);
+    await settle(200);
+    if (scenario !== 'navigation') await bindFiberTurns(bindings);
+    await settle(200);
+    expect(sends).toBe(1);
+    expect(live.sent.filter(message => typeof message.response === 'string')).toEqual(Array.from({ length: expected }, () =>
+      expect.objectContaining({ id: inputId, owner: 'input-owner', lifetime: 'temporary-planner', response: canonical })));
+  });
 
 
   it('lets a helper tab whose decision is gone, or whose script was re-injected, close itself and stay unrecorded', async () => {

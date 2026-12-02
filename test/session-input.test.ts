@@ -1309,6 +1309,11 @@ describe('durable user input ownership', () => {
     expect(await completeBrowserDecision(row.id, 'wrong-page', 'PRIVATE RESPONSE', null)).toBe(false);
     expect(await completeBrowserDecision(row.id, 'temporary-page', 'PRIVATE RESPONSE', null)).toBe(true);
     expect(await answer).toBe('PRIVATE RESPONSE');
+    // The page can lose the acknowledgement after the app committed the answer. Repeating the
+    // same exact receipt is safe even after the original waiter has been removed.
+    expect(await completeBrowserDecision(row.id, 'temporary-page', 'PRIVATE RESPONSE', null)).toBe(true);
+    expect(await completeBrowserDecision(row.id, 'temporary-page', 'OTHER RESPONSE', null)).toBe(false);
+    expect(await completeBrowserDecision(row.id, 'wrong-page', 'PRIVATE RESPONSE', null)).toBe(false);
     const durable = JSON.stringify(await readDurable('session-input'));
     expect(durable).not.toContain('PRIVATE');
     expect(durable).toContain('temporary-planner');
