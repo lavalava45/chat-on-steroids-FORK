@@ -1930,17 +1930,28 @@
     let conflict = false;
     let exhausted = false;
     let remainingCandidates = 2048;
+    let sawConversationOwner = false;
+    let sawSnapshotShape = false;
+    let sawTurnId = false;
+    let sawExactTurn = false;
     const inspect = candidate => {
       if (!candidate || typeof candidate !== 'object' || inspected.has(candidate)) return;
       inspected.add(candidate);
       const conversation = value(candidate, 'renderedConversation'), turns = value(candidate, 'renderedTurns');
       const mapping = value(conversation, 'mapping');
       if (!mapping || !Array.isArray(turns) || turns.length > 4096) return;
+      if (trace) sawSnapshotShape = true;
       if (remainingCandidates-- <= 0) {
         exhausted = true;
         return;
       }
-      if (turns.filter(turn => turn?.id === entry.id && turn.turn === entry.turn).length !== 1) return;
+      const exactTurns = turns.filter(turn => {
+        if (turn?.id !== entry.id) return false;
+        if (trace) sawTurnId = true;
+        return turn.turn === entry.turn;
+      });
+      if (exactTurns.length !== 1) return;
+      if (trace) sawExactTurn = true;
       const node = value(mapping, userId), message = value(node, 'message');
       if (value(node, 'id') !== userId || value(message, 'id') !== userId || message.author?.role !== 'user') return;
       const prior = snapshots.get(mapping);
@@ -1954,6 +1965,7 @@
     let remainingMemoSlots = 131_072;
     scan: for (let at = fiber, up = 0; at && up < MAX_CLIMB; up++, at = at.return) {
       if (at.memoizedProps?.conversationId !== entry.conversationId) continue;
+      if (trace) sawConversationOwner = true;
       for (let hook = at.memoizedState; hook; hook = hook.next) {
         if (remainingHooks-- <= 0) { exhausted = true; break scan; }
         const state = value(hook, 'memoizedState');
@@ -1973,7 +1985,10 @@
       }
     }
     if (trace) trace.live = conflict ? 'conflicting-current-node' : snapshots.size > 1 ? 'multiple-mappings' :
-      exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' : 'absent';
+      exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' :
+      sawExactTurn ? 'absent-opening-user-unproven' : sawTurnId ? 'absent-turn-identity-unproven' :
+      sawSnapshotShape ? 'absent-turn-id-not-found' : sawConversationOwner ? 'absent-snapshot-shape' :
+      'absent-conversation-owner';
     return conflict || snapshots.size > 1 || exhausted ? false : snapshots.values().next().value || null;
   }
   /** The renderer publishes its chosen current_node together with the very same

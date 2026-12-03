@@ -3411,6 +3411,8 @@ Before history hydration, a bounded read of published React hook/compiler values
 native `renderedConversation`/`renderedTurns` snapshot. Its conversation owner, actual user and
 same turn object must match. Only the newest exact turn may add early request metadata from its
 explicit current-node parent path back to that user; no guessed child or unselected prose is read.
+Developer Trace distinguishes a missing conversation owner, snapshot shape, turn ID, exact turn
+object, and opening user when live metadata is absent. These labels are diagnostic only.
 The DOM's Fiber pointer can name the prior render. Read the committed root's child path and
 its current ancestors, including memoized children with old return pointers. Never choose the
 newer-looking alternate or mutate React. Path views are bounded and cached only within one

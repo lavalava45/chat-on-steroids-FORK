@@ -898,7 +898,7 @@ it('reads request metadata only for the mounted shell message ids in the exact n
   expect(ordinary.shellRequestTraces).toBeUndefined();
   expect(traced.turns).toEqual(ordinary.turns);
   expect(traced.shellRequestTraces).toEqual([expect.objectContaining({
-    result: 'ok', live: 'absent', mapping: 'cache', selected: f.entry.turn.messageIds.length, currentPath: 0,
+    result: 'ok', live: expect.stringMatching(/^absent-/), mapping: 'cache', selected: f.entry.turn.messageIds.length, currentPath: 0,
     pathResult: 'no-live-mapping', requests: 1
   })]);
   expect(JSON.stringify(traced.shellRequestTraces)).not.toContain('NEVER_COPY');
@@ -1127,7 +1127,7 @@ it.each(['live', 'history', 'wrong-recipient', 'unselected', 'duplicate'])
     expect(JSON.stringify(result)).not.toContain('Execution code');
   });
 
-it.each(['foreign-owner', 'missing-user', 'wrong-user', 'two-mappings', 'getter', 'duplicate-selected-id'])('does not borrow live shell metadata from %s', async kind => {
+it.each(['foreign-owner', 'missing-user', 'wrong-user', 'two-mappings', 'getter', 'duplicate-selected-id', 'cloned-turn'])('does not borrow live shell metadata from %s', async kind => {
   const f = fixture(), { mapping, owner, snapshot } = liveShellMapping(f);
   if (kind === 'foreign-owner') owner.memoizedProps.conversationId = OTHER;
   if (kind === 'missing-user') delete mapping[USER];
@@ -1137,12 +1137,18 @@ it.each(['foreign-owner', 'missing-user', 'wrong-user', 'two-mappings', 'getter'
   } } } }, next: null };
   if (kind === 'getter') Object.defineProperty(mapping, USER, { get() { throw Error('not a published value'); } });
   if (kind === 'duplicate-selected-id') f.entry.turn.messageIds.push(CALL);
+  if (kind === 'cloned-turn') snapshot.renderedTurns[0]!.turn = { ...f.entry.turn };
   const traced = await f.ask('clf-fiber-ask', true);
   const turn = traced.turns[0];
   expect(turn).toBeDefined(); expect(turn.requests).toEqual([]); expect(turn.activities).toEqual([]);
   if (kind === 'two-mappings') expect(traced.shellRequestTraces).toEqual([
     expect.objectContaining({ result: 'live-mapping-rejected', live: 'multiple-mappings', requests: 0 })
   ]);
+  const absentReason: Record<string, string> = {
+    'cloned-turn': 'absent-turn-identity-unproven',
+    'missing-user': 'absent-opening-user-unproven'
+  };
+  if (absentReason[kind]) expect(traced.shellRequestTraces[0]).toMatchObject({ live: absentReason[kind], requests: 0 });
 });
 
 it.each(['final', 'preamble', 'tools-only'])('places recorded shell tools after their user and beside the exact native response (%s)', async state => {
@@ -1310,7 +1316,7 @@ it.each(['duplicate-cache', 'conflicting-conversation', 'duplicate-id', 'unavail
   const turn = traced.turns[0];
   expect(turn.requests).toEqual([]); expect(turn.messages).toHaveLength(2); expect(turn.endMessageId).toBeNull();
   if (kind === 'unavailable-cache') expect(traced.shellRequestTraces).toEqual([
-    expect.objectContaining({ result: 'no-mapping', live: 'absent', mapping: 'absent', requests: 0 })
+    expect.objectContaining({ result: 'no-mapping', live: expect.stringMatching(/^absent-/), mapping: 'absent', requests: 0 })
   ]);
 });
 it('recognizes the shell recipient spelling without admitting similarly named connectors', async () => {
