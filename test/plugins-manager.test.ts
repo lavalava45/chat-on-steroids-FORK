@@ -29,6 +29,7 @@ import * as bridgeStop from '../src/main/bridge.js';
 import * as sessionStore from '../src/main/session/store.js';
 import * as recorder from '../src/main/session/recorder.js';
 import { photoshopMutationRequiresStopFence } from '../src/main/plugins/manager.js';
+import { emptyEvidence, runInCallContext } from '../src/main/mcp/call-context.js';
 
 const fixture = `const readline=require('node:readline');
 const tools=[{name:'Echo.Mixed',description:'Echo fixture',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},outputSchema:{type:'object',properties:{value:{type:'string'}},required:['value']}}];
@@ -174,7 +175,33 @@ describe('external plugin authority', () => {
     expect(result.content[0]).toMatchObject({ type: 'text', text: 'true' });
     const meta = upstream.mock.calls.at(-1)![0]._meta;
     expect(meta?.['paintpilot/review-context']).toBe('chat-a');
+    expect(meta?.['paintpilot/review-generation']).toMatch(/^[a-f0-9]{64}$/);
     expect(meta?.['cos/stop-call-token']).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('never inherits a review generation after loss of exact native turn proof or session rebinding', async () => {
+    const name = 'photoshop_guard_review_image';
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', name));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const witness = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const call = async (sessionId: string, requestId: string) => {
+      const result = await runInCallContext({
+        startedAt: Date.now(), transportKey: null, agent: null, outcome: null, evidence: emptyEvidence(),
+        caller: { transportKey: null, conversationId: 'chat-a', requestId, sessionId },
+      }, () => manager.call(name, { value: 'review' }, undefined, undefined, 'chat-a', requestId));
+      expect(result.isError).toBe(false);
+      return upstream.mock.calls.at(-1)![0]._meta;
+    };
+    const first = await call('session-1', 'request-1');
+    expect(first?.['paintpilot/review-generation']).toMatch(/^[a-f0-9]{64}$/);
+    expect((await call('session-1', 'request-2'))?.['paintpilot/review-generation']).toBe(first?.['paintpilot/review-generation']);
+    witness.mockReturnValue(null);
+    expect(await call('session-1', 'request-3')).toEqual({ 'paintpilot/review-context': 'chat-a' });
+    witness.mockReturnValue('turn-2');
+    const next = await call('session-1', 'request-4');
+    expect(next?.['paintpilot/review-generation']).not.toBe(first?.['paintpilot/review-generation']);
+    expect((await call('session-2', 'request-5'))?.['paintpilot/review-generation']).not.toBe(next?.['paintpilot/review-generation']);
   });
 
   it('fences Photoshop writes but keeps Guard inspection tools callable', () => {

@@ -1,6 +1,6 @@
 # COS FORK — актуальные патчи
 
-База: `upstream/main` `23c6d1b5182f928718cb094cb80798d6f46a1f6f` (2.1.57). Локальный main — компактный интегрированный diff от этой базы. Источник интеграции: фактически работающая сборка `307d40519`, её tree и три последующих upstream-коммита; Git merge-tree без конфликтов. Старые отдельные staging-деревья не переигрываются. Состав проверяется через `git diff upstream/main HEAD -- src extension test`; реальная приёмка не заменяется ancestry.
+База кандидата: актуальный на 03.12.2026 `upstream/main` (`3d72e3713bac6b29fc636bd2bd5aa0efb1e9d70c`, merge #2351). Интеграция `266656b8` выполнена поверх работающего `6c400030`; исходный локальный стек и происхождение upstream сохранены. Состав проверяется через `git diff upstream/main HEAD -- src extension test`; реальная приёмка не заменяется ancestry. Копия незакоммиченных правок PaintPilot/Fiber включена из основного checkout без изменения его рабочих файлов.
 
 | Семейство действующих отличий | Основные владельцы | Регрессии / границы |
 |---|---|---|
@@ -11,16 +11,20 @@
 | Goal/Loop durable save, Off и resume | goal.ts, session/continuation.ts, bridge.ts, renderer/chat.ts | PR #2347 / FORK #2; durable Off fence и capacity, browser visit ownership. goal-control-race.test.ts. |
 | Rotation, Continue, repair | owed-continue.ts, session/input.ts, bridge.ts, extension | Draft remount, exact frontend, no replay; bounded anonymous hold, exact-owned calls veto. continue-rebind, bridge, content-script, extension. |
 | Chat Resync / ownership | browser-wake.ts, bridge.ts, session/recorder.ts | Reconcile only observed chats, bounded drain; do not invent final. browser-wake, bridge, integration tests. |
-| Stop authority and Photoshop Host Stop | mcp/stop-status.ts, tools-core.ts, recorder.ts, correlation.ts, plugins/host-stop.ts | Explicit page turn evidence follows each native request. Other requests in the same turn preserve it. Contradictory turns deny access. Tests in stop-status, provisional-attribution and host-stop. |
+| Photoshop Host Stop (Core preflight excluded) | mcp/stop-status.ts, recorder.ts, correlation.ts, plugins/host-stop.ts, plugins/manager.ts | Explicit page turn evidence follows each native request. Other requests in the same turn preserve it. Contradictory turns deny access. Tests in stop-status, provisional-attribution, host-stop and fork-plugin-authority. Core session_stop_status is not exposed. |
 | Goal completion evidence | goal-completion-evidence.ts, goal-completion-adapters.ts, goal.ts, session/finish.ts | Native test/patch receipts and PaintPilot adapter; no automatic STOP on proven debt. goal-completion-evidence, goal-native-completion, painting-guard-continuation. |
 | Plugins owner transfer / publication | plugins/manager.ts, exposure.ts, retained-results.ts, mcp/surfaces.ts, tools-plugins.ts | Rebind, exact ownership, bounded fairness/publication, retained results. plugins-manager, plugin-exposure-budget, plugin-retained-results. |
 | Optional quiet Chrome / legacy project migration | browser.ts, config.ts, renderer, chatgpt-project-catalog.ts | Preserve actual upstream native project ownership; no retired mirror. browser, chatgpt-project-link, renderer tests. |
 | Developer Trace | request-trace.ts, bridge.ts, config/IPC, extension/content.js | `b759a568`; persistent opt-in, bounded diagnostics, no permission changes. |
 | Local Control API automation | control-actions.ts, bridge.ts, goal.ts, shared/control-api.ts | `3548abfb`; exact current conversation, existing durable mode switch, live action permission, Stop/Block/role fences; control-api-actions and goal-control-race tests. |
+| PaintPilot review delivery provenance (source-only, not deployed) | mcp/call-context.ts, mcp/kernel.ts, mcp/tools-plugins.ts, plugins/manager.ts | Generation binds session + conversation + exact native turn; absent proof never inherits a generation. Image hashes belong to the exact outer call/result, not a shared HTTP publication. No claim of model visibility; no change to Stop or mutation authority. Prior call-context, plugins-manager, mcp-sent-results run: 124 passed, 1 skipped. Independent shell-compat.test.ts TS2532 fixed by asserting the fixture's first rendered turn before assignment; its three affected cases and full no-emit typecheck passed. Live acceptance pending. No build or deployment. |
 
 ## Excluded or upstream-owned
 
-- [#2330](https://github.com/totec448-spec/chat-on-steroids/pull/2330) merged 2026-12-02 (`4258cf17`); Compact & Resume editor-remount fix and its regression tests are upstream-owned. At the next integration remove only equivalent local hunks from the consolidated stack `cbf3d8be`, do not cherry-pick the old PR again. Retain independent fork changes to the same files and run remount/reload regressions. The current package is unchanged.
+- **Постоянное решение FORK:** исключён общий Core MCP-инструмент `session_stop_status` (коммиты `54615310`, `6c400030`). При следующих интеграциях не возвращать его регистрацию, описание, объявление поверхности или классификацию в Core. Это не исключение Photoshop Host Stop: сохранить точный request/turn, подписанный per-call lease, отказ при unknown/Stop/Block, штатные Stop/Block и права проектов. Не подменять доказательство текущего хода совпадением чата. Контроль отсутствия инструмента в src/extension и Core discovery tests обязателен.
+- #2351 принят через merge `266656b8` на базе `6c400030`; уведомление максимальной длины ChatGPT и его локализации являются upstream-owned.
+
+- [#2330](https://github.com/totec448-spec/chat-on-steroids/pull/2330) merged 2026-12-02 (`4258cf17`); Compact & Resume editor-remount fix and its regression tests are upstream-owned. Integrated in `3b737f65` without replay: equivalent production and test hunks have no remaining diff against v2.1.58; independent rotation and other fork changes remain. Full content-script suite 1190/1190 passed. #2363 and #2367 are likewise present in the release and must not be replayed.
 - #2219/#2221 Skills import and controls, #1297 managed Plugins, #1950/#2050 opening and close fixes: upstream implementation, no duplicate cherry-pick.
 - #2220 optional GitHub PAT: not installed; closed unmerged. #1998 old native-only proposal, #1548/#1677 old proposals: not replayed.
 - Retired ChatGPT Projects mirror, two-profile/dual-slot experiments, obsolete discovery wording WIP: not included.
@@ -43,6 +47,13 @@
 - Расширенная проверка: 12 наборов, 1714/1714 PASS (shell-compat, fiber, content-script, stop-status, host-stop, correlation, provisional-attribution, recorder-reopened-stop, session-finish-stop, blocked-chats, project-permissions-kernel, control-api-actions); typecheck PASS. Живой запрос Stop предыдущего хода отклонён HTTP 409 `turn_not_running`, текущий ход, stopPending и blocked не изменились.
 - P0: доступ к разработке восстановлен и подтверждён; полная живая приёмка актуального Stop/Block, смены чата и повторного reload пока не завершена. Не останавливать рабочий чат для проверки. Нужен отдельный обычный тестовый чат; Control API не поддерживает Block и не управляет worker/helper, собственное окно COS не предоставлено Desktop. Предыдущий тестовый input отменён. Полный verify этого HEAD и новый portable не выполнялись. Пакет всё ещё содержит расширение `1a846fe5dd28`; не считать `2ca467f0d18a` штатно упакованным до новой сборки. Автообновление расширения может вернуть старый вариант.
 
+## P0 открыт: Stop Authority блокирует запись в COS 2.1.58 — 03.12.2026
+
+- В portable 2.1.58 (3b737f65, расширение a1135928243c) в 16:05:26 и 16:05:49 по Израилю session_stop_status вернул safeToMutate=false, exact_active_turn_unproven / request_turn_unproven. В трассе первого отказа Bridge принял событие без turnId. Recorder знал чат, но активный ход и связь с запросом не подтвердились. В другом чате то же расширение передало точный turnId, и Recorder его принял.
+- Непосредственный источник блокировки — строгая проверка точного хода в локальном Stop Authority (0b6ea6a3, развитие 75983c1f). В upstream 2.1.58 тоже возможна отправка tool_evidence без turnId, а самого session_stop_status там нет. Причина потери активного хода именно в этом чате открыта. Local Project Permissions в этом отказе не участвовал.
+- Для сравнения по отдельному запросу подготовить portable из изолированной ветки с целевым исключением локального Stop Authority / Photoshop Host Stop. Сохранить штатные upstream Stop/Block, права на папки и независимые исправления Fiber и корреляции. Разобрать смешанные коммиты по изменениям, без отката целиком. Проверить в отдельном чате обычную запись, настоящий Stop и Block, а также запоздавшие запросы, включая Photoshop. Исключение патча снимает дополнительную проверку точного хода. Результат сравнения нужен до замены рабочей сборки.
+- В 20:13 по Израилю отказ Photoshop воспроизвёлся на запущенном кандидате no-stop-preflight (6c400030). Эта сборка исключает только инструмент Core session_stop_status, а Photoshop Host Stop и расширение оставляет прежними. В трассе запроса ca732383-52b6-4e90-9936-ef70f378a338 Recorder видел активный ход, но точная связь отсутствовала (proven=none); более позднее событие пришло без turnId. Сборка с изменённым Photoshop Host Stop пока не проверена.
+
 ## Stabilization — 2026-12-02
 
 Five fork-specific failures reproduced before fixing, with focused regressions passing after the fixes:
@@ -50,7 +61,7 @@ Five fork-specific failures reproduced before fixing, with focused regressions p
 - Goal evidence resolves the canonical reply or the matching silence obligation to the exact source turn, not an arbitrary recent turn.
 - Native Queue carries the browser's expected conversation into durable admission. Rebind and publication share the session fence; outbox operations acquire locks in a consistent order.
 - A successful native patch with the same absolute targets, operations, changed lines and hunk anchors can reconcile a verified pre-execution rejection after correcting context. Unrelated edits and uncertain execution failures retain their blockers.
-- `session_stop_status` is classified as a read-only Core tool, without granting mutation rights or changing Stop authority.
+- Historical: `session_stop_status` was classified as read-only. Superseded by the permanent Core exclusion above; the internal Photoshop Stop decision remains.
 - Chat Resync separates browser and COS host flights; same-host coalescing, exact sockets and nonce checks remain.
 
 Validation: five fail-first reproductions, all passing after the changes; additional durable-write/rebind and silence-source regression coverage. Typecheck PASS; expanded Vitest run 978/978 tests in 15 files. Full verify and live ChatGPT acceptance not performed; no package replacement.

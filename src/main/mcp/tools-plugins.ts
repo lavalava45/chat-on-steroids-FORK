@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import type { PluginToolSchema } from '../../shared/plugin-refresh.js';
 import { pluginManager, type PluginCallProgress } from '../plugins/manager.js';
 import { getConfig } from '../config.js';
-import { noteOutcome, currentCaller, currentCall } from './call-context.js';
+import { noteOutcome, currentCaller, currentCall, noteReviewResponseContent } from './call-context.js';
 import { inboundRequestId } from './inbound.js';
 import { dispatch, fail, reviewerRefusal, type ToolResult } from './kernel.js';
 import { canAddCodeMode, codeModeDeclaration, codeModeHandler } from './code-mode-tool.js';
@@ -63,7 +63,10 @@ export function registerPluginTools(server: McpServer, setupProfileId: string | 
               } }).catch(() => undefined); }
             : undefined);
       }, undefined, setupProfileId);
-    return server.server.projectCallToolResult(result, tool?.outputSchema);
+    const projected = server.server.projectCallToolResult(result, tool?.outputSchema);
+    if (request.params.name.startsWith('photoshop_guard_'))
+      noteReviewResponseContent(result, projected.content);
+    return projected;
   });
   return tools.map(tool => ({ ...tool, description: tool.description ?? '' }));
 }

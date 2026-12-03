@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ToolSchema } from '@modelcontextprotocol/core';
 import { Client, ProtocolError, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport, UnauthorizedError, type Tool, type CallToolResult } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -25,6 +25,7 @@ import { findSessionByConversation, getSession } from '../session/store.js';
 import { bindHostStopCall, closeHostStopService, hostStopEnvironment, readHostStopState } from './host-stop.js';
 import { liveRequestTurn } from '../session/recorder.js';
 import { waitForStopStatusTurn } from '../mcp/stop-status.js';
+import { currentCall, publishedReviewImageHashes } from '../mcp/call-context.js';
 
 /** Calls that can touch Photoshop must pass live host Stop immediately before dispatch. */
 export function photoshopMutationRequiresStopFence(name: string): boolean {
@@ -1127,6 +1128,8 @@ export class PluginManager {
     let unsubscribeStop: (() => void) | undefined;
     let releaseHostStopCall: (() => void) | undefined;
     let hostStopCallToken: string | undefined;
+    let reviewTurnId: string | null = null;
+    let reviewSessionId: string | null = null;
     try {
       if (row.sessionScope === 'conversation') {
         // Binding is to the proven caller supplied by the bridge, never a
@@ -1171,12 +1174,30 @@ export class PluginManager {
         const lease = bindHostStopCall({ sessionId: ownerSession.id, conversationId, turnId: exactTurnId });
         hostStopCallToken = lease.token;
         releaseHostStopCall = lease.release;
+        reviewTurnId = exactTurnId;
+        reviewSessionId = ownerSession.id;
+      } else if (tool.name.startsWith('photoshop_guard_') && conversationId && requestId) {
+        // Optional read-side witness: absence of native proof never blocks a
+        // read or becomes a guessed active turn. No wait or Stop-policy change.
+        const caller = currentCall()?.caller;
+        if (caller?.conversationId === conversationId && caller.requestId === requestId && caller.sessionId) {
+          reviewTurnId = liveRequestTurn(caller.sessionId, conversationId, requestId);
+          if (reviewTurnId) reviewSessionId = caller.sessionId;
+        }
       }
       const callTimeout = row.longestCallSeconds * 1000;
       // Preserve the caller's verified conversation for PaintPilot image reuse, independently
       // of the Stop lease. Never accept a model-authored review identity in tool arguments.
-      const reviewContext = tool.name.startsWith('photoshop_guard_') && conversationId
+      const reviewContext: Record<string, unknown> = tool.name.startsWith('photoshop_guard_') && conversationId
         ? { 'paintpilot/review-context': conversationId } : {};
+      if (tool.name.startsWith('photoshop_guard_') && conversationId && reviewSessionId && reviewTurnId) {
+        const generation = createHash('sha256').update(JSON.stringify([reviewSessionId, conversationId, reviewTurnId])).digest('hex');
+        reviewContext['paintpilot/review-generation'] = generation;
+        const published = publishedReviewImageHashes(conversationId, generation);
+        if (published.length) reviewContext['paintpilot/host-published-image-sha256'] = published;
+        const call = currentCall();
+        if (call?.caller.conversationId === conversationId) call.paintpilotReviewGeneration = generation;
+      }
       const metadata = { ...reviewContext, ...(hostStopCallToken ? { 'cos/stop-call-token': hostStopCallToken } : {}) };
       const result = await live.client.callTool({ name: tool.name, arguments: args,
         ...(Object.keys(metadata).length ? { _meta: metadata } : {}) }, {

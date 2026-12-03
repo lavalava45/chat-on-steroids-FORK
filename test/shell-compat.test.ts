@@ -946,6 +946,33 @@ function liveShellMapping(f: ReturnType<typeof fixture>, compiler = false) {
   return { mapping, owner, thought, preamble, snapshot };
 }
 
+it.each(['absent', 'missing-id', 'foreign-snapshot'] as const)(
+  'diagnoses missing shell opening evidence without importing the snapshot request (%s)', async scenario => {
+    const f = fixture(), { snapshot } = liveShellMapping(f, true);
+    const [opening] = f.entry.turn.items;
+    if (scenario === 'missing-id') {
+      delete opening.messageId;
+      delete opening.serverMessageId;
+    } else {
+      f.entry.turn.items.shift();
+    }
+    f.entry.turn.messageIds = [];
+    if (scenario === 'foreign-snapshot') {
+      const snapshotTurn = snapshot.renderedTurns[0];
+      if (!snapshotTurn) throw new Error('Expected the fixture to contain its rendered turn');
+      snapshotTurn.turn = { ...f.entry.turn };
+    }
+    const ordinary = await f.ask();
+    const traced = await f.ask('clf-fiber-ask', true);
+    expect(ordinary.shellRequestTraces).toBeUndefined();
+    expect(traced.turns).toEqual(ordinary.turns);
+    expect(traced.turns[0].requests).toEqual([]);
+    const reason = scenario === 'missing-id' ? 'opening-id-missing-exact'
+      : scenario === 'absent' ? 'opening-item-missing-exact' : 'opening-item-missing';
+    expect(traced.shellRequestTraces[0]).toMatchObject({ live: reason, requests: 0 });
+  }
+);
+
 it.each([false, true])('captures live shell request metadata and public activity before a history query exists (compiler=%s)', async compiler => {
   const f = fixture(), { thought, preamble } = liveShellMapping(f, compiler);
   const turn = (await f.ask()).turns[0];

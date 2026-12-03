@@ -6,6 +6,7 @@ import * as durable from '../src/main/durable.js';
 import * as store from '../src/main/session/store.js';
 import * as bridge from '../src/main/bridge.js';
 import * as recorder from '../src/main/session/recorder.js';
+import { setChatBlocked, resetBlockedChatsForTests } from '../src/main/session/blocked-chats.js';
 import { Client } from '@modelcontextprotocol/client';
 import { PluginManager } from '../src/main/plugins/manager.js';
 import { bindHostStopCall, closeHostStopService, hostStopEnvironment } from '../src/main/plugins/host-stop.js';
@@ -37,6 +38,50 @@ describe('fork plugin durable authority', () => {
       expect((await manager.call(tool, {}, undefined, undefined, conversationId, 'current-request')).isError).not.toBe(true);
       expect(upstream).toHaveBeenCalledOnce();
     } finally { await manager.close(); durable.resetDurableForTests(); await removeTempDir(dir); }
+  });
+
+  it('refuses Photoshop dispatch after durable Stop or Block even with exact current request proof', async () => {
+    const dir = await makeTempDir('clf-plugin-durable-stop-block-');
+    durable.initDurableStore(dir);
+    store.initSessionStore(dir);
+    const manager = new PluginManager();
+    await manager.initialize(dir);
+    const entry = path.join(dir, 'server.cjs');
+    const tool = 'photoshop_guard_cycle_auto';
+    await fs.writeFile(entry, `const readline=require('node:readline');readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;const result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'Fixture',version:'1'}}:m.method==='tools/list'?{tools:[{name:'${tool}',inputSchema:{type:'object'}}]}:m.method==='tools/call'?{content:[{type:'text',text:'ok'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
+    try {
+      await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+      const conversationId = 'conversation-durable-stop-block';
+      const session = await store.createSession({ title: 'isolated authority fixture', conversationId });
+      const turnId = 'turn-current';
+      await store.appendEvent(session.id, { time: Date.now(), source: 'extension', kind: 'turn_start', turnId });
+      // Only the browser evidence boundary is simulated; the Stop record and
+      // Block registry, manager admission and MCP provider are real.
+      vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue(turnId);
+      vi.spyOn(bridge, 'sessionControlsFor').mockResolvedValue({ conversationId, activeTurnId: turnId, blocked: '' } as never);
+      const upstream = vi.spyOn(Client.prototype, 'callTool');
+      const call = () => manager.call(tool, {}, undefined, undefined, conversationId, 'current-request');
+      expect((await call()).isError).not.toBe(true);
+      expect(upstream).toHaveBeenCalledOnce();
+      upstream.mockClear();
+      setChatBlocked(conversationId, true);
+      await durable.flushDurable();
+      expect(JSON.stringify(await call())).toContain('HOST_USER_STOP');
+      expect(upstream).not.toHaveBeenCalled();
+      setChatBlocked(conversationId, false);
+      expect(await store.markHostStopRequestedTurn(session.id, conversationId, turnId)).toBe(true);
+      await store.flushSessions();
+      expect(JSON.stringify(await call())).toContain('HOST_USER_STOP');
+      expect(upstream).not.toHaveBeenCalled();
+    } finally {
+      await manager.close();
+      resetBlockedChatsForTests();
+      store.resetSessionStoreForTests();
+      store.unsetSessionRootForTests();
+      await durable.flushDurable();
+      durable.resetDurableForTests();
+      await removeTempDir(dir);
+    }
   });
 
   it('keeps the last accepted publication limits if an earlier overlapping write fails', async () => {

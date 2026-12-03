@@ -13,6 +13,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import type { AssetRef, FileChange, RunningToolActivity, ToolOutcome } from '../../shared/session.js';
 import type { OutputPublication, ProcessCompletion } from '../codex/unified-exec.js';
 
@@ -82,6 +83,8 @@ export interface CallContext {
   recordingContext?: import('../session/recorder.js').RecordingContext | null;
   /** Result publication belongs to the transport, not to the generation-wide request ID. */
   publication?: OutputPublication;
+  /** Native turn witness for PaintPilot review only; never mutation authority. */
+  paintpilotReviewGeneration?: string;
   /** Wall-clock start of this MCP request, shared by identity-sensitive handlers. */
   startedAt: number;
   /** Present-tense caption for the chat while this call runs, with the kind of its finished row. */
@@ -307,6 +310,38 @@ export async function trackInFlight<T>(context: CallContext, fn: () => Promise<T
 const released = new Set<CallContext>();
 const RELEASED_KEEP_MS = 30 * 60_000;
 const RELEASED_MAX = 512;
+// One HTTP response can serve multiple calls. Bind the projected images to
+// the exact released outer call, not to a shared publication object.
+const reviewResponseOwners = new WeakMap<object, CallContext>();
+const reviewImageHashes = new WeakMap<CallContext, string[]>();
+
+export function bindReviewResponseOwner(result: object, context: CallContext): void {
+  if (context.paintpilotReviewGeneration && context.caller.conversationId && context.publication)
+    reviewResponseOwners.set(result, context);
+}
+
+export function noteReviewResponseContent(result: object, content: readonly { type: string; data?: unknown }[]): void {
+  const owner = reviewResponseOwners.get(result);
+  if (!owner) return;
+  const hashes = content.filter(block => block.type === 'image' && typeof block.data === 'string')
+    .slice(0, 8).map(block => createHash('sha256').update(Buffer.from(block.data as string, 'base64')).digest('hex'));
+  if (hashes.length) reviewImageHashes.set(owner, [...new Set(hashes)]);
+}
+
+/** Local successful HTTP publication only, not a remote/model acknowledgement. */
+export function publishedReviewImageHashes(conversationId: string, generation: string): string[] {
+  const hashes = new Set<string>();
+  for (const call of [...released].reverse()) {
+    if (call.caller.conversationId !== conversationId || exactOwner(call) !== conversationId
+      || call.paintpilotReviewGeneration !== generation || !call.publication
+      || call.publication.failed || call.publication.completedAt === null) continue;
+    for (const hash of reviewImageHashes.get(call) ?? []) {
+      hashes.add(hash);
+      if (hashes.size === 8) return [...hashes];
+    }
+  }
+  return [...hashes];
+}
 
 /** An outer call's result left dispatch; its publication says whether and when it was sent. */
 export function noteCallReleased(context: CallContext, now = Date.now()): void {

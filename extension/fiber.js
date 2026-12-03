@@ -1919,10 +1919,7 @@
   function shellLiveMapping(fiber, entry, trace) {
     const user = entry.turn.items.find(item => item?.type === 'user-message');
     const userId = str(user?.messageId) || str(user?.serverMessageId);
-    if (!userId) {
-      if (trace) trace.live = 'no-user-id';
-      return null;
-    }
+    if (!userId && !trace) return null;
     const snapshots = new Map();
     const inspected = new WeakSet();
     const value = (object, key) => object && typeof object === 'object'
@@ -1983,6 +1980,9 @@
       });
       if (exactTurns.length !== 1) return;
       if (trace) sawExactTurn = true;
+      // A diagnostic scan can identify the snapshot even when the renderer omitted
+      // the opening question. That alone does not prove its request ids.
+      if (!userId) return;
       const node = value(mapping, userId), message = value(node, 'message');
       if (value(node, 'id') !== userId || value(message, 'id') !== userId || message.author?.role !== 'user') return;
       const prior = snapshots.get(mapping);
@@ -2019,6 +2019,11 @@
           if (exhausted) break scan;
         }
       }
+    }
+    if (!userId) {
+      const reason = user ? 'opening-id-missing' : 'opening-item-missing';
+      trace.live = exhausted ? reason + '-budget' : sawExactTurn ? reason + '-exact' : reason;
+      return null;
     }
     if (trace) trace.live = conflict ? 'conflicting-current-node' : snapshots.size > 1 ? 'multiple-mappings' :
       exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' :
