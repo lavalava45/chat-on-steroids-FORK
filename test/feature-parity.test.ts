@@ -73,7 +73,6 @@ describe('portable browser-backed feature parity', () => {
       'exec_command',
       'write_stdin',
       'update_plan',
-      'session_stop_status',
       'ask_user_to_run',
       'user_request_status',
       'agents',

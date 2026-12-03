@@ -12,7 +12,7 @@ import { observeProviderSessionRequest, requestCorrelation, restoreRequestCorrel
 import { captureRecordingContext, flushRecorder, freshCallOrigin, liveRequestTurn, onSessionChange, recordChatObservations,
   recordRequestEvidence, recordToolCall, recordingContextCurrent, repairDeterministicAttribution,
   resetRecorderForTests, sessionForConversation } from '../src/main/session/recorder.js';
-import { flushSessions, getSession, indexedSessions, initSessionStore, markHostStopRequestedTurn, readAsset, readEvents, rebindSession,
+import { flushSessions, getSession, indexedSessions, initSessionStore, readAsset, readEvents, rebindSession,
   resetSessionStoreForTests, unsetSessionRootForTests } from '../src/main/session/store.js';
 import { dispatch, ok } from '../src/main/mcp/kernel.js';
 import { withInboundRequestId } from '../src/main/mcp/inbound.js';
@@ -81,16 +81,11 @@ it('traces an unbound request and its later exact page turn without changing the
   } finally { await saveConfig(before); }
 });
 
-it('does not grant a late Stop-status caller the mutation authority of a newer turn', async () => {
-  const { McpServer } = await import('@modelcontextprotocol/server');
-  const { createRegistrar } = await import('../src/main/mcp/kernel.js');
-  const { registerCoreTools } = await import('../src/main/mcp/tools-core.js');
-  const { DEFAULT_CAPABILITIES } = await import('../src/shared/types.js');
-  const { runInCallContext, trackInFlight } = await import('../src/main/mcp/call-context.js');
+it('does not attribute a late request to a newer turn, even with concurrent requests', async () => {
   const chat = 'aaaaaaaa-1111-4111-8111-111111111111', sessionId = await begin(chat);
   const proveTurn = (requestId: string, turnId: string) => recordRequestEvidence(chat, [{
     kind: 'tool_evidence', time: Date.now(), turnId, fiberConversationId: chat,
-    calls: [{ tool: 'session_stop_status', messageId: 'msg-' + requestId, requestId, order: 0, answered: false }]
+    calls: [{ tool: 'read', messageId: 'msg-' + requestId, requestId, order: 0, answered: false }]
   }]);
   const oldRequest = `page-${chat}-turn-a`;
   await proveTurn(oldRequest, 'turn-a');
@@ -100,31 +95,14 @@ it('does not grant a late Stop-status caller the mutation authority of a newer t
   await proveTurn('new-request', 'turn-b');
   await Promise.all([proveTurn('parallel-request-1', 'turn-b'), proveTurn('parallel-request-2', 'turn-b')]);
   expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
-  const server = new McpServer({ name: 'stop-test', version: '1' });
-  const registrar = createRegistrar(server, { roots: [], caps: DEFAULT_CAPABILITIES, readOnly: false, sessionTools: false, agentTools: false, exposedFinishTool: false }, 'core');
-  let invoke!: (args: never) => Promise<import('../src/main/mcp/kernel.js').ToolResult>;
-  registrar.register = (name, _config, handler) => { if (name === 'session_stop_status') invoke = handler; };
-  registerCoreTools(registrar);
-  const check = (requestId: string | null) => {
-    const context = { startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
-      evidence: emptyEvidence(), caller: { sessionId, conversationId: chat, requestId, transportKey: null } };
-    return trackInFlight(context, () => runInCallContext(context, () => invoke({} as never)));
-  };
-  try {
-    const running = { state: 'running', turnId: 'turn-b', safeToMutate: true, sessionId, conversationId: chat, nativeCancellationConfirmed: false };
-    for (const result of await Promise.all(['new-request', 'parallel-request-1', 'parallel-request-2'].map(check)))
-      expect(result.structuredContent).toEqual(running);
-    expect((await check(oldRequest)).structuredContent).toMatchObject({ state: 'unknown', safeToMutate: false });
-    expect((await check(null)).structuredContent).toMatchObject({ state: 'unknown', safeToMutate: false });
-    await begin('chat-other');
-    expect(liveRequestTurn(sessionId, chat, 'page-chat-other-turn-a')).toBeNull();
-    await proveTurn(oldRequest, 'turn-b');
-    expect(liveRequestTurn(sessionId, chat, oldRequest)).toBeNull();
-    expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
-    expect(await markHostStopRequestedTurn(sessionId, chat, 'turn-b')).toBe(true);
-    for (const result of await Promise.all(['new-request', 'parallel-request-1'].map(check)))
-      expect(result.structuredContent).toMatchObject({ state: 'stop_requested', safeToMutate: false });
-  } finally { await server.close(); }
+  for (const requestId of ['new-request', 'parallel-request-1', 'parallel-request-2'])
+    expect(liveRequestTurn(sessionId, chat, requestId)).toBe('turn-b');
+  expect(liveRequestTurn(sessionId, chat, oldRequest)).toBeNull();
+  await begin('chat-other');
+  expect(liveRequestTurn(sessionId, chat, 'page-chat-other-turn-a')).toBeNull();
+  await proveTurn(oldRequest, 'turn-b');
+  expect(liveRequestTurn(sessionId, chat, oldRequest)).toBeNull();
+  expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
 });
 
 it('records the unexposed second id in the sole evidenced turn without granting caller proof', async () => {

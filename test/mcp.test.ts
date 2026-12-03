@@ -904,7 +904,7 @@ describe('surface boundaries', () => {
     everything();
     const names = toolNames(await core('tools/list'));
     // find is absent because exec_command is present — they are mutually exclusive.
-    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'save_image', 'session_stop_status', 'update_plan', 'usage', 'user_request_status', 'view_image', 'write_stdin']);
+    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'save_image', 'update_plan', 'usage', 'user_request_status', 'view_image', 'write_stdin']);
     for (const name of surfaceDefinition('desktop').tools.filter(name => name !== 'exec')) expect(names, name).not.toContain(name);
   });
 
@@ -1556,7 +1556,7 @@ describe('capability gating', () => {
     ctx.caps = effectiveCapabilities(config);
     ctx.readOnly = true;
 
-    expect(toolNames(await core('tools/list'))).toEqual(['exec', 'find', 'read', 'session_stop_status', 'usage', 'view_image']);
+    expect(toolNames(await core('tools/list'))).toEqual(['exec', 'find', 'read', 'usage', 'view_image']);
   });
 
   it('offers apply_patch only when a writing permission is on', async () => {
@@ -1793,9 +1793,8 @@ describe('capability gating', () => {
 
   it('always offers read, because that is what the app is for', async () => {
     ctx.caps = withCaps({ browse: false, search: false, read: false, metadata: false });
-    // The Core code-mode wrapper and the safety-only Stop read remain available
-    // even with ordinary file-reading capabilities disabled.
-    expect(toolNames(await core('tools/list'))).toEqual(['exec', 'session_stop_status']);
+    // The Core code-mode wrapper remains available with file reading disabled.
+    expect(toolNames(await core('tools/list'))).toEqual(['exec']);
   });
 });
 
