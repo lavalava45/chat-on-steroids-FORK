@@ -35,6 +35,14 @@
 - Portable собрана в `COS/_cos-build-2.1.57-20261202-shell-stop-trace/release/win-unpacked`. Проверены основной ASAR и расширение `110f1caa8386`. Для живой диагностики этот отпечаток должен появиться в строке подключения в `app.log`.
 - Живой P0 подтверждён на `b0b98e85`, расширение `7c5f3f5ed0bd`: после обновления live mapping найден, requestId передан с точным turnId, повторные session_stop_status вернули safeToMutate=true; успешная запись исходников подтверждена. Полная живая приёмка Stop/Continue/Rotation/Goal остаётся отдельной проверкой.
 
+## P0: повторная потеря exact Stop identity — 03.12.2026
+
+- После `b0b98e85` отказ повторился: `live=absent`, история читалась из cache, но текущий request/turn оставался недоказан. Диагностические коммиты `bf59d609`, `4a4fa14e`, `e4515e6f` локализовали отказ до `shape-map-slot-c-turns-slot-lim`. Раздельные mapping и turns не дают полномочий.
+- `00539d78` проверяет строки и слоты крупных memoCache в пределах общего ограниченного бюджета, включая проверку конфликта за прежними пределами размера. Stop/Block, точное доказательство принадлежности запроса и fail-closed при конфликте/исчерпании бюджета сохранены. Upstream v2.1.58 ещё содержит прежние ограничения; живое воспроизведение на чистом upstream не проводилось. `session_stop_status` — локальная функция FORK, поэтому массовый отказ upstream не доказан.
+- Живая проверка расширения `2ca467f0d18a` (отдельно от неизменённого пакета `3548abfb`): два последовательных хода, повторные `safeToMutate=true`, `live=found mapping=live pathResult=ok requests=1`, создание/чтение/удаление контрольного файла. SHA-256 установленного fiber.js совпадает с исходником: `6698c49ad3c6a5069f30913d8cb757c277ca78066daccc300b66e3a158090c70`.
+- Расширенная проверка: 12 наборов, 1714/1714 PASS (shell-compat, fiber, content-script, stop-status, host-stop, correlation, provisional-attribution, recorder-reopened-stop, session-finish-stop, blocked-chats, project-permissions-kernel, control-api-actions); typecheck PASS. Живой запрос Stop предыдущего хода отклонён HTTP 409 `turn_not_running`, текущий ход, stopPending и blocked не изменились.
+- P0: доступ к разработке восстановлен и подтверждён; полная живая приёмка актуального Stop/Block, смены чата и повторного reload пока не завершена. Не останавливать рабочий чат для проверки. Нужен отдельный обычный тестовый чат; Control API не поддерживает Block и не управляет worker/helper, собственное окно COS не предоставлено Desktop. Предыдущий тестовый input отменён. Полный verify этого HEAD и новый portable не выполнялись. Пакет всё ещё содержит расширение `1a846fe5dd28`; не считать `2ca467f0d18a` штатно упакованным до новой сборки. Автообновление расширения может вернуть старый вариант.
+
 ## Stabilization — 2026-12-02
 
 Five fork-specific failures reproduced before fixing, with focused regressions passing after the fixes:
