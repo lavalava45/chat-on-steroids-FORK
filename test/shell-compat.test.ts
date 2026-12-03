@@ -969,10 +969,24 @@ it('reports split live shell values without combining their authority', async ()
   ]];
   const reply = await f.ask('clf-fiber-ask', true);
   expect(reply.shellRequestTraces[0]).toMatchObject({
-    live: 'absent-shape-map-data-direct-turns-state', requests: 0
+    live: 'shape-map-data-d-turns-state', requests: 0
   });
   expect(reply.turns[0].requests).toEqual([]);
   expect((await f.ask()).turns).toEqual(reply.turns);
+});
+
+it('keeps the longest shell shape label visible through the logger', async () => {
+  const { redact } = await import('../src/main/logger.js');
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  owner.updateQueue.memoCache.data = [[
+    { snapshot: { renderedConversation: snapshot.renderedConversation } },
+    { snapshot: { renderedTurns: snapshot.renderedTurns } }
+  ], new Array(1025)];
+  const reply = await f.ask('clf-fiber-ask', true);
+  const label = reply.shellRequestTraces[0].live;
+  expect(label).toBe('shape-map-snapshot-c-turns-snapshot-lim');
+  expect(label.length).toBeLessThanOrEqual(39);
+  expect(redact(`live=${label}`)).toBe(`live=${label}`);
 });
 
 it.each(['unique', 'conflict', 'candidate-limit', 'slot-limit'] as const)('keeps shell request ownership exact past a large memo cache (%s)', async scenario => {

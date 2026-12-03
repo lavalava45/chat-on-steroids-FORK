@@ -1946,7 +1946,7 @@
       const conversation = value(candidate, 'renderedConversation') || value(candidate, 'conversation');
       const mapping = value(conversation, 'mapping') || value(candidate, 'mapping');
       if (!mappingLocation && value(value(value(mapping, userId), 'message'), 'id') === userId)
-        mappingLocation = location + (conversation ? '-conversation' : '-direct');
+        mappingLocation = location + (conversation ? '-c' : '-d');
       const turns = value(candidate, 'renderedTurns') || value(candidate, 'turns') || candidate;
       if (!turnsLocation && Array.isArray(turns) && turns.length <= 4096 &&
           turns.some(item => value(item, 'id') === entry.id && value(item, 'turn') === entry.turn))
@@ -2025,7 +2025,7 @@
       exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' :
       sawExactTurn ? 'absent-opening-user-unproven' : sawTurnId ? 'absent-turn-identity-unproven' :
       sawSnapshotShape ? 'absent-turn-id-not-found' : sawConversationOwner ?
-        `absent-shape-map-${mappingLocation || 'none'}-turns-${turnsLocation || 'none'}${skippedMemo ? '-memo-limit' : ''}` :
+        `shape-map-${mappingLocation || 'none'}-turns-${turnsLocation || 'none'}${skippedMemo ? '-lim' : ''}` :
       'absent-conversation-owner';
     return conflict || snapshots.size > 1 || exhausted ? false : snapshots.values().next().value || null;
   }
