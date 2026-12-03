@@ -1936,7 +1936,7 @@
     let sawExactTurn = false;
     let mappingLocation = '';
     let turnsLocation = '';
-    let skippedMemo = false;
+    let largeMemo = false;
     let probeBudget = 4096;
     // Diagnostic only. The renderer may publish the two halves in different
     // slots. A matching user or turn in either half alone proves no ownership.
@@ -2005,15 +2005,14 @@
         if (exhausted) break scan;
       }
       const data = at.updateQueue?.memoCache?.data;
-      if (!Array.isArray(data) || data.length > 32) {
-        if (trace && Array.isArray(data)) skippedMemo = true;
-        continue;
-      }
+      if (!Array.isArray(data)) continue;
+      if (trace && data.length > 32) largeMemo = true;
+      // Charge the same scan budget for row headers and slots. An oversized
+      // row still has to be checked for exact snapshots and conflicts.
       for (const row of data) {
-        if (!Array.isArray(row) || row.length > 1024) {
-          if (trace && Array.isArray(row)) skippedMemo = true;
-          continue;
-        }
+        if (remainingMemoSlots-- <= 0) { exhausted = true; break scan; }
+        if (!Array.isArray(row)) continue;
+        if (trace && row.length > 1024) largeMemo = true;
         for (const item of row) {
           if (remainingMemoSlots-- <= 0) { exhausted = true; break scan; }
           inspect(item);
@@ -2025,7 +2024,7 @@
       exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' :
       sawExactTurn ? 'absent-opening-user-unproven' : sawTurnId ? 'absent-turn-identity-unproven' :
       sawSnapshotShape ? 'absent-turn-id-not-found' : sawConversationOwner ?
-        `shape-map-${mappingLocation || 'none'}-turns-${turnsLocation || 'none'}${skippedMemo ? '-lim' : ''}` :
+        `shape-map-${mappingLocation || 'none'}-turns-${turnsLocation || 'none'}${largeMemo ? '-lim' : ''}` :
       'absent-conversation-owner';
     return conflict || snapshots.size > 1 || exhausted ? false : snapshots.values().next().value || null;
   }

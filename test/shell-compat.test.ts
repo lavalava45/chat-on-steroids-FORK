@@ -975,6 +975,24 @@ it('reports split live shell values without combining their authority', async ()
   expect((await f.ask()).turns).toEqual(reply.turns);
 });
 
+it.each(['row', 'table', 'conflict'] as const)('checks exact snapshots beyond the old memo cache shape limit (%s)', async kind => {
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  const competitor = { ...snapshot, renderedConversation: {
+    ...snapshot.renderedConversation, mapping: { ...snapshot.renderedConversation.mapping }
+  } };
+  owner.updateQueue.memoCache.data = kind === 'table'
+    ? [...Array.from({ length: 32 }, () => []), [snapshot]]
+    : [[...new Array(1025), kind === 'conflict' ? competitor : snapshot], ...(kind === 'conflict' ? [[snapshot]] : [])];
+  const response = await f.ask('clf-fiber-ask', true);
+  if (kind === 'conflict') {
+    expect(response.turns[0].requests).toEqual([]);
+    expect(response.shellRequestTraces[0].live).toBe('multiple-mappings');
+  } else {
+    expect(response.turns[0].requests).toContainEqual(expect.objectContaining({ requestId: OTHER }));
+    expect(response.shellRequestTraces[0].live).toBe('found');
+  }
+});
+
 it('keeps the longest shell shape label visible through the logger', async () => {
   const { redact } = await import('../src/main/logger.js');
   const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
