@@ -962,6 +962,19 @@ it.each([false, true])('captures live shell request metadata and public activity
   (f.win as any).__CLF_CONTENT_RECORDER__.stop();
 });
 
+it('reports split live shell values without combining their authority', async () => {
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  owner.updateQueue.memoCache.data = [[
+    { data: snapshot.renderedConversation }, { state: { renderedTurns: snapshot.renderedTurns } }
+  ]];
+  const reply = await f.ask('clf-fiber-ask', true);
+  expect(reply.shellRequestTraces[0]).toMatchObject({
+    live: 'absent-shape-map-data-direct-turns-state', requests: 0
+  });
+  expect(reply.turns[0].requests).toEqual([]);
+  expect((await f.ask()).turns).toEqual(reply.turns);
+});
+
 it.each(['unique', 'conflict', 'candidate-limit', 'slot-limit'] as const)('keeps shell request ownership exact past a large memo cache (%s)', async scenario => {
   const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
   const noise = Array.from({ length: 3 }, () => Array.from({ length: 1024 }, (_, index) =>

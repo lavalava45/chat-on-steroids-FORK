@@ -1934,12 +1934,43 @@
     let sawSnapshotShape = false;
     let sawTurnId = false;
     let sawExactTurn = false;
+    let mappingLocation = '';
+    let turnsLocation = '';
+    let skippedMemo = false;
+    let probeBudget = 4096;
+    // Diagnostic only. The renderer may publish the two halves in different
+    // slots. A matching user or turn in either half alone proves no ownership.
+    const probeShape = (candidate, location) => {
+      if (probeBudget <= 0 || !candidate || typeof candidate !== 'object') return;
+      probeBudget--;
+      const conversation = value(candidate, 'renderedConversation') || value(candidate, 'conversation');
+      const mapping = value(conversation, 'mapping') || value(candidate, 'mapping');
+      if (!mappingLocation && value(value(value(mapping, userId), 'message'), 'id') === userId)
+        mappingLocation = location + (conversation ? '-conversation' : '-direct');
+      const turns = value(candidate, 'renderedTurns') || value(candidate, 'turns') || candidate;
+      if (!turnsLocation && Array.isArray(turns) && turns.length <= 4096 &&
+          turns.some(item => value(item, 'id') === entry.id && value(item, 'turn') === entry.turn))
+        turnsLocation = location;
+    };
     const inspect = candidate => {
       if (!candidate || typeof candidate !== 'object' || inspected.has(candidate)) return;
       inspected.add(candidate);
       const conversation = value(candidate, 'renderedConversation'), turns = value(candidate, 'renderedTurns');
       const mapping = value(conversation, 'mapping');
-      if (!mapping || !Array.isArray(turns) || turns.length > 4096) return;
+      if (!mapping || !Array.isArray(turns) || turns.length > 4096) {
+        if (trace && probeBudget > 0) try {
+          probeShape(candidate, 'slot');
+          for (const key of ['state', 'data', 'value', 'current', 'snapshot', 'result']) {
+            const child = value(candidate, key);
+            if (child) probeShape(child, key);
+          }
+          if (Array.isArray(candidate)) {
+            for (let index = 0; index < Math.min(candidate.length, 8); index++)
+              probeShape(value(candidate, String(index)), 'tuple');
+          }
+        } catch { /* Diagnostic inspection must not change the evidence decision. */ }
+        return;
+      }
       if (trace) sawSnapshotShape = true;
       if (remainingCandidates-- <= 0) {
         exhausted = true;
@@ -1974,9 +2005,15 @@
         if (exhausted) break scan;
       }
       const data = at.updateQueue?.memoCache?.data;
-      if (!Array.isArray(data) || data.length > 32) continue;
+      if (!Array.isArray(data) || data.length > 32) {
+        if (trace && Array.isArray(data)) skippedMemo = true;
+        continue;
+      }
       for (const row of data) {
-        if (!Array.isArray(row) || row.length > 1024) continue;
+        if (!Array.isArray(row) || row.length > 1024) {
+          if (trace && Array.isArray(row)) skippedMemo = true;
+          continue;
+        }
         for (const item of row) {
           if (remainingMemoSlots-- <= 0) { exhausted = true; break scan; }
           inspect(item);
@@ -1987,7 +2024,8 @@
     if (trace) trace.live = conflict ? 'conflicting-current-node' : snapshots.size > 1 ? 'multiple-mappings' :
       exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' :
       sawExactTurn ? 'absent-opening-user-unproven' : sawTurnId ? 'absent-turn-identity-unproven' :
-      sawSnapshotShape ? 'absent-turn-id-not-found' : sawConversationOwner ? 'absent-snapshot-shape' :
+      sawSnapshotShape ? 'absent-turn-id-not-found' : sawConversationOwner ?
+        `absent-shape-map-${mappingLocation || 'none'}-turns-${turnsLocation || 'none'}${skippedMemo ? '-memo-limit' : ''}` :
       'absent-conversation-owner';
     return conflict || snapshots.size > 1 || exhausted ? false : snapshots.values().next().value || null;
   }
