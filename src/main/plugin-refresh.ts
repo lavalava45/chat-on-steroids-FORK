@@ -28,6 +28,7 @@ const rowSchema = z.object({
   completedSchemaId: z.string().nullable(), attempted: z.boolean(), manual: z.boolean().optional().default(false),
   error: z.string().max(200).optional(), failure: z.enum(['inspection', 'confirmation']).optional(), versionId: z.string().max(200).optional(),
   failures: z.number().int().nonnegative().optional(), parked: z.boolean().optional(), parkedBy: z.string().max(40).optional(),
+  parkedByBuild: z.string().regex(/^[0-9a-f]{12}$/).optional(),
   tunnelKey: z.string().optional(), verifiedRun: z.string().optional(), observe: z.boolean().optional().default(false),
   requestedVersion, requestedFromVersion: requestedVersion, requestedTunnelKey: z.string().optional(),
   requestedSchemaId: z.string().optional(), requestedStartupVersion: requestedVersion
@@ -135,6 +136,11 @@ function remember(current: Row[]): void {
   savedCache = { revision: durableRevision('plugin-refresh'), value: Promise.resolve(snapshot), rows: snapshot };
 }
 async function save(current: Row[]): Promise<void> { await writeDurableNow('plugin-refresh', current); remember(current); }
+/** A new inspection round, never a new claim on an already consumed click. */
+function clearInspectionFailure(row: Row): void {
+  row.id = randomUUID();
+  delete row.error; delete row.failure; delete row.failures; delete row.parked; delete row.parkedBy; delete row.parkedByBuild;
+}
 /** A state projection must never repair, unpark or grant refresh authority. */
 export function pluginRefreshUnreadable(): Promise<boolean> {
   return serial(async () => { try { await savedRows(); return false; } catch { return true; } });
@@ -163,7 +169,7 @@ async function rows(): Promise<Row[]> {
   // because the extension could not read ChatGPT's new plugin page, and without a schema change
   // or a manual Restart the update that learned to read it would never have been tried.
   for (const row of result) if (row.parked && row.parkedBy !== APP_VERSION) {
-    row.id = randomUUID(); delete row.parked; delete row.parkedBy; delete row.failures; delete row.error; delete row.failure; repaired = true;
+    clearInspectionFailure(row); repaired = true;
     logInfo(`plugin refresh unparked surface=${row.surface} for app ${APP_VERSION}`);
   }
   if (repaired) await save(result);
@@ -318,14 +324,18 @@ export function rearmPluginRefresh(surface: PluginSurface): Promise<boolean> {
     const current = await rows();
     const publication = currentPublication(surface);
     const row = current.find(candidate => candidate.surface === surface);
-    if (!publication || !row || row.tunnelKey !== scope(surface) || row.schemaId !== publication.schemaId || row.attempted || row.manual || row.completedSchemaId === row.schemaId) return false;
-    row.id = randomUUID();
-    delete row.error;
-    delete row.failure;
-    delete row.failures;
-    delete row.parked;
-    delete row.parkedBy;
+    const refuse = (reason: string) => { logInfo(`plugin refresh retry not queued surface=${surface} reason=${reason}`); return false; };
+    if (!row) return refuse('missing-receipt');
+    if (row.tunnelKey !== scope(surface)) return refuse('different-tunnel');
+    if (row.attempted || row.manual || row.observe || row.completedSchemaId === row.schemaId) return refuse('consumed-or-manual-or-completed');
+    if (publication && row.schemaId !== publication.schemaId) return refuse('new-schema-pending');
+    // A Restart can finish while its tunnel is reconnecting. Preserve the exact
+    // unclaimed inspection debt; a later publication still has to match scope/schema.
+    if (!publication && !(row.parked || (row.error && row.failure === 'inspection'))) return refuse('no-publication');
+    clearInspectionFailure(row);
     await save(current);
+    logInfo(`plugin refresh retry queued surface=${surface} publication=${publication ? 'live' : 'deferred'} schema=${row.schemaId.slice(0, 12)}`);
+    changed();
     wakeBrowserWork();
     return true;
   });
@@ -414,7 +424,7 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
       }
       row.requestedVersion = target; row.requestedFromVersion = APP_VERSION;
       if (target === APP_VERSION) {
-        row.id = randomUUID(); delete row.error; delete row.failure; delete row.failures; delete row.parked; delete row.parkedBy;
+        clearInspectionFailure(row);
       }
     }
     await save(current);
@@ -422,11 +432,27 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
     if (target === APP_VERSION) wakeBrowserWork();
   });
 }
-export function pendingPluginRefreshes(automatic = true): Promise<PluginRefreshRequest[]> {
+export function pendingPluginRefreshes(automatic = true, extensionBuild: string | null = null): Promise<PluginRefreshRequest[]> {
   return serial(async () => {
     if (!automatic && !await hasRequestedPluginRefresh()) return [];
     const current = await rows();
-    const changed = reconcileRows(current);
+    let changed = reconcileRows(current);
+    // The bridge supplies a build only for the actual companion matching this
+    // app's shipped extension. A same-version rebuild can fix a parked reader.
+    // Reopen only unfinished pre-claim inspection, once per build, after scope
+    // and current publication have been reconciled. Keep irreversible receipts.
+    if (extensionBuild) for (const row of current) {
+      if ((!automatic && !requestedHere(row)) || !row.parked || row.attempted || row.manual || row.observe ||
+        row.failure !== 'inspection' || row.completedSchemaId === row.schemaId ||
+        row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId ||
+        row.parkedByBuild === extensionBuild) continue;
+      clearInspectionFailure(row);
+      // Reserve the retry for this build before handing work out. A late failure
+      // from another companion must not grant repeated retries of this build.
+      row.parkedByBuild = extensionBuild;
+      changed = true;
+      logInfo(`plugin refresh unparked surface=${row.surface} for extension build ${extensionBuild}`);
+    }
     if (changed) {
       await save(current);
       logInfo(`plugin refresh pending observed ${current.filter(row => !row.manual && row.completedSchemaId !== row.schemaId).map(row => `surface=${row.surface} schema=${row.schemaId.slice(0, 12)} dueInMs=${Math.max(0, (settling.get(row.surface)?.readyAt ?? 0) - Date.now())}`).join(' ')}`);
@@ -502,7 +528,7 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
     notePluginInstalled(row.surface);
     // Enrollment/migration may find the installed declaration already current. Record
     // that observation without clicking Refresh or manufacturing a new plugin version.
-    if (input.alreadyCurrent) { row.verifiedRun = runId; row.completedSchemaId = row.schemaId; row.manual = false; row.observe = false; delete row.parked; delete row.parkedBy; delete row.failures; }
+    if (input.alreadyCurrent) { row.verifiedRun = runId; row.completedSchemaId = row.schemaId; row.manual = false; row.observe = false; delete row.parked; delete row.parkedBy; delete row.parkedByBuild; delete row.failures; }
     await save(current); return true;
   });
 }
@@ -545,7 +571,7 @@ export function completePluginRefresh(input: Identity & { tools: unknown; versio
     await save(current); return true;
   });
 }
-export function failPluginRefresh(input: { id: string; error: string }): Promise<boolean> {
+export function failPluginRefresh(input: { id: string; error: string; extensionBuild?: string | null }): Promise<boolean> {
   return serial(async () => {
     const current = await rows(); const row = current.find(row => row.id === input.id);
     const legacy = row && legacyIdentity(row);
@@ -561,6 +587,7 @@ export function failPluginRefresh(input: { id: string; error: string }): Promise
     row.failures = (row.failures ?? 0) + 1;
     if (row.failures >= PLUGIN_REFRESH_FAILURE_LIMIT && !row.parked) {
       row.parked = true; row.parkedBy = APP_VERSION;
+      if (!row.parkedByBuild && input.extensionBuild) row.parkedByBuild = input.extensionBuild;
       logWarn(`plugin refresh parked surface=${row.surface} after ${row.failures} failed attempts: ${row.error}`);
     }
     await save(current); return true;
