@@ -731,6 +731,7 @@ export async function dispatch(
     recordingContext: parent?.recordingContext ?? (inboundProviderRequest() && requestId ? captureRecordingContext(Date.now()) : null),
     publication: parent?.publication ?? inboundPublication() ?? { completedAt: null, failed: false },
     startedAt: Date.now(),
+    tool: name,
     activity: summarizeRunningCall(name, args, emptyEvidence()),
     transportKey,
     agent: null,
