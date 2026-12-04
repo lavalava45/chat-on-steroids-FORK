@@ -1,6 +1,6 @@
 # COS FORK — актуальные патчи
 
-База пакета: upstream `b4619703bbb12d2283b9af0dc0b8f3a2cd470d21` (04.12.2026, #2385/#2386). Единый main содержит предыдущий проверенный стек `463f9fa2`, отдельный локальный патч больших схем `305f480e`, интеграцию `1ead56f7` и самостоятельный патч повторного обновления `0bb5b32f`. Более поздние upstream #2374/#2388 в эту целевую пересборку не включены. Исходный WIP сохранён коммитом `f9e2dfaa` на архивной ветке; относящиеся к PaintPilot/Fiber изменения уже включены в базу. Состав проверяется через `git diff b4619703 HEAD -- src extension test`; реальная приёмка не заменяется ancestry.
+База пакета: upstream `54b46df72b65179d5fb40c4e0bf01e0d2ee5cac0` (04.12.2026, #2374/#2388 поверх #2385/#2386). Интеграция `7504a3a1` сохраняет предыдущий стек `463f9fa2`, отдельные патчи больших схем `305f480e`, `rearm` `0bb5b32f`, и добавляет совместимость Goal/After Goal `a0fcfcae`. Production source пакета — `a0fcfcae66b04d9b42af5bbf867f0998c4f4d430`. Исходный WIP сохранён `f9e2dfaa`; PaintPilot/Fiber включены. Состав проверяется через `git diff 54b46df7 a0fcfcae -- src extension test`; ancestry не заменяет приёмку.
 
 | Семейство действующих отличий | Основные владельцы | Регрессии / границы |
 |---|---|---|
@@ -21,14 +21,25 @@
 | Manual Plugins editor and storage ownership | content.js, chatgpt-dom.js, content-script.test.ts | `5b355301`, `4aad613d`: preserve service editing; invalidate held input on local/remote opt-in transitions and fence async reads by visit. Prior real two-tab offline Chrome smoke passed. |
 | Large external Plugins schema refresh | fiber.js, chatgpt-dom.js, background.js, bridge.ts, plugin-refresh.ts | Separate local patch `305f480e`. UTF-8 schema ceiling 8 MiB plus bounded overhead; 2049 declarations including local exec; route-specific authenticated HTTP bound. Exact App ID/tunnel/claim ownership unchanged. Measured 229 tools / 486751 bytes; old readers/relay rejected the configured 3 MiB publication. |
 | Plugin refresh retry and build recovery | plugin-refresh.ts, bridge.ts | Separate patch `0bb5b32f`. Durable pre-claim inspection retry for same tunnel even while unpublished, new round ID, matching shipped companion build (including one-time legacy unstamped park migration), bounded failures, explicit retry diagnostics. Does not rearm consumed/manual/completed work or weaken existing claim/enrollment checks. |
+| Goal user-only wait / After Goal | goal.ts, session/finish.ts, shared/goal.ts, goal-errors.ts | `a0fcfcae`: точный самостоятельный WAIT_FOR_USER / structured await_user не является completion, не выпускает After Goal; обычные инструкции сохраняют continue. |
+
+## Goal wait compatibility — 04.12.2026
+
+- Upstream #2374/#2388 permits a human-only last step; FORK distinguishes waiting from verified completion. Exact marker in structured/legacy, native finish revision guard without completion receipt, bounded Loop refusal, opening rejection, preserved pending continuation and After Goal barrier.
+- Four fail-first tests reproduced the overbroad initial marker match. Fixed exact whole-string marker; 322 PASS + 13 focused PASS (overlap possible), typecheck, 36 editor/manual/send tests, 29 refresh-focused and 2 exact HTTP tests PASS. Independent static re-review found no new actionable defect.
+- Packaged source a0fcfcae, stamp 1a162574a045: native runtime smoke PASS, 358 compiled/33 extension files verified, offline Chromium two-tab storage and editor/send fixture PASS. See BUILD-MAP and package manifest for evidence and limitations. Full verify and real ChatGPT acceptance not performed.
 
 ## Plugin refresh retry — 04.12.2026
 
 - Live observation: the running PaintPilot deployment was current; ChatGPT still exposed older descriptions and argument schemas. The refresh ledger retained a pre-claim park (three inspection failures) across a same-version COS rebuild; Restart had silently failed to clear it. The version-only parking and narrow rearm predicates were also present upstream. The precise historical refusal and provider-side manual Refresh outcome remain unproved.
 - Three fail-first regressions reproduced the retry defect, with a fourth control preserving an irreversible click. After the fix: 265/265 focused refresh/IPC/DOM/workflow tests, 2/2 paired HTTP regressions (including near-3-MiB catalog), typecheck PASS. HTTP tests include unauthenticated and stale build/round rejection, bounded retry and exact claim/completion.
-- Windows x64 package from `0bb5b32f` passed native runtime smoke and byte verification of 358 compiled files and 33 extension files. Extension stamp unchanged `494c00a4a9c7`; both optional Stop exclusions remain. Selected for the next safe launcher start, not yet live-validated. Full verify not rerun. Live acceptance must compare actual provider card and fresh ChatGPT tool contract with local publication; a retry is not proof of provider completion.
+- Windows x64 package from `0bb5b32f` passed native runtime smoke and byte verification of 358 compiled files and 33 extension files. Extension stamp unchanged `494c00a4a9c7`; both optional Stop exclusions remain. Now running and retained as rollback; newer a0fcfcae is selected for next safe start. Full verify not rerun. Live acceptance must compare actual provider card and fresh ChatGPT tool contract with local publication; a retry is not proof of provider completion.
+
+- Subsequent read-only live check: attempted=true, completedSchemaId=null, failure=confirmation. ChatGPT tool declaration lacks footprint_only/record_footprint/plan_footprints while Guard discovery returns them. No proof of provider confirmation; no ledger reset, repeat click or profile change.
 
 ## Excluded or upstream-owned
+
+- #2374/#2388 integrated via `7504a3a1`; upstream-owned, no replay. `a0fcfcae` is the independent local compatibility fix.
 
 - **Постоянное решение FORK (04.12.2026):** исключены Core MCP `session_stop_status` (`54615310`, `6c400030`) и дополнительный Photoshop Host Stop (`463f9fa2`). Не возвращать их регистрацию, обязательный preflight, автоматический endpoint/key, per-call lease или специализированную отмену Host Stop. Сохранить штатные Stop/Block, права проектов, независимые request/turn evidence, PaintPilot review provenance и собственный Guard PaintPilot. Без дополнительного Host Stop уже выполняющийся Photoshop-вызов не имеет гарантии остановки между мутациями. Исторические записи ниже не заменяют эту политику.
 - #2385 (local Control API active tool calls) и #2386 (restored handoff line breaks) включены через merge `1ead56f7`; upstream-owned, не переигрывать.
