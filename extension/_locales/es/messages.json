@@ -1224,7 +1224,7 @@
     "message": "El asistente no generó un mensaje inicial. Haz la tarea más específica e inténtalo de nuevo."
   },
   "content_goal_error_goal_awaiting_user": {
-    "message": "Goal espera una acción que solo tú puedes realizar. No se envió ningún mensaje de seguimiento; el objetivo no se marcó como completado."
+    "message": "El objetivo espera una acción que solo tú puedes realizar. No se envió ningún mensaje de seguimiento; el objetivo no se marcó como completado."
   },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "El asistente dice que se ha cumplido el objetivo, pero no se ha comprobado. No se envió ningún mensaje de seguimiento. Revisa el chat y continúa si queda trabajo."

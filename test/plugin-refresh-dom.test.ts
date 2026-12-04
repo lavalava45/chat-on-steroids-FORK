@@ -130,6 +130,22 @@ it('does not reject a compact numeric schema within the configured 3 MiB publica
   const view = await api.pluginRefreshView(connector.name);
   expect(view?.tools[0].inputSchema.properties.points.examples).toHaveLength(examples.length);
 }, 15000);
+it('accounts for JSON string escapes, Unicode and projection framing at the exact external byte limit', async () => {
+  const { api, connector } = settingsPage();
+  connector.name = 'Chat On Steroids Plugins';
+  const description = 'a"\\\n\t\u0000\u000b\u00e9\u4e2d\ud83d\ude00\ud800';
+  const action = { name: 'fixture', description, description_model: null,
+    params: { type: 'object', properties: { '\u4e2d': { type: 'string', examples: [description] } }, examples: [''] } };
+  const size = () => Buffer.byteLength(JSON.stringify([{ name: action.name, description, inputSchema: action.params }]));
+  const limit = 8 * 1024 * 1024 + 65536;
+  action.params.examples[0] = 'x'.repeat(limit - size());
+  expect(size()).toBe(limit);
+  connector.actions = [action] as any;
+  expect((await api.pluginRefreshView(connector.name))?.tools[0].description).toBe(description);
+  action.params.examples[0] += 'x';
+  expect(size()).toBe(limit + 1);
+  expect(await api.pluginRefreshView(connector.name)).toBeNull();
+}, 15000);
 it.each([['Chat On Steroids Plugins', 2050], ['Chat On Steroids Core', 65]] as const)('retains the %s observation count guard', async (connector, count) => {
   const { api, props } = page();
   props.connector.name = connector;

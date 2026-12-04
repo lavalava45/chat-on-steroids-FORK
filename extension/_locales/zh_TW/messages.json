@@ -1158,7 +1158,7 @@
     "message": "輔助工具未產生開場訊息。請讓任務更具體後再試一次。"
   },
   "content_goal_error_goal_awaiting_user": {
-    "message": "Goal 正在等待只有您才能完成的操作。未傳送後續訊息，目標未標記為已完成。"
+    "message": "目標正在等待只有您才能完成的操作。未傳送後續訊息，目標未標記為已完成。"
   },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "輔助工具表示目標已達成，但尚未檢查。沒有傳送後續回覆。請檢查對話；若仍有工作，請繼續。"

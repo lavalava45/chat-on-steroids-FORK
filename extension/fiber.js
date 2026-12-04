@@ -3177,8 +3177,37 @@
       { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
   }
   function schemaJsonBytes(value) {
-    const json = JSON.stringify(value);
-    return /[^\x00-\x7f]/.test(json) ? new Blob([json]).size : json.length;
+    if (typeof value !== 'string') return String(value).length;
+    // Count only primitive JSON encoding, without serializing page objects.
+    // Include quotes, escapes and well-formed JSON's lone-surrogate escapes.
+    let bytes = 2;
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c === 34 || c === 92 || c === 8 || c === 9 || c === 10 || c === 12 || c === 13) bytes += 2;
+      else if (c < 32) bytes += 6;
+      else if (c < 128) bytes++;
+      else if (c < 2048) bytes += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+        bytes += 4; i++;
+      } else if (c >= 0xd800 && c <= 0xdfff) bytes += 6;
+      else bytes += 3;
+    }
+    return bytes;
+  }
+
+  function projectedPluginTools(actions, external, descriptionOf) {
+    const budget = pluginSchemaBudget(external);
+    if (external) budget.bytes -= Math.max(0, actions.length - 1) + 2;
+    return actions.map(action => {
+      const name = action.name;
+      if (typeof name !== 'string' || !NAME.test(name)) throw new Error('schema_name');
+      if (external) {
+        // Exact framing of the projected object, in addition to its three values.
+        budget.bytes -= '{"name":,"description":,"inputSchema":}'.length + schemaJsonBytes(name);
+        if (budget.bytes < 0) throw new Error('schema_bound');
+      }
+      return { name, description: copySchema(descriptionOf(action), budget), inputSchema: copySchema(action.params, budget) };
+    });
   }
 
   function copySchema(value, budget, depth = 0) {
@@ -3266,11 +3295,10 @@
     // (Windows Desktop 24 in 2.1.44, which the old bound of 16 refused, #1763); Plugins holds every
     // enabled external plugin's tools. A test keeps 64 above what Core and Desktop declare.
     if ((!connector.actions.length && !externalPlugins) || connector.actions.length > (externalPlugins ? 2049 : 64)) return null;
-    const budget = pluginSchemaBudget(externalPlugins);
     // Measured 2026-09-27: this page sends `description_model: ""` rather than null, so `??`
     // read every declaration as empty and no refresh could ever match the published schema.
-    const tools = connector.actions.map(action => ({ name: action.name, description: copySchema(action.description_model || action.description, budget), inputSchema: copySchema(action.params, budget) }));
-    if ((externalPlugins && new Blob([JSON.stringify(tools)]).size > EXTERNAL_PLUGIN_SCHEMA_BYTES) || tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
+    const tools = projectedPluginTools(connector.actions, externalPlugins, action => action.description_model || action.description);
+    if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
         new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
     markPluginRefreshControl(appId, control);
     // `settled`: the actions arrive in the same response as the connector itself, so an empty
@@ -3312,9 +3340,8 @@
         observedActions = props.actions;
         const externalPlugins = pluginsConnectorApp(props.connector.name, props.connector.id);
         if ((!props.actions.length && !externalPlugins) || props.actions.length > (externalPlugins ? 2049 : 64) || typeof props.connector.name !== 'string') return null;
-        const budget = pluginSchemaBudget(externalPlugins);
-        const tools = props.actions.map(action => ({ name: action.name, description: copySchema(action.description_model ?? action.description, budget), inputSchema: copySchema(action.params, budget) }));
-        if ((externalPlugins && new Blob([JSON.stringify(tools)]).size > EXTERNAL_PLUGIN_SCHEMA_BYTES) || tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
+        const tools = projectedPluginTools(props.actions, externalPlugins, action => action.description_model ?? action.description);
+        if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
             new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
         result = { appId: route[1], connectorName: props.connector.name.slice(0, 100),
           versionId: str(props.connector.app_metadata?.version_id), tools };
