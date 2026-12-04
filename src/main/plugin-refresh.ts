@@ -36,6 +36,9 @@ const rowSchema = z.object({
 type Row = z.infer<typeof rowSchema>;
 const publications = new Map<PluginSurface, PluginPublication>();
 const publicationScopes = new Map<PluginSurface, string>();
+// A same-build request made during debounce belongs to this live publication
+// generation, not a later recurrence of its hash or an unproven restart.
+const deferredExplicit = new Map<PluginSurface, { publication: PluginPublication; rowId: string }>();
 const responding = new Map<PluginSurface, PluginPublication>();
 const runId = randomUUID();
 const scope = (surface: PluginSurface) => connectorTunnelKey(getConfig(), surface) ?? `unbound:${getConfig().tunnel.kind}:${getConfig().tunnel.profileId ?? 'default'}:${surface}`;
@@ -44,7 +47,10 @@ const legacyIdentity = (row: Row) => row.tunnelKey === undefined && row.appId !=
 const refreshableLegacy = (row: Row, publication: PluginPublication) => row.completedSchemaId === row.schemaId &&
   row.schemaId !== publication.schemaId && !row.manual && !row.parked && (!row.error || row.failure === 'inspection') && row.failure !== 'confirmation';
 const requestedHere = (row: Row) => row.requestedVersion === APP_VERSION && (row.requestedTunnelKey ?? row.tunnelKey) === scope(row.surface) &&
-  (legacyIdentity(row) || !row.requestedSchemaId || currentPublication(row.surface)?.schemaId === row.requestedSchemaId);
+  (legacyIdentity(row) || !row.requestedSchemaId ||
+    (deferredExplicit.get(row.surface)?.rowId === row.id &&
+      deferredExplicit.get(row.surface)?.publication === currentPublication(row.surface) &&
+      currentPublication(row.surface)?.schemaId === row.requestedSchemaId));
 const legacyCheckCurrent = (row: Row) => !row.requestedSchemaId ||
   (requestedHere(row) && row.requestedSchemaId === currentPublication(row.surface)?.schemaId);
 const requestPending = (row: Row) => row.requestedFromVersion !== APP_VERSION || row.observe ||
@@ -227,7 +233,7 @@ export function publishPluginSurface(surface: PluginSurface, connectorName: stri
   const restored = !existing || publicationScopes.get(surface) !== tunnelKey;
   const publication = existing?.schemaId === candidate.schemaId && existing.connectorName === connectorName && publicationScopes.get(surface) === tunnelKey ? existing : candidate;
   publicationScopes.set(surface, tunnelKey);
-  if (existing !== publication) responding.delete(surface);
+  if (existing !== publication) { responding.delete(surface); deferredExplicit.delete(surface); }
   const previous = settling.get(surface);
   const changed = previous?.schemaId !== publication.schemaId;
   publications.set(surface, publication);
@@ -261,7 +267,7 @@ export function publishPluginSurface(surface: PluginSurface, connectorName: stri
     due(previous, Math.max(0, previous.readyAt - Date.now()));
   }
 }
-export function unpublishPluginSurface(surface: PluginSurface): void { publications.delete(surface); publicationScopes.delete(surface); responding.delete(surface); }
+export function unpublishPluginSurface(surface: PluginSurface): void { publications.delete(surface); publicationScopes.delete(surface); deferredExplicit.delete(surface); responding.delete(surface); }
 /** The connectors whose plugin ChatGPT's own plugin page showed this app: they exist in ChatGPT. */
 export async function enrolledPluginSurfaces(): Promise<PluginSurface[]> {
   try { return (await rows()).filter(row => row.appId !== null && row.tunnelKey === scope(row.surface)).map(row => row.surface); }
@@ -428,6 +434,7 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
     const target = requestedVersion.unwrap().parse(version);
     const current = await rows();
     reconcileRows(current);
+    const deferred = new Map<PluginSurface, { publication: PluginPublication; rowId: string }>();
     for (const surface of surfaces) if (!current.some(row => row.surface === surface && (row.tunnelKey === scope(surface) || legacyIdentity(row)))) {
       const next: Row = { surface, tunnelKey: scope(surface), observe: false, schemaId: '', id: randomUUID(), appId: null, completedSchemaId: null, attempted: false, manual: false };
       const index = current.findIndex(row => row.surface === surface);
@@ -444,6 +451,7 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
         row.requestedVersion = target; row.requestedFromVersion = APP_VERSION;
         row.observe = false;
         delete row.requestedStartupVersion;
+        deferred.set(row.surface, { publication, rowId: row.id });
         continue;
       }
       if (target === APP_VERSION && legacyIdentity(row)) row.requestedSchemaId = currentPublication(row.surface)?.schemaId;
@@ -460,6 +468,10 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
       }
     }
     await save(current);
+    for (const surface of surfaces) {
+      const entry = deferred.get(surface);
+      if (entry) deferredExplicit.set(surface, entry); else deferredExplicit.delete(surface);
+    }
     changed();
     if (target === APP_VERSION) wakeBrowserWork();
   });
@@ -647,4 +659,4 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
 }
 /** Tests that are not about tunnel timing publish surfaces as if their tunnel were long live. */
 export function setPluginRefreshTunnelGraceForTests(ms: number): void { tunnelGraceMs = ms; }
-export function resetPluginRefreshForTests(): void { for (const row of settling.values()) if (row.timer) clearTimeout(row.timer); settling.clear(); publications.clear(); publicationScopes.clear(); responding.clear(); savedCache = null; chain = Promise.resolve(); }
+export function resetPluginRefreshForTests(): void { for (const row of settling.values()) if (row.timer) clearTimeout(row.timer); settling.clear(); publications.clear(); publicationScopes.clear(); deferredExplicit.clear(); responding.clear(); savedCache = null; chain = Promise.resolve(); }

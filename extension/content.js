@@ -15571,14 +15571,26 @@
         return (await ask({ type: 'plugin_refresh', action: 'manual', id: request.id, appId, connectorName: request.connectorName, tools: view.tools, tunnelId, error }, stillCurrent))?.data?.ok === true && stillCurrent();
       }
       const claimed = await ask({ type: 'plugin_refresh', action: 'claim', id: request.id, appId, connectorName: request.connectorName, tools: view.tools, tunnelId }, stillCurrent);
-      if (!claimed?.data?.ok || !stillCurrent() || view.refresh.isConnected === false || view.refresh.disabled) {
+      if (!claimed?.data?.ok || !stillCurrent()) {
         await fail(t(
           'content_connector_refresh_claim_unconfirmed',
           'Plugin refresh claim or page ownership was not confirmed'
         ));
         return false;
       }
-      view.refresh.click(); // the durable main-process attempt owns this one click
+      // The durable claim crossed an async boundary. The original element can
+      // still be connected but have a different native role after a React commit.
+      const fresh = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface);
+      if (!stillCurrent()) return false;
+      const freshKey = fresh?.appId === appId && fresh.tunnelId === view.tunnelId ? schemaKey(fresh.tools) : null;
+      if (freshKey === expected) {
+        return (await ask({ type: 'plugin_refresh', action: 'complete', id: request.id, appId, tools: fresh.tools, versionId: fresh.versionId }, stillCurrent))?.data?.ok === true;
+      }
+      if (freshKey !== before || !fresh?.refresh || fresh.refresh.isConnected === false || fresh.refresh.disabled) {
+        await fail(t('content_connector_refresh_claim_unconfirmed', 'Plugin refresh claim or page ownership was not confirmed'), freshKey ? fresh : null);
+        return false;
+      }
+      fresh.refresh.click(); // the durable main-process attempt owns this one click
       // The page does not show the tool list, so the new tools arriving changes no element: a
       // wait that looked only on page changes saw them when the Refresh button turned active
       // again, about 10 s later, and gave up at 12 s. Measured on Windows 2026-10-13, it recorded
