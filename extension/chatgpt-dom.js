@@ -86,6 +86,15 @@ var CLF_DOM = (() => {
    * a prompt is text, not an element, and stays.
    */
   const NOT_PROMPT = 'style, script, noscript, template';
+  // Native programmatic edits dispatch trusted input events in Chromium. Keep
+  // their provenance at the actual editing boundary, including same-text edits.
+  let editorMutationRevision = 0, editorMutationDepth = 0;
+  function nativeEditorEdit(command, ...args) {
+    editorMutationRevision++;
+    editorMutationDepth++;
+    try { return document.execCommand(command, false, ...args); }
+    finally { editorMutationDepth--; }
+  }
   /** The editor's text as written: everything but those nodes. The common case reads it directly. */
   const editorText = (node) => {
     if (!node || node.matches?.(NOT_PROMPT)) return '';
@@ -2248,7 +2257,7 @@ var CLF_DOM = (() => {
       const selection = document.getSelection();
       if (!selection || document.activeElement !== box) return false;
       selection.selectAllChildren(box);
-      document.execCommand('delete', false);
+      nativeEditorEdit('delete');
       return editorText(box).trim() === '';
     }, false);
   }
@@ -2740,7 +2749,7 @@ var CLF_DOM = (() => {
         host.append(document.createTextNode(line));
       });
       if (value === '') host.append(document.createElement('br'));
-      if (!document.execCommand('insertHTML', false, paragraph.innerHTML)) return reject('native_edit_rejected');
+      if (!nativeEditorEdit('insertHTML', paragraph.innerHTML)) return reject('native_edit_rejected');
       const compact = text => String(text || '').replace(/\s+/g, '');
       const expected = mode === 'append' ? existing + value : value;
       if (!box.isConnected || !stillOwned(box)) return reject('editor_replaced');
@@ -2759,7 +2768,7 @@ var CLF_DOM = (() => {
       if (!box || compact(editorText(box)) !== compact(value)) return false;
       box.focus();
       document.execCommand('selectAll', false);
-      document.execCommand('delete', false);
+      nativeEditorEdit('delete');
       box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
       return editorText(box).trim() === '';
     }, false);
@@ -2816,7 +2825,7 @@ var CLF_DOM = (() => {
       else selection.selectAllChildren(box);
       if (atStart) selection.collapseToStart();
       else selection.collapseToEnd();
-      if (!document.execCommand('insertHTML', false, atStart ? `${token.outerHTML} ` : ` ${token.outerHTML}`))
+      if (!nativeEditorEdit('insertHTML', atStart ? `${token.outerHTML} ` : ` ${token.outerHTML}`))
         return plain() === expected ? null : false;
       const added = [...box.querySelectorAll('[app-mention-path]')].find(node => !before.has(node) && node.getAttribute('app-mention-path') === path);
       if (added && plain() === expected) {
@@ -2836,7 +2845,7 @@ var CLF_DOM = (() => {
       }
       // The editor kept the markup as text, or changed the prompt: take the edit back and send
       // the prompt as it was. Only a prompt that cannot be restored is not sent.
-      document.execCommand('undo', false);
+      nativeEditorEdit('undo');
       const left = [...box.querySelectorAll(`[app-mention-path="${path}"]`)].filter(node => !before.has(node));
       for (const node of left) node.remove();
       return plain() === expected ? null : false;
@@ -4562,6 +4571,7 @@ var CLF_DOM = (() => {
     turnIdOf,
     messageIdOf,
     composerAuthoredText,
+    editorMutation: () => ({ revision: editorMutationRevision, active: editorMutationDepth > 0 }),
     /** The composer's prompt text, without nodes ChatGPT injects for presentation (#1792). */
     composerText: (box = composer()) => editorText(box),
     composerLines: (box = composer()) => editorLines(box),

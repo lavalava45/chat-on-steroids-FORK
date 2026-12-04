@@ -8797,6 +8797,7 @@
   let manualPluginsReady = false;
   let manualPluginsDraft = null;
   let manualPluginsAttempted = false;
+  let manualPluginsInput = null;
   function manualPluginsCurrentChat() {
     const where = composerChat();
     return where.state === 'chat' && !agent && bootstrap !== 'worker' ? where.id : '';
@@ -8809,6 +8810,7 @@
     manualPluginsReady = !id;
     manualPluginsDraft = null;
     manualPluginsAttempted = false;
+    manualPluginsInput = null;
     if (!id) return;
     if (!globalThis.chrome?.storage?.local?.get) {
       manualPluginsReady = true;
@@ -8829,15 +8831,21 @@
     manualPluginsEnabled = enabled;
     manualPluginsDraft = null;
     manualPluginsAttempted = false;
+    manualPluginsInput = null;
     if (globalThis.chrome?.storage?.local?.set) {
       void chrome.storage.local.set({ [MANUAL_PLUGINS_KEY + id]: enabled }).catch(() => undefined);
     }
     renderManualPlugins();
   }
+  function manualPluginsServiceOwned(box) {
+    return nativeBusy || job?.busy || goalBusy || desktopInputBusy || commandAttempt ||
+      queueSending || pendingObjectiveSend || CLF_DOM.editorMutation().active ||
+      handoffMarked(box) || CONTINUATION_MARKER.test(CLF_DOM.composerLines(box));
+  }
   function prepareManualPluginsDraft() {
     if (!manualPluginsEnabled || !manualPluginsReady || manualPluginsCurrentChat() !== manualPluginsChat) return false;
     const box = CLF_DOM.composer(), mention = currentPluginsMention();
-    if (!box?.isConnected || !mention) return false;
+    if (!box?.isConnected || !mention || manualPluginsServiceOwned(box)) return false;
     if (box.querySelector('[app-mention-path], [data-prompt-link-href^="app://"]')) {
       manualPluginsAttempted = true;
       return false;
@@ -8875,21 +8883,31 @@
     if (!(box.textContent || '').trim() && !box.querySelector('[app-mention-path], [data-prompt-link-href^="app://"]')) {
       manualPluginsDraft = null;
       manualPluginsAttempted = false;
+      manualPluginsInput = null;
     }
   }
   listen(document, 'input', event => {
     if ((!event.isTrusted && !TEST_MODE) || event.isComposing || !manualPluginsEnabled) return;
     const box = CLF_DOM.composer();
     if (!box || (event.target !== box && !box.contains(event.target))) return;
+    manualPluginsInput = null;
     if (event.inputType?.startsWith('delete')) {
       resetManualPluginsDraftIfEmpty();
       return;
     }
     if (!String(box.textContent || '').trim()) { resetManualPluginsDraftIfEmpty(); return; }
+    if (manualPluginsServiceOwned(box)) return;
+    const edit = { box, epoch, chat: manualPluginsChat, text: box.textContent,
+      revision: CLF_DOM.editorMutation().revision };
+    manualPluginsInput = edit;
     // Let ChatGPT/React finish processing the actual human input first. The
     // provider may otherwise redraw the editor *after* we inserted the token.
     setTimeout(() => {
-      if (alive && box === CLF_DOM.composer() && manualPluginsCurrentChat() === manualPluginsChat) prepareManualPluginsDraft();
+      if (manualPluginsInput !== edit) return;
+      manualPluginsInput = null;
+      if (alive && epoch === edit.epoch && manualPluginsChat === edit.chat &&
+          box === CLF_DOM.composer() && box.textContent === edit.text &&
+          CLF_DOM.editorMutation().revision === edit.revision) prepareManualPluginsDraft();
     }, 0);
   }, true);
   /** Local phase of a ChatGPT-native compaction this tab is driving. '' when idle. */

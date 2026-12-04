@@ -465,6 +465,251 @@ const settle = async (rounds = 40): Promise<void> => {
 
 let live: Harness | null = null;
 
+describe('fork Manual Plugins editor ownership', () => {
+  const CHAT = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const OTHER = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const PATH = 'app://asdk_app_audit';
+  const status = () => ({ connected: true, paired: true, port: 8765, pending: 0,
+    connectorNames: { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' } });
+  const activity = () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } });
+  const editor = () => live!.document.querySelector<HTMLElement>('#prompt-textarea')!;
+  const plugin = () => live!.document.querySelector<HTMLButtonElement>('.clf-manual-plugins')!;
+  const chip = () => editor().querySelector('[app-mention-path]');
+  const dom = () => (live!.window as any).CLF_DOM;
+  let dispatchingInput = false;
+  function input(type = 'insertText') {
+    dispatchingInput = true;
+    try { editor().dispatchEvent(new live!.window.InputEvent('input', { bubbles: true, inputType: type })); }
+    finally { dispatchingInput = false; }
+  }
+  async function enable() {
+    await settle();
+    live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
+      source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
+      data: { type: 'cos-core-mention', pluginList: true,
+        candidates: [{ name: 'Chat On Steroids Plugins', path: PATH }] }
+    }));
+    live!.hook.injectControl();
+    if (plugin().getAttribute('aria-pressed') !== 'true') plugin().click();
+    expect(plugin().getAttribute('aria-pressed')).toBe('true');
+  }
+  // Model the real Chrome 158 native editing input, which is trusted and has empty inputType.
+  // TEST_MODE allows jsdom's untrusted event; the real adapter and content listener still run.
+  function nativeInput() {
+    const exec = live!.document.execCommand.bind(live!.document);
+    live!.document.execCommand = (command, ui, value) => {
+      const result = exec(command, ui, value);
+      if (result && ['insertHTML', 'delete', 'undo'].includes(command)) input('');
+      return result;
+    };
+  }
+  function holdZeroTimers() {
+    const callbacks: Array<() => void> = [];
+    const window = live!.window;
+    const timer = window.setTimeout;
+    window.setTimeout = ((fn: TimerHandler, ms?: number, ...args: any[]) => {
+      if (dispatchingInput && ms === 0 && typeof fn === 'function') { callbacks.push(() => fn(...args)); return 0; }
+      return timer(fn, ms, ...args);
+    }) as typeof window.setTimeout;
+    return {
+      callbacks,
+      drain() { for (const run of callbacks.splice(0)) run(); },
+      restore() { window.setTimeout = timer; }
+    };
+  }
+  it.each(['native-event', 'pending-manual', 'toggle'] as const)('protects an automatic handoff during sourceAttempt (%s)', async kind => {
+    const prompt = 'write the automatic handoff brief';
+    let timers: ReturnType<typeof holdZeroTimers>;
+    let atPermit = '';
+    let pluginAtPermit = false;
+    live = await harness(undefined, {
+      status, activity,
+      compact: message => {
+        if (message.sourceAttempt) {
+          if (kind === 'toggle') plugin().click();
+          timers.drain();
+          atPermit = editor().textContent || '';
+          pluginAtPermit = !!chip();
+          return { ok: true, data: { allowed: true } };
+        }
+        if (message.sourceDispatch) return { ok: true, data: { armed: true } };
+        if (message.sourceLost) return { ok: true, data: { aborted: true, job: null } };
+        return { ok: true, data: { started: true, token: 'audit-compact', prompt,
+          job: { sessionId: 'audit-session', stage: 'handoff-pending', automatic: true, busy: true, handoffId: null, error: null } } };
+      }
+    });
+    await enable();
+    if (kind === 'toggle') plugin().click();
+    timers = holdZeroTimers();
+    nativeInput();
+    if (kind === 'pending-manual') {
+      editor().textContent = 'Old manual draft'; input();
+      expect(timers.callbacks.length).toBeGreaterThan(0);
+      editor().replaceChildren();
+    }
+    const sends = watchSend(live.document);
+    await live.hook.startCompact(true);
+    timers.restore();
+    timers.drain();
+    expect(live.sent.filter(m => m.sourceAttempt)).toHaveLength(1);
+    expect(atPermit).toBe(prompt);
+    expect(pluginAtPermit).toBe(false);
+    expect(live.sent.some(m => m.sourceLost)).toBe(false);
+    expect(live.sent.filter(m => m.sourceDispatch)).toHaveLength(1);
+    expect(sends()).toBe(1);
+  });
+  it.each(['native-event', 'pending-manual', 'same-text-native-replace', 'same-text-no-event', 'editor-remount', 'navigation', 'toggle-cycle'] as const)('does not reuse a stale manual callback after %s', async kind => {
+    live = await harness(undefined, { status, activity });
+    await enable();
+    const timers = holdZeroTimers();
+    if (kind !== 'same-text-no-event') nativeInput();
+    if (kind === 'native-event') {
+      expect(dom().insertPrompt('Service text', true)).toBe(true);
+    } else {
+      editor().textContent = 'Old manual draft'; input();
+      expect(timers.callbacks.length).toBeGreaterThan(0);
+      if (kind === 'navigation') {
+        live.dom.reconfigure({ url: 'https://chatgpt.com/c/' + OTHER }); live.hook.observe(); await settle();
+        live.dom.reconfigure({ url: 'https://chatgpt.com/c/' + CHAT }); live.hook.observe(); await settle();
+        editor().replaceChildren();
+        await enable();
+        editor().textContent = 'Old manual draft';
+      } else if (kind === 'toggle-cycle') {
+        // Enable on the empty editor; its old input callback must not gain new authority.
+        editor().replaceChildren(); plugin().click(); plugin().click();
+        editor().textContent = 'Old manual draft';
+      } else if (kind === 'editor-remount') {
+        editor().replaceWith(editor().cloneNode(true));
+      } else {
+        expect(dom().insertPrompt(kind.startsWith('same-text-') ? 'Old manual draft' : 'Service text', true)).toBe(true);
+      }
+    }
+    timers.restore(); timers.drain(); await settle();
+    expect(chip()).toBeNull();
+    // A genuinely fresh manual edit must still get exactly one token.
+    editor().replaceChildren(); live.hook.injectControl();
+    editor().textContent = 'Fresh manual draft'; input(); await settle();
+    expect(chip()?.getAttribute('app-mention-path')).toBe(PATH);
+    expect(editor().querySelectorAll('[app-mention-path]')).toHaveLength(1);
+  });
+  it('does not decorate a queue-owned draft while its admission receipt is pending', async () => {
+    let accept!: (value: unknown) => void;
+    live = await harness(undefined, { status, activity,
+      queue_input: () => new Promise(resolve => { accept = resolve; }) });
+    await enable();
+    const timers = holdZeroTimers();
+    editor().textContent = 'Queue this task'; input();
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle();
+    expect(live.sent.filter(m => m.type === 'queue_input')).toHaveLength(1);
+    timers.drain();
+    expect(chip()).toBeNull();
+    accept({ ok: true, data: { ok: true, state: 'queued' } });
+    timers.restore(); await settle(150);
+    expect(editor().textContent).toBe('');
+    expect(live.document.querySelector('.clf-queue-notice')?.textContent).toContain('Queued');
+  });
+  it.each(['goal', 'loop'] as const)('does not decorate the ready %s continuation', async mode => {
+    const reply = 'Continue the exact unfinished task';
+    let draft: any = null;
+    live = await harness(undefined, { status,
+      activity: () => ({ ok: true, data: { ...activity().data,
+        goal: { enabled: true, own: true, mode, hasKey: true, model: 'deepseek/deepseek-v4-flash', draft } } }),
+      goal_ack: () => { draft = null; return { ok: true, data: { acknowledged: true } }; }
+    });
+    await enable();
+    nativeInput();
+    const sends = watchSend(live.document);
+    draft = { token: 'g-token', conversationId: CHAT, turnId: 't-1', stage: 'ready', model: 'deepseek/deepseek-v4-flash', text: reply, reply, error: null };
+    await live.hook.pullActivity(); await settle();
+    expect(chip()).toBeNull();
+    expect(editor().textContent).toBe(reply);
+    expect(sends()).toBe(1);
+    expect(live.sent.filter(m => m.type === 'goal_ack')).toHaveLength(1);
+  });
+  it.each(['queue-delivery', 'rotation'] as const)('does not decorate a %s native delivery', async purpose => {
+    const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const text = 'Deliver only the exact authorized continuation';
+    let directTurn: { id: string; startedAt: number } | undefined;
+    live = await harness(undefined, {
+      status, activity,
+      desktop_input: message => message.authorize || message.ack || message.fail
+        ? { ok: true, data: { ok: true } }
+        : { ok: true, data: { input: { id, owner: 'input-owner', text, model: null,
+            reasoningEffort: null, purpose: purpose === 'rotation' ? 'rotation' : 'user',
+            images: [], ...(directTurn ? { directTurn } : {}) } } }
+    }, undefined, true);
+    await enable();
+    nativeInput();
+    const timers = holdZeroTimers();
+    if (purpose === 'rotation') {
+      startGenerating(live.document);
+      live.hook.observe(); await live.hook.flush();
+      const start = emitted(live.sent, 'turn_start').at(-1)!;
+      directTurn = { id: start.event.turnId as string, startedAt: start.event.time as number };
+      // Exercise a real idle editor after the continuation was claimed, not the
+      // separate adapter veto that refuses mentions while Stop is visible.
+      stopGenerating(live.document);
+    }
+    const sends = watchSend(live.document);
+    let atSend = '', pluginAtSend = false;
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      timers.drain();
+      atSend = dom().composerAuthoredText();
+      pluginAtSend = !!editor().querySelector('[app-mention-path="' + PATH + '"]');
+      userTurn(live!.document, 'delivery-owner-audit', text, { sent: false });
+      editor().replaceChildren();
+    });
+    const result = await live.runtimeMessage({ type: 'clf-desktop-input', id, conversationId: CHAT, ...(directTurn ? { directTurn } : {}) });
+    timers.restore(); timers.drain(); await settle();
+    expect(result).toEqual({ ok: true });
+    expect(atSend).toBe(text);
+    expect(pluginAtSend).toBe(false);
+    expect(sends()).toBe(1);
+    expect(live.sent.filter(m => m.ack)).toHaveLength(1);
+    expect(chip()).toBeNull();
+  });
+  it('does not decorate an existing-chat bootstrap while its command owns the composer', async () => {
+    const text = 'Resume only this authorized worker task';
+    const id = 'cmd-ownership-audit';
+    live = await harness(undefined, {
+      status, activity,
+      redeem: () => ({ ok: true, command: { id, type: 'revive', text, agent: 'worker-1', conversationId: CHAT } }),
+      ack: () => ({ ok: true })
+    }, undefined, true);
+    await enable();
+    nativeInput();
+    const timers = holdZeroTimers();
+    const sends = watchSend(live.document);
+    let atSend = '', pluginAtSend = false;
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      timers.drain();
+      atSend = dom().composerAuthoredText();
+      pluginAtSend = !!editor().querySelector('[app-mention-path="' + PATH + '"]');
+      userTurn(live!.document, 'bootstrap-owner-audit', text, { sent: false });
+      editor().replaceChildren();
+    });
+    const result = await live.runtimeMessage({ type: 'clf-run-command', id, conversationId: CHAT });
+    await settle(200);
+    timers.restore(); timers.drain();
+    expect(result).toEqual({ ok: true, claimed: true });
+    expect(atSend).toBe(text);
+    expect(pluginAtSend).toBe(false);
+    expect(sends()).toBe(1);
+    expect(live.sent.filter(m => m.type === 'ack')).toHaveLength(1);
+    expect(chip()).toBeNull();
+  });
+  it('does not decorate an abandoned marked handoff on toggle', async () => {
+    live = await harness(undefined, { status, activity });
+    await enable(); plugin().click();
+    editor().textContent = '[[CLF-HANDOFF:0123456789abcdef]] Write the exact handoff';
+    plugin().click();
+    expect(chip()).toBeNull();
+    expect(editor().textContent).toBe('[[CLF-HANDOFF:0123456789abcdef]] Write the exact handoff');
+  });
+});
+
 afterEach(() => {
   live?.close();
   live = null;
