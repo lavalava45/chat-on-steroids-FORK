@@ -2202,6 +2202,45 @@ describe('observations', () => {
     }
   });
 
+  it('confirms a consumed Plugins refresh only by an exact observed declaration over paired HTTP', async () => {
+    const refresh = await import('../src/main/plugin-refresh.js');
+    const { getLog } = await import('../src/main/logger.js');
+    const prior = await readDurable('plugin-refresh');
+    refresh.resetPluginRefreshForTests();
+    refresh.setPluginRefreshTunnelGraceForTests(0);
+    try {
+      await writeDurableNow('plugin-refresh', []);
+      await pair();
+      const connectorName = 'Chat On Steroids Plugins', appId = 'asdk_app_confirmation_http';
+      const tools = [{ name: 'fixture_brush', description: 'Current', inputSchema: { type: 'object', properties: {
+        footprint_only: { type: 'boolean' }, action: { enum: ['plan', 'record_footprint', 'plan_footprints'] }
+      } } }];
+      const stale = [{ ...tools[0]!, inputSchema: { type: 'object', properties: { action: { enum: ['plan'] } } } }];
+      refresh.publishPluginSurface('plugins', connectorName, APP_VERSION, '', tools);
+      const send = (body: object) => request('POST', '/plugin-refresh', { body });
+      const first = (await send({ action: 'pending' })).body.requests[0];
+      const claim = { action: 'claim', id: first.id, appId, connectorName, tools: stale };
+      expect((await send(claim)).status).toBe(200);
+      expect((await send({ ...claim, action: 'fail', error: 'Not confirmed' })).status).toBe(200);
+      expect(getLog().some(entry => entry.message.includes('phase=confirmation') &&
+        entry.message.includes('missing=0 extra=0 changed=1'))).toBe(true);
+      expect(await refresh.rearmPluginRefresh('plugins')).toBe(true);
+      const next = (await send({ action: 'pending' })).body.requests[0];
+      expect(next).toMatchObject({ appId, observeOnly: true, schemaId: first.schemaId });
+      expect((await send({ ...claim, id: next.id })).status).toBe(409);
+      expect((await send({ ...claim, action: 'current', id: next.id, appId: 'asdk_app_foreign', tools })).status).toBe(409);
+      expect((await send({ ...claim, action: 'complete', tools })).status).toBe(409);
+      expect((await send({ ...claim, action: 'current', id: next.id })).status).toBe(409);
+      expect((await send({ ...claim, action: 'current', id: next.id, tools })).status).toBe(200);
+      expect((await readDurable('plugin-refresh') as any[])[0]).toMatchObject({ attempted: true, completedSchemaId: first.schemaId, observe: false });
+      expect((await send({ action: 'pending' })).body.requests).toEqual([]);
+    } finally {
+      refresh.resetPluginRefreshForTests();
+      refresh.setPluginRefreshTunnelGraceForTests(refresh.PLUGIN_REFRESH_TUNNEL_GRACE_MS);
+      await writeDurableNow('plugin-refresh', prior ?? []);
+    }
+  });
+
   // CodeRabbit on #2327: a route that reads its body without its own handler answered an over-sized one with 500.
   it.each(['/settings', '/models', '/diagnostics'])('answers 413 to an over-sized body on %s, not 500', async route => {
     await pair();

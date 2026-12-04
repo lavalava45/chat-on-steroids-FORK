@@ -43,10 +43,12 @@ const scope = (surface: PluginSurface) => connectorTunnelKey(getConfig(), surfac
 const legacyIdentity = (row: Row) => row.tunnelKey === undefined && row.appId !== null;
 const refreshableLegacy = (row: Row, publication: PluginPublication) => row.completedSchemaId === row.schemaId &&
   row.schemaId !== publication.schemaId && !row.manual && !row.parked && (!row.error || row.failure === 'inspection') && row.failure !== 'confirmation';
-const requestedHere = (row: Row) => row.requestedVersion === APP_VERSION && (row.requestedTunnelKey ?? row.tunnelKey) === scope(row.surface);
+const requestedHere = (row: Row) => row.requestedVersion === APP_VERSION && (row.requestedTunnelKey ?? row.tunnelKey) === scope(row.surface) &&
+  (legacyIdentity(row) || !row.requestedSchemaId || currentPublication(row.surface)?.schemaId === row.requestedSchemaId);
 const legacyCheckCurrent = (row: Row) => !row.requestedSchemaId ||
   (requestedHere(row) && row.requestedSchemaId === currentPublication(row.surface)?.schemaId);
 const requestPending = (row: Row) => row.requestedFromVersion !== APP_VERSION || row.observe ||
+  (!!row.requestedSchemaId && !legacyIdentity(row) && row.requestedSchemaId !== row.schemaId) ||
   (!row.attempted && !row.manual && !row.parked && row.completedSchemaId !== row.schemaId);
 function currentPublication(surface: PluginSurface): PluginPublication | undefined {
   return publicationScopes.get(surface) === scope(surface) ? publications.get(surface) : undefined;
@@ -182,6 +184,8 @@ function canonical(value: unknown): string {
 }
 const hash = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex');
 const declaration = (tools: PluginToolSchema[]) => tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })).sort((a, b) => a.name.localeCompare(b.name));
+/** The visible contract, independent of transport-only metadata and tool ordering. */
+export const pluginSchemaFingerprint = (tools: PluginToolSchema[]): string => hash(declaration(tools));
 function recognizable(tools: unknown, surface: PluginSurface = 'core'): tools is PluginToolSchema[] {
   // The registrar can append one local exec tool to the bounded upstream catalog.
   if (!Array.isArray(tools) || (!tools.length && surface !== 'plugins')
@@ -214,11 +218,11 @@ function enrollable(tools: unknown, publication: PluginPublication): boolean {
     tools.filter(tool => publication.tools.some(expected => hash(declaration([tool])) === hash(declaration([expected])))).length >= 2;
 }
 function matches(tools: unknown, expected: PluginToolSchema[], surface: PluginSurface = 'core'): boolean {
-  return recognizable(tools, surface) && hash(declaration(tools)) === hash(declaration(expected));
+  return recognizable(tools, surface) && pluginSchemaFingerprint(tools) === pluginSchemaFingerprint(expected);
 }
 /** Refresh can invalidate existing ChatGPT chats. Only a changed visible tool contract warrants it. */
 export function publishPluginSurface(surface: PluginSurface, connectorName: string, _version: string, _instructions: string, tools: PluginToolSchema[]): void {
-  const candidate = { surface, connectorName, tools, schemaId: hash(declaration(tools)) };
+  const candidate = { surface, connectorName, tools, schemaId: pluginSchemaFingerprint(tools) };
   const existing = publications.get(surface), tunnelKey = scope(surface);
   const restored = !existing || publicationScopes.get(surface) !== tunnelKey;
   const publication = existing?.schemaId === candidate.schemaId && existing.connectorName === connectorName && publicationScopes.get(surface) === tunnelKey ? existing : candidate;
@@ -270,7 +274,7 @@ export async function authorizedPluginRefreshPublications(automatic: boolean): P
   try {
     const current = await savedRows();
     return pluginRefreshPublications().filter(publication => current.some(row => row.surface === publication.surface &&
-      requestedHere(row) && (legacyIdentity(row) || row.schemaId === publication.schemaId || row.requestedFromVersion !== APP_VERSION)));
+      requestedHere(row) && (legacyIdentity(row) || row.schemaId === publication.schemaId || row.requestedSchemaId === publication.schemaId || row.requestedFromVersion !== APP_VERSION)));
   } catch { return []; }
 }
 export async function hasRequestedPluginRefresh(): Promise<boolean> {
@@ -318,7 +322,7 @@ export function pluginRefreshStatuses(): Promise<Partial<Record<PluginSurface, P
     }));
   })();
 }
-/** One fresh browser attempt after an explicit Restart, only before any Refresh claim. */
+/** One fresh inspection after an explicit Restart. A consumed failed click may only be observed. */
 export function rearmPluginRefresh(surface: PluginSurface): Promise<boolean> {
   return serial(async () => {
     const current = await rows();
@@ -327,8 +331,20 @@ export function rearmPluginRefresh(surface: PluginSurface): Promise<boolean> {
     const refuse = (reason: string) => { logInfo(`plugin refresh retry not queued surface=${surface} reason=${reason}`); return false; };
     if (!row) return refuse('missing-receipt');
     if (row.tunnelKey !== scope(surface)) return refuse('different-tunnel');
-    if (row.attempted || row.manual || row.observe || row.completedSchemaId === row.schemaId) return refuse('consumed-or-manual-or-completed');
+    if (row.manual || row.observe || row.completedSchemaId === row.schemaId) return refuse('consumed-or-manual-or-completed');
     if (publication && row.schemaId !== publication.schemaId) return refuse('new-schema-pending');
+    if (row.attempted) {
+      // A timed-out provider update may become visible later. Restart may inspect
+      // the same enrolled App ID again, but must never restore its spent click.
+      if (!publication || !row.appId || row.failure !== 'confirmation') return refuse('consumed-or-manual-or-completed');
+      row.id = randomUUID();
+      row.observe = true;
+      await save(current);
+      logInfo(`plugin refresh observation queued surface=${surface} schema=${row.schemaId.slice(0, 12)}`);
+      changed();
+      wakeBrowserWork();
+      return true;
+    }
     // A Restart can finish while its tunnel is reconnecting. Preserve the exact
     // unclaimed inspection debt; a later publication still has to match scope/schema.
     if (!publication && !(row.parked || (row.error && row.failure === 'inspection'))) return refuse('no-publication');
@@ -357,6 +373,11 @@ function reconcileRows(current: Row[]): boolean {
   for (const publication of publications.values()) {
     if (currentPublication(publication.surface) !== publication) continue;
     const stored = current.find(row => row.surface === publication.surface);
+    // A transient catalog is not a new refresh round. In particular, preserve
+    // a consumed receipt across A -> B -> A during the publication debounce.
+    if (stored && stored.schemaId !== publication.schemaId &&
+        (stored.tunnelKey === scope(publication.surface) || legacyIdentity(stored)) &&
+        (settling.get(publication.surface)?.readyAt ?? 0) > Date.now()) continue;
     // An unknown old tunnel is not a different tunnel. Keep its consumed/manual custody
     // until the same installed app proves its current tunnel and full declarations, as long as
     // that custody is about the schema still published. A failed, parked or unconfirmed receipt
@@ -389,7 +410,8 @@ function reconcileRows(current: Row[]): boolean {
     const next: Row = { surface: publication.surface, tunnelKey: scope(publication.surface), observe: false, schemaId: publication.schemaId, id: randomUUID(), appId: found?.appId ?? null, completedSchemaId: unconfirmed ? null : found?.completedSchemaId ?? null, verifiedRun: unconfirmed ? undefined : found?.verifiedRun, attempted: false, manual: false };
     // A requested app update may introduce new schemas on restart. Adopt those once; a later
     // settings edit in the same build must not borrow Update all's one-shot authorization.
-    if (found?.requestedVersion && (!found.schemaId || found.requestedVersion !== APP_VERSION || found.requestedFromVersion !== APP_VERSION)) {
+    if (found?.requestedVersion && (!found.schemaId || found.requestedVersion !== APP_VERSION || found.requestedFromVersion !== APP_VERSION ||
+      (requestedHere(found) && found.requestedSchemaId === publication.schemaId))) {
       next.requestedVersion = found.requestedVersion;
       next.requestedFromVersion = found.requestedVersion === APP_VERSION ? APP_VERSION : found.requestedFromVersion;
       next.requestedTunnelKey = found.requestedTunnelKey;
@@ -414,6 +436,16 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
     for (const row of current) {
       if (!surfaces.includes(row.surface)) continue;
       row.requestedTunnelKey = scope(row.surface);
+      const publication = currentPublication(row.surface);
+      if (target === APP_VERSION && !legacyIdentity(row) && publication && row.schemaId && row.schemaId !== publication.schemaId) {
+        // Reconciliation is waiting for a stable catalog. Keep the old click
+        // receipt; authorize only the exact declaration the user requested.
+        row.requestedSchemaId = publication.schemaId;
+        row.requestedVersion = target; row.requestedFromVersion = APP_VERSION;
+        row.observe = false;
+        delete row.requestedStartupVersion;
+        continue;
+      }
       if (target === APP_VERSION && legacyIdentity(row)) row.requestedSchemaId = currentPublication(row.surface)?.schemaId;
       else delete row.requestedSchemaId;
       delete row.requestedStartupVersion;
@@ -514,6 +546,8 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
     const observation = (row.observe || legacy) && !migrationClick;
     if (observation && input.alreadyCurrent !== true) return false;
     if (legacy && !provesLegacyTunnel(row, input)) return false;
+    // The scoped enrolled identity survives an explicit observation, too.
+    if (row.appId && row.appId !== input.appId) return false;
     if (!observation && !migrationClick && (row.attempted || row.manual || row.completedSchemaId === row.schemaId)) return false;
     // Unique-name discovery is initial enrollment only. Stale definitions can still
     // identify the surface; the complete post-refresh declarations must match below.
@@ -529,7 +563,9 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
     // Enrollment/migration may find the installed declaration already current. Record
     // that observation without clicking Refresh or manufacturing a new plugin version.
     if (input.alreadyCurrent) { row.verifiedRun = runId; row.completedSchemaId = row.schemaId; row.manual = false; row.observe = false; delete row.parked; delete row.parkedBy; delete row.parkedByBuild; delete row.failures; }
-    await save(current); return true;
+    await save(current);
+    logInfo(`plugin refresh ${input.alreadyCurrent ? 'observed current' : 'claimed'} surface=${row.surface} expected=${row.schemaId.slice(0, 12)} observed=${pluginSchemaFingerprint(input.tools).slice(0, 12)} tools=${input.tools.length}`);
+    return true;
   });
 }
 /**
@@ -568,10 +604,12 @@ export function completePluginRefresh(input: Identity & { tools: unknown; versio
     if (!row || row.manual || !row.attempted || row.appId !== input.appId || !matches(input.tools, publications.get(row.surface)!.tools, row.surface)) return false;
     row.completedSchemaId = row.schemaId; row.verifiedRun = runId; row.observe = false; delete row.error; delete row.failure;
     if (input.versionId) row.versionId = input.versionId.slice(0, 200);
-    await save(current); return true;
+    await save(current);
+    logInfo(`plugin refresh confirmed surface=${row.surface} schema=${row.schemaId.slice(0, 12)}`);
+    return true;
   });
 }
-export function failPluginRefresh(input: { id: string; error: string; extensionBuild?: string | null }): Promise<boolean> {
+export function failPluginRefresh(input: { id: string; error: string; extensionBuild?: string | null; appId?: unknown; tools?: unknown }): Promise<boolean> {
   return serial(async () => {
     const current = await rows(); const row = current.find(row => row.id === input.id);
     const legacy = row && legacyIdentity(row);
@@ -580,8 +618,9 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
     // Only claimPluginRefresh records an attempted click. Pre-claim failures remain
     // diagnostic errors, distinct from an ambiguous post-click outcome. Existing
     // maintenance may reobserve the same owned page until a claim actually succeeds.
-    // A read-only recheck has no new Refresh click, even if an earlier round did.
-    row.failure = legacy || row.observe || !row.attempted || !row.appId ? 'inspection' : 'confirmation';
+    // An unsuccessful read-only recheck cannot turn a still-unconfirmed consumed
+    // click into pre-claim inspection debt. Completed/legacy observations stay read-only.
+    row.failure = legacy || !row.attempted || !row.appId || (row.observe && row.completedSchemaId === row.schemaId) ? 'inspection' : 'confirmation';
     row.observe = false;
     row.error = input.error.slice(0, 200);
     row.failures = (row.failures ?? 0) + 1;
@@ -590,7 +629,20 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
       if (!row.parkedByBuild && input.extensionBuild) row.parkedByBuild = input.extensionBuild;
       logWarn(`plugin refresh parked surface=${row.surface} after ${row.failures} failed attempts: ${row.error}`);
     }
-    await save(current); return true;
+    const expected = currentPublication(row.surface)!;
+    await save(current);
+    let evidence = 'observed=unavailable';
+    try { if (row.appId && input.appId === row.appId && recognizable(input.tools, row.surface)) {
+      const before = new Map(declaration(expected.tools).map(tool => [tool.name, hash(tool)]));
+      const observed = declaration(input.tools);
+      const names = new Set(observed.map(tool => tool.name));
+      const missing = [...before.keys()].filter(name => !names.has(name)).length;
+      const extra = observed.filter(tool => !before.has(tool.name)).length;
+      const changed = observed.filter(tool => before.has(tool.name) && before.get(tool.name) !== hash(tool)).length;
+      evidence = `observed=${pluginSchemaFingerprint(input.tools).slice(0, 12)} observedTools=${observed.length} missing=${missing} extra=${extra} changed=${changed}`;
+    } } catch { /* Optional diagnostic evidence must not change the durable outcome. */ }
+    logWarn(`plugin refresh failed surface=${row.surface} phase=${row.failure} expected=${expected.schemaId.slice(0, 12)} expectedTools=${expected.tools.length} ${evidence}`);
+    return true;
   });
 }
 /** Tests that are not about tunnel timing publish surfaces as if their tunnel were long live. */

@@ -3,7 +3,9 @@ import type { PluginToolSchema } from '../../shared/plugin-refresh.js';
 import { pluginManager, type PluginCallProgress } from '../plugins/manager.js';
 import { getConfig } from '../config.js';
 import { noteOutcome, currentCaller, currentCall, noteReviewResponseContent } from './call-context.js';
-import { inboundRequestId } from './inbound.js';
+import { inboundRequestId, inboundProviderRequest } from './inbound.js';
+import { pluginSchemaFingerprint } from '../plugin-refresh.js';
+import { logInfo } from '../logger.js';
 import { dispatch, fail, reviewerRefusal, type ToolResult } from './kernel.js';
 import { canAddCodeMode, codeModeDeclaration, codeModeHandler } from './code-mode-tool.js';
 import { toolSchemaJson } from './tool-declarations.js';
@@ -42,7 +44,13 @@ export function registerPluginTools(server: McpServer, setupProfileId: string | 
     { surface: 'plugins' });
   if (codeMode) tools.push({ name: 'exec', title: declaration.title, description: declaration.description,
     inputSchema: toolSchemaJson(codeModeSchema) as (typeof tools)[number]['inputSchema'], annotations: declaration.annotations });
-  server.server.setRequestHandler('tools/list', async () => ({ tools }));
+  const declarations = tools.map(tool => ({ ...tool, description: tool.description ?? '' }));
+  server.server.setRequestHandler('tools/list', async () => {
+    // The handler's actual response, not a publication preview or proof of
+    // provider registration. No schema contents, names or credentials in logs.
+    if (inboundProviderRequest()) logInfo(`plugin tools/list served schema=${pluginSchemaFingerprint(declarations).slice(0, 12)} tools=${tools.length} catalogBytes=${Buffer.byteLength(JSON.stringify(tools))}`);
+    return { tools };
+  });
   server.server.setRequestHandler('tools/call', async (request, context) => {
     const tool = tools.find(item => item.name === request.params.name);
     const result = await dispatch(request.params.name, request.params.arguments ?? {}, context.sessionId ?? null,
@@ -68,5 +76,5 @@ export function registerPluginTools(server: McpServer, setupProfileId: string | 
       noteReviewResponseContent(result, projected.content);
     return projected;
   });
-  return tools.map(tool => ({ ...tool, description: tool.description ?? '' }));
+  return declarations;
 }

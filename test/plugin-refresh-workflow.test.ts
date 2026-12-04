@@ -9,7 +9,7 @@ const section = source.slice(source.indexOf('  let pluginRefreshBusy = false;'),
 const askSection = source.slice(source.indexOf('  async function ask(message, current = null) {'), source.indexOf('  /**\n   * Whether a worker reply'));
 const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const tools = [{ name: 'read', description: 'Read current.', inputSchema: { type: 'object' } }];
-function workflow(options: { unchanged?: boolean; deny?: boolean; navigateDuringClaim?: boolean; navigateHrefDuringClaim?: boolean; refreshAvailable?: boolean; href?: string; observeOnly?: boolean } = {}) {
+function workflow(options: { unchanged?: boolean; deny?: boolean; navigateDuringClaim?: boolean; navigateHrefDuringClaim?: boolean; refreshAvailable?: boolean; href?: string; observeOnly?: boolean; staleAfterClick?: boolean; unreadableAfterClick?: boolean } = {}) {
   let refreshed = false;
   const click = vi.fn(() => { refreshed = true; });
   const href = options.href ?? `https://chatgpt.com/?cos-plugin-refresh=${id}#settings/Plugins/plugin_asdk_app_synthetic`;
@@ -17,7 +17,7 @@ function workflow(options: { unchanged?: boolean; deny?: boolean; navigateDuring
     t: (_key: string, fallback: string) => fallback,
     location: { pathname: new URL(href).pathname, href },
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true,
-      pluginRefreshView: () => ({ appId: 'asdk_app_synthetic', refresh: options.refreshAvailable === false ? null : { click }, tools: options.unchanged || refreshed ? tools : [{ ...tools[0], description: 'Old description.' }] }) }
+      pluginRefreshView: () => refreshed && options.unreadableAfterClick ? null : ({ appId: 'asdk_app_synthetic', refresh: options.refreshAvailable === false ? null : { click }, tools: options.unchanged || (refreshed && !options.staleAfterClick) ? tools : [{ ...tools[0], description: 'Old description.' }] }) }
   });
   const ask = vi.fn(async (message: { action: string }) => {
     if (message.action === 'claim' && options.navigateDuringClaim) context.epoch = 2;
@@ -107,6 +107,15 @@ it('records an already current schema without clicking Refresh and invalidating 
   expect(await h.run()).toBe(true);
   expect(h.click).not.toHaveBeenCalled();
   expect(h.ask.mock.calls.map(([message]) => message.action)).toEqual(['current']);
+});
+it.each([false, true])('reports actual post-click evidence, not the old pre-click card (unreadable=%s)', async unreadableAfterClick => {
+  const h = workflow({ staleAfterClick: true, unreadableAfterClick });
+  expect(await h.run()).toBe(false);
+  expect(h.click).toHaveBeenCalledTimes(1);
+  expect(h.ask.mock.calls.map(([message]) => message.action)).toEqual(['claim', 'fail']);
+  const failure = h.ask.mock.calls[1]![0];
+  if (unreadableAfterClick) expect(failure).not.toHaveProperty('tools');
+  else expect(failure).toMatchObject({ appId: 'asdk_app_synthetic', tools: [{ name: 'read', description: 'Old description.' }] });
 });
 it('keeps a legacy known-absent row on its existing failure path', async () => {
   const ask = vi.fn(), assign = vi.fn();

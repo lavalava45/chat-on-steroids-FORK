@@ -401,7 +401,7 @@ export async function startMcpServer(
       if (optional) logInfo(`request ${line} (stream/session not offered — normal)`);
       else if (expectedTunnelProbe) logInfo(`request ${line} (probe compatibility check — normal)`);
       else if (res.statusCode >= 400) logWarn(`request ${line}${rpcMethod ? ` (method ${rpcMethod})` : ''}`);
-      else logInfo(`request ${line}`);
+      else logInfo(`request ${line}${route?.id === 'plugins' && rpcMethod === 'tools/list' ? ' (method tools/list)' : ''}`);
     });
 
     if (prmRoute) {

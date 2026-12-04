@@ -15452,7 +15452,8 @@
     // Settings routes share a conversation epoch. A different marked settings URL is
     // still a navigation, never permission to act or attribute this page's failed read.
     const ownsRequest = () => epoch === requestEpoch && location.href === requestHref && ownsPluginRefreshPage(request.id);
-    const fail = error => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error }, ownsRequest) : null;
+    const fail = (error, observed = null) => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error,
+      ...(observed ? { appId: observed.appId, tools: observed.tools } : {}) }, ownsRequest) : null;
     const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
     const schemaKey = tools => Array.isArray(tools) ? canonical(tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })).sort((a, b) => a.name.localeCompare(b.name))) : null;
     try {
@@ -15559,7 +15560,7 @@
         return (await ask({ type: 'plugin_refresh', action: 'current', id: request.id, appId, connectorName: request.connectorName, tools: view.tools, tunnelId }, stillCurrent))?.data?.ok === true && stillCurrent();
       }
       if (request.observeOnly) {
-        await fail(t('content_connector_settings_unverified', 'Exact plugin settings could not be verified'));
+        await fail(t('content_connector_settings_unverified', 'Exact plugin settings could not be verified'), view);
         return false;
       }
       if (!view.refresh || view.refresh.disabled) {
@@ -15583,15 +15584,17 @@
       // again, about 10 s later, and gave up at 12 s. Measured on Windows 2026-10-13, it recorded
       // a refresh that had worked as failed in 2 of 3 runs. Look every half second, for up to a
       // minute (the worker leaves a busy tab open); the one click stays one click.
+      let lastObserved = null;
       const after = await waitPageView(async () => {
         const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface);
-        return next && before !== expected && schemaKey(next.tools) === expected ? next : null;
+        lastObserved = next?.appId === appId && Array.isArray(next.tools) ? next : null;
+        return lastObserved && before !== expected && schemaKey(lastObserved.tools) === expected ? lastObserved : null;
       }, stillCurrent, 60000, 500);
       if (!after) {
         await fail(t(
           'content_connector_refresh_schema_unchanged',
           'Refresh was requested, but a changed matching schema was not observed'
-        ));
+        ), lastObserved);
         return false;
       }
       return (await ask({ type: 'plugin_refresh', action: 'complete', id: request.id, appId, tools: after.tools, versionId: after.versionId }, stillCurrent))?.data?.ok === true;
