@@ -1,6 +1,6 @@
 # COS FORK — актуальные патчи
 
-База кандидата: `upstream/main` `b4619703bbb12d2283b9af0dc0b8f3a2cd470d21` (04.12.2026, #2385/#2386). Единый main содержит предыдущий проверенный стек `463f9fa2`, отдельный локальный патч `305f480e` и интеграцию `1ead56f7`. Исходный WIP сохранён коммитом `f9e2dfaa` на архивной ветке; относящиеся к PaintPilot/Fiber изменения уже включены в базу. Состав проверяется через `git diff upstream/main HEAD -- src extension test`; реальная приёмка не заменяется ancestry.
+База пакета: upstream `b4619703bbb12d2283b9af0dc0b8f3a2cd470d21` (04.12.2026, #2385/#2386). Единый main содержит предыдущий проверенный стек `463f9fa2`, отдельный локальный патч больших схем `305f480e`, интеграцию `1ead56f7` и самостоятельный патч повторного обновления `0bb5b32f`. Более поздние upstream #2374/#2388 в эту целевую пересборку не включены. Исходный WIP сохранён коммитом `f9e2dfaa` на архивной ветке; относящиеся к PaintPilot/Fiber изменения уже включены в базу. Состав проверяется через `git diff b4619703 HEAD -- src extension test`; реальная приёмка не заменяется ancestry.
 
 | Семейство действующих отличий | Основные владельцы | Регрессии / границы |
 |---|---|---|
@@ -20,6 +20,13 @@
 | PaintPilot review delivery provenance | mcp/call-context.ts, mcp/kernel.ts, mcp/tools-plugins.ts, plugins/manager.ts | Generation binds session + conversation + exact native turn; absent proof never inherits a generation. Image hashes belong to the exact outer call/result, not a shared HTTP publication. Included in the packaged candidate. |
 | Manual Plugins editor and storage ownership | content.js, chatgpt-dom.js, content-script.test.ts | `5b355301`, `4aad613d`: preserve service editing; invalidate held input on local/remote opt-in transitions and fence async reads by visit. Prior real two-tab offline Chrome smoke passed. |
 | Large external Plugins schema refresh | fiber.js, chatgpt-dom.js, background.js, bridge.ts, plugin-refresh.ts | Separate local patch `305f480e`. UTF-8 schema ceiling 8 MiB plus bounded overhead; 2049 declarations including local exec; route-specific authenticated HTTP bound. Exact App ID/tunnel/claim ownership unchanged. Measured 229 tools / 486751 bytes; old readers/relay rejected the configured 3 MiB publication. |
+| Plugin refresh retry and build recovery | plugin-refresh.ts, bridge.ts | Separate patch `0bb5b32f`. Durable pre-claim inspection retry for same tunnel even while unpublished, new round ID, matching shipped companion build (including one-time legacy unstamped park migration), bounded failures, explicit retry diagnostics. Does not rearm consumed/manual/completed work or weaken existing claim/enrollment checks. |
+
+## Plugin refresh retry — 04.12.2026
+
+- Live observation: the running PaintPilot deployment was current; ChatGPT still exposed older descriptions and argument schemas. The refresh ledger retained a pre-claim park (three inspection failures) across a same-version COS rebuild; Restart had silently failed to clear it. The version-only parking and narrow rearm predicates were also present upstream. The precise historical refusal and provider-side manual Refresh outcome remain unproved.
+- Three fail-first regressions reproduced the retry defect, with a fourth control preserving an irreversible click. After the fix: 265/265 focused refresh/IPC/DOM/workflow tests, 2/2 paired HTTP regressions (including near-3-MiB catalog), typecheck PASS. HTTP tests include unauthenticated and stale build/round rejection, bounded retry and exact claim/completion.
+- Windows x64 package from `0bb5b32f` passed native runtime smoke and byte verification of 358 compiled files and 33 extension files. Extension stamp unchanged `494c00a4a9c7`; both optional Stop exclusions remain. Selected for the next safe launcher start, not yet live-validated. Full verify not rerun. Live acceptance must compare actual provider card and fresh ChatGPT tool contract with local publication; a retry is not proof of provider completion.
 
 ## Excluded or upstream-owned
 
