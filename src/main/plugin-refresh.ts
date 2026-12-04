@@ -18,6 +18,10 @@ const LEGACY_PLUGIN_MAX_TOOLS = 64;
  * extension's page readers use the same number; a test keeps it above what they declare.
  */
 export const OWN_CONNECTOR_MAX_TOOLS = 64;
+// The publisher may append the local exec declaration and JSON array framing.
+// Browser readers/relay mirror these bounds; regression tests check their parity.
+export const PLUGIN_REFRESH_EXTERNAL_MAX_BYTES = PLUGIN_DISCOVERY_MAX_BYTES + 65536;
+export const PLUGIN_REFRESH_MAX_BODY_BYTES = PLUGIN_REFRESH_EXTERNAL_MAX_BYTES + 10000;
 const requestedVersion = z.string().regex(/^\d+\.\d+\.\d+$/).optional();
 const rowSchema = z.object({
   surface: z.enum(['core', 'desktop', 'plugins']), schemaId: z.string(), id: z.string().uuid(), appId: app.nullable(),
@@ -176,7 +180,7 @@ function recognizable(tools: unknown, surface: PluginSurface = 'core'): tools is
   // The registrar can append one local exec tool to the bounded upstream catalog.
   if (!Array.isArray(tools) || (!tools.length && surface !== 'plugins')
     || tools.length > (surface === 'plugins' ? PLUGIN_DISCOVERY_MAX_TOOLS + 1 : OWN_CONNECTOR_MAX_TOOLS)
-    || Buffer.byteLength(JSON.stringify(tools)) > (surface === 'plugins' ? PLUGIN_DISCOVERY_MAX_BYTES : 300000)) return false;
+    || Buffer.byteLength(JSON.stringify(tools)) > (surface === 'plugins' ? PLUGIN_REFRESH_EXTERNAL_MAX_BYTES : 300000)) return false;
   if (tools.some(tool => !tool || typeof tool.name !== 'string' || typeof tool.description !== 'string' || !tool.inputSchema || typeof tool.inputSchema !== 'object')) return false;
   return tools.every(tool => tool.inputSchema.type === 'object') && new Set(tools.map(tool => tool.name)).size === tools.length;
 }

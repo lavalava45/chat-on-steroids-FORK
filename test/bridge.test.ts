@@ -2119,6 +2119,39 @@ describe('observations', () => {
     expect(reply.body.error).toBe('body_too_large');
   });
 
+  it('accepts a large Plugins refresh through the authenticated HTTP route without widening other routes or authority', async () => {
+    const refresh = await import('../src/main/plugin-refresh.js');
+    const prior = await readDurable('plugin-refresh');
+    refresh.resetPluginRefreshForTests();
+    refresh.setPluginRefreshTunnelGraceForTests(0);
+    try {
+      await writeDurableNow('plugin-refresh', []);
+      await pair();
+      const connectorName = 'Chat On Steroids Plugins';
+      const appId = 'asdk_app_large_fixture';
+      const tools = [{ name: 'fixture_read', description: 'x'.repeat(3 * 1024 * 1024 - 4096), inputSchema: { type: 'object' as const } }];
+      const stale = [{ ...tools[0]!, description: 'y' + tools[0]!.description.slice(1) }];
+      refresh.publishPluginSurface('plugins', connectorName, APP_VERSION, '', tools);
+      const pending = await request('POST', '/plugin-refresh', { body: { action: 'pending' } });
+      expect(pending.status).toBe(200);
+      const round = pending.body.requests.find((row: any) => row.surface === 'plugins');
+      expect(round?.tools).toEqual(tools);
+      const claim = { action: 'claim', id: round.id, appId, connectorName, tools: stale };
+      expect((await request('POST', '/plugin-refresh', { body: claim, auth: null })).status).toBe(401);
+      expect((await request('POST', '/events', { body: claim })).status).toBe(413);
+      expect((await request('POST', '/plugin-refresh', { body: claim })).status).toBe(200);
+      expect((await request('POST', '/plugin-refresh', { body: claim })).status).toBe(409);
+      expect((await request('POST', '/plugin-refresh', { body: { action: 'complete', id: round.id, appId: 'asdk_app_wrong', tools } })).status).toBe(409);
+      expect((await request('POST', '/plugin-refresh', { body: { action: 'complete', id: round.id, appId, tools: stale } })).status).toBe(409);
+      expect((await request('POST', '/plugin-refresh', { body: { action: 'complete', id: round.id, appId, tools } })).status).toBe(200);
+      expect((await request('POST', '/plugin-refresh', { raw: 'x'.repeat(refresh.PLUGIN_REFRESH_MAX_BODY_BYTES + 1) })).status).toBe(413);
+    } finally {
+      refresh.resetPluginRefreshForTests();
+      refresh.setPluginRefreshTunnelGraceForTests(refresh.PLUGIN_REFRESH_TUNNEL_GRACE_MS);
+      await writeDurableNow('plugin-refresh', prior ?? []);
+    }
+  });
+
   // CodeRabbit on #2327: a route that reads its body without its own handler answered an over-sized one with 500.
   it.each(['/settings', '/models', '/diagnostics'])('answers 413 to an over-sized body on %s, not 500', async route => {
     await pair();

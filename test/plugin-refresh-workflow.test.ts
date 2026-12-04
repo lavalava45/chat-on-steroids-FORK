@@ -587,7 +587,7 @@ it.each(['claim', 'current'])('forwards the page tunnel id for %s from the exten
   const background = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
   const handler = background.slice(background.indexOf('  async plugin_refresh('), background.indexOf('  async model_catalog('));
   const call = vi.fn(async (_route: string, _init: { body: string }) => ({ ok: true, data: { ok: true } }));
-  const context = vm.createContext({ call, ownsDocument: () => true, maintain: () => {}, pluginRefreshMarker: () => id,
+  const context = vm.createContext({ call, utf8: new TextEncoder(), ownsDocument: () => true, maintain: () => {}, pluginRefreshMarker: () => id,
     chrome: { tabs: { get: async () => ({ url: pathRouted }) } } });
   vm.runInContext(`globalThis.handlers = {\n${handler}\n};`, context);
   const send = (tunnelId: unknown) => (context.handlers as any).plugin_refresh({ action, id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Desktop', tools, tunnelId }, null, { tab: 7 });
@@ -595,6 +595,21 @@ it.each(['claim', 'current'])('forwards the page tunnel id for %s from the exten
   expect(JSON.parse(call.mock.calls[0]![1].body)).toMatchObject({ action, tunnelId: 'tunnel_synthetic01' });
   await send('tunnel_x"; drop');
   expect(JSON.parse(call.mock.calls[1]![1].body)).not.toHaveProperty('tunnelId');
+});
+
+it('relays the complete large declaration within the publication ceiling, but not above it', async () => {
+  const background = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
+  const handler = background.slice(background.indexOf('  async plugin_refresh('), background.indexOf('  async model_catalog('));
+  const call = vi.fn(async (_route: string, _init: { body: string }) => ({ ok: true, data: { ok: true } }));
+  const context = vm.createContext({ call, utf8: new TextEncoder(), ownsDocument: () => true, maintain: () => {}, pluginRefreshMarker: () => id,
+    chrome: { tabs: { get: async () => ({ url: pathRouted }) } } });
+  vm.runInContext(`globalThis.handlers = {\n${handler}\n};`, context);
+  const send = (description: string) => (context.handlers as any).plugin_refresh({ action: 'current', id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Plugins', tools: [{ ...tools[0], description }] }, null, { tab: 7 });
+  const large = 'x'.repeat(3 * 1024 * 1024);
+  expect((await send(large)).ok).toBe(true);
+  expect(JSON.parse(call.mock.calls[0]![1].body).tools[0].description.length).toBe(large.length);
+  expect((await send('界'.repeat(3 * 1024 * 1024))).ok).toBe(false);
+  expect(call).toHaveBeenCalledTimes(1);
 });
 
 // A stand-in clock: each read of a ticking wait advances it by 250 ms, like the real interval.

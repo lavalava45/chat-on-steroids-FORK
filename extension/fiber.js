@@ -3166,32 +3166,46 @@
   /**
    * What reading one connector's declarations back from the page may cost (#864 follow-up).
    *
-   * The app publishes at most 250,000 UTF-8 bytes of Plugins declarations
-   * (src/main/plugins/exposure.ts). copySchema charges each character as three bytes, the
-   * worst case, plus key overhead, so the old 280,000 rejected anything above roughly 93 KB of
-   * text: a Unity plugin's 82 tools (about 116 KB) made every Plugins refresh fail with an
-   * unreadable settings card. Three times the publication budget, with room for key overhead,
-   * reads back everything the app can publish; the isolated world and the app still cap the
-   * projected JSON at 300,000 characters.
+   * External publication is configurable up to 8 MiB; allow bounded framing
+   * and local exec overhead. Count serialized UTF-8 bytes, not an estimate
+   * that rejects compact numeric arrays. Retain depth and node guards.
    */
   const PLUGIN_SCHEMA_READ_BYTES = 900000;
+  const EXTERNAL_PLUGIN_SCHEMA_BYTES = 8 * 1024 * 1024 + 65536;
+  function pluginSchemaBudget(external) {
+    return external ? { bytes: EXTERNAL_PLUGIN_SCHEMA_BYTES, nodes: EXTERNAL_PLUGIN_SCHEMA_BYTES } :
+      { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+  }
+  function schemaJsonBytes(value) {
+    const json = JSON.stringify(value);
+    return /[^\x00-\x7f]/.test(json) ? new Blob([json]).size : json.length;
+  }
 
   function copySchema(value, budget, depth = 0) {
     if (depth > 32 || --budget.nodes < 0) throw new Error('schema_bound');
     const spend = bytes => { budget.bytes -= bytes; if (budget.bytes < 0) throw new Error('schema_bound'); };
     if (value === null) { spend(4); return null; }
-    if (typeof value === 'string') { spend(value.length * 3 + 2); return value; }
-    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) { spend(32); return value; }
+    if (typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      spend(schemaJsonBytes(value)); return value;
+    }
     if (!value || typeof value !== 'object') throw new Error('schema_shape');
     if (Array.isArray(value)) {
       if (value.length > budget.nodes) throw new Error('schema_bound');
-      spend(value.length + 2); return value.map(item => copySchema(item, budget, depth + 1));
+      spend(Math.max(0, value.length - 1) + 2);
+      const result = [];
+      for (let i = 0; i < value.length; i++) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+        if (!descriptor || !('value' in descriptor)) throw new Error('schema_accessor');
+        result.push(copySchema(descriptor.value, budget, depth + 1));
+      }
+      return result;
     }
     const keys = Object.keys(value);
     if (keys.length > budget.nodes) throw new Error('schema_bound');
     const result = Object.create(null);
+    spend(Math.max(0, keys.length - 1) + 2);
     for (const key of keys) {
-      spend(key.length * 3 + 4);
+      spend(schemaJsonBytes(key) + 1);
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !('value' in descriptor)) throw new Error('schema_accessor');
       result[key] = copySchema(descriptor.value, budget, depth + 1);
@@ -3241,12 +3255,12 @@
     // A sanity bound, not a catalog: the app's own Core and Desktop declare a few dozen tools at most
     // (Windows Desktop 24 in 2.1.44, which the old bound of 16 refused, #1763); Plugins holds every
     // enabled external plugin's tools. A test keeps 64 above what Core and Desktop declare.
-    if ((!connector.actions.length && !externalPlugins) || connector.actions.length > (externalPlugins ? 257 : 64)) return null;
-    const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+    if ((!connector.actions.length && !externalPlugins) || connector.actions.length > (externalPlugins ? 2049 : 64)) return null;
+    const budget = pluginSchemaBudget(externalPlugins);
     // Measured 2026-09-27: this page sends `description_model: ""` rather than null, so `??`
     // read every declaration as empty and no refresh could ever match the published schema.
     const tools = connector.actions.map(action => ({ name: action.name, description: copySchema(action.description_model || action.description, budget), inputSchema: copySchema(action.params, budget) }));
-    if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
+    if ((externalPlugins && new Blob([JSON.stringify(tools)]).size > EXTERNAL_PLUGIN_SCHEMA_BYTES) || tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
         new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
     if (control && control.getAttribute('data-clf-plugin-refresh') !== appId) control.setAttribute('data-clf-plugin-refresh', appId);
     // `settled`: the actions arrive in the same response as the connector itself, so an empty
@@ -3287,10 +3301,10 @@
         if (observedActions) return null;
         observedActions = props.actions;
         const externalPlugins = pluginsConnectorApp(props.connector.name, props.connector.id);
-        if ((!props.actions.length && !externalPlugins) || props.actions.length > (externalPlugins ? 257 : 64) || typeof props.connector.name !== 'string') return null;
-        const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+        if ((!props.actions.length && !externalPlugins) || props.actions.length > (externalPlugins ? 2049 : 64) || typeof props.connector.name !== 'string') return null;
+        const budget = pluginSchemaBudget(externalPlugins);
         const tools = props.actions.map(action => ({ name: action.name, description: copySchema(action.description_model ?? action.description, budget), inputSchema: copySchema(action.params, budget) }));
-        if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
+        if ((externalPlugins && new Blob([JSON.stringify(tools)]).size > EXTERNAL_PLUGIN_SCHEMA_BYTES) || tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
             new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
         result = { appId: route[1], connectorName: props.connector.name.slice(0, 100),
           versionId: str(props.connector.app_metadata?.version_id), tools };

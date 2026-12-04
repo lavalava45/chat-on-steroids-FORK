@@ -29,7 +29,7 @@ import { turnTrace } from '../shared/turn-trace.js';
 import { checkAutomaticSend, SEND_CHECK_RETRY_MS } from './send-check.js';
 import { publishBrowserDecision, authorizeBrowserInput, sessionInputPolicy, collectRecordedBrowserDecision, fileRotationInput, fileRotationContinueAfterStop, rotationDelivery, withdrawUnsentRotation, type InputActivity } from './session/input.js';
 import { afterCallsAnswered, callHoldOpen, holdCalls } from './rotation-hold.js';
-import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pendingPluginRefreshes, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh } from './plugin-refresh.js';
+import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pendingPluginRefreshes, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh, PLUGIN_REFRESH_MAX_BODY_BYTES } from './plugin-refresh.js';
 import { attachBrowserWake, wakeActivityWork, wakeBrowserWork } from './browser-wake.js';
 import { noteRouteExistingChatSend, tunnelRouteSettling } from './tunnel/route-settle.js';
 import { noteChatgptProjects } from './chatgpt-project-catalog.js';
@@ -3718,7 +3718,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
   }
   if (route === '/plugin-refresh' && req.method === 'POST') {
-    const raw = await readBody(req);
+    // This authenticated route carries the complete provider schema, not a
+    // normal bridge message. Keep all other routes on the ordinary body bound.
+    const raw = await readBody(req, PLUGIN_REFRESH_MAX_BODY_BYTES);
     const body = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
     if (body.action === 'pending') return json(res, 200, { requests: await pendingPluginRefreshes(getConfig().ui.autoRefreshPlugins === true) }, origin);
     // Disabling automatic refresh revokes its claims; an explicit Update all round is separate.

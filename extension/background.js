@@ -4743,7 +4743,8 @@ const HANDLERS = {
     // enrollment proof only when it equals the tunnel it serves for that surface.
     const tunnelId = typeof message.tunnelId === 'string' && /^tunnel_[a-zA-Z0-9]{8,80}$/.test(message.tunnelId) ? message.tunnelId : undefined;
     const body = JSON.stringify({ action: message.action, id: message.id, appId: message.appId, connectorName: message.connectorName, tools: message.tools, versionId: message.versionId, error: message.error, tunnelId });
-    if (body.length > 310000) return { ok: false };
+    // Match the external publication ceiling plus bounded request metadata.
+    if (utf8.encode(body).byteLength > 8 * 1024 * 1024 + 65536 + 10000) return { ok: false };
     const result = await call('/plugin-refresh', { method: 'POST', body });
     if (!ownsDocument(source) || pluginRefreshMarker(await chrome.tabs.get(source.tab)) !== message.id) return { ok: false };
     if (['current', 'manual', 'complete', 'fail'].includes(message.action) && result.ok && result.data?.ok) void maintain();
