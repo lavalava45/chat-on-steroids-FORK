@@ -1223,6 +1223,9 @@
   "content_goal_error_nothing_to_open_with": {
     "message": "O auxiliar não produziu uma mensagem inicial. Especifique melhor a tarefa e tente novamente."
   },
+  "content_goal_error_goal_awaiting_user": {
+    "message": "Goal aguarda uma ação que só pode ser realizada por si. Não foi enviada nenhuma mensagem de seguimento; o objetivo não foi marcado como concluído."
+  },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "O auxiliar diz que o objetivo foi atingido, mas isso não foi verificado. Não foi enviada nenhuma mensagem de seguimento. Verifique a conversa e continue se ainda houver trabalho."
   },

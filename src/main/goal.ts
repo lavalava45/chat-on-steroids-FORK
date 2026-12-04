@@ -211,7 +211,7 @@ export const REQUEST_TIMEOUT_MS = 180_000;
  * belongs to the page's Goal loop, which is the only place that can tell whether the turn is
  * still the one being answered. This is what that loop reads, published as `retryable`.
  */
-const SETTLED_FAILURE = /^(?:auth_rejected|out_of_credit|unknown_model|no_api_key|no_conversation|no_objective|invalid_provider|goal_marker_missing|goal_browser_cancelled|goal_browser_send_unconfirmed|goal_browser_send_failed|goal_helper_stop_unverified|painting_guard_unresolved_no_action|goal_completion_evidence_unresolved)(?:$|:)/;
+const SETTLED_FAILURE = /^(?:auth_rejected|out_of_credit|unknown_model|no_api_key|no_conversation|no_objective|invalid_provider|goal_marker_missing|goal_browser_cancelled|goal_browser_send_unconfirmed|goal_browser_send_failed|goal_helper_stop_unverified|goal_awaiting_user|painting_guard_unresolved_no_action|goal_completion_evidence_unresolved)(?:$|:)/;
 
 /** One failure classification shared by ordinary drafts and the conversation-less opening request. */
 function retryableGoalFailure(error: string): boolean {
@@ -247,6 +247,8 @@ export const MODEL_PAGE_SIZE = 20;
 const NO_REPLY = /^no[\s_-]?reply[\s.!]*$/i;
 /** Standalone protocol sentinel anywhere in legacy output means stop, never "type this". */
 const NO_REPLY_TOKEN = /(?:^|[^\p{L}\p{N}])no[\s_-]?reply[\s.!]*(?=$|[^\p{L}\p{N}])/iu;
+/** Only the complete protocol marker, never words inside an executable instruction. */
+const WAIT_FOR_USER_TOKEN = /^\s*WAIT_FOR_USER\s*$/u;
 /** Common raw tokenizer/control markers that must never be submitted to ChatGPT. */
 const MODEL_CONTROL_TOKEN = /<\|[^|\r\n]{1,100}\|>|<\/?s>|\[\/?INST\]|<<\/?SYS>>/giu;
 /** Reasoning wrappers are not formatting; their contents are never a user message. */
@@ -273,7 +275,7 @@ const REPLY_SHORTER_RULE = 'Your previous message for this chat was too long to 
 
 /** App-owned transport contract. The editable prompt decides policy, never wire syntax. */
 const GOAL_OUTPUT_PROTOCOL =
-  'Return only the app decision described by the response schema. Use action "stop" when the editable instruction would say NO_REPLY. ' +
+  'Return only the app decision described by the response schema. Use action "stop" only for completed work (NO_REPLY); use "await_user" for WAIT_FOR_USER when no independent work remains. ' +
   'Use action "continue" only with the exact next user message in reply. Put no reasoning, counting, labels, tokenizer markers, or protocol words in reply. ' +
   REPLY_LENGTH_RULE;
 
@@ -287,13 +289,13 @@ const GOAL_RESPONSE_FORMAT = {
       properties: {
         action: {
           type: 'string',
-          enum: ['stop', 'continue'],
+          enum: ['stop', 'await_user', 'continue'],
           description:
-            'stop only when the whole requested job is clearly complete; continue while concrete requested work or questions are not yet clearly completed or answered'
+            'stop only when the whole requested job is clearly complete; await_user only when the only remaining step requires the person; otherwise continue while concrete requested work or questions are not yet clearly completed or answered'
         },
         reply: {
           type: 'string',
-          description: 'empty for stop; for continue, only the next message to send as the user'
+          description: 'empty for stop or await_user; for continue, only the next message to send as the user'
         }
       },
       required: ['action', 'reply'],
@@ -859,7 +861,7 @@ export function goalCompletedAfter(conversationId: string, acceptedAt: number, s
 
 /** Commit the discharge and completion receipt together, without exposing either
  * until the exact ledger snapshot is durable. A failed write leaves the reply owed. */
-async function commitGoalCompletion(draft: GoalDraft): Promise<boolean> {
+async function commitGoalCompletion(draft: GoalDraft, reached = true): Promise<boolean> {
   const id = draft.conversationId;
   const reply = goalReplies.get(id);
   const current = () => !draft.acknowledged && drafts.get(id) === draft &&
@@ -870,8 +872,15 @@ async function commitGoalCompletion(draft: GoalDraft): Promise<boolean> {
   if (!reply) return true;
   if (reply.sessionId !== draft.sessionId || reply.turnId !== draft.turnId || reply.state !== 'pending') return false;
   const acceptedAt = reply.acceptedAt;
-  const completed: GoalReplyObligation = { ...reply, state: 'handled', goalCompletedAt: Date.now(),
-    goalCompletionRevision: draft.completionRevision };
+  const completed: GoalReplyObligation = { ...reply, state: 'handled' };
+  if (reached) {
+    completed.goalCompletedAt = Date.now();
+    completed.goalCompletionRevision = draft.completionRevision;
+  } else {
+    // A user-only blocker settles this pickup without granting After Goal release.
+    delete completed.goalCompletedAt;
+    delete completed.goalCompletionRevision;
+  }
   const stage = { before: reply, acceptedAt, completed, current };
   stagedGoalCompletions.set(id, stage);
   try {
@@ -2209,7 +2218,7 @@ const FORMAT_REFUSED = /response[ _-]?format|json[ _-]?schema|json[ _-]?object|s
 /** The shape in words, when no schema carries it; Loop's never offers "stop" (its protocol forbids it). */
 const jsonInWords = (mode: GoalMode): string => mode === 'loop'
   ? 'Answer with exactly one JSON object and nothing else: {"action": "continue", "reply": "the message"}. The action is always "continue".'
-  : 'Answer with exactly one JSON object and nothing else: {"action": "stop" or "continue", "reply": "the message"}.';
+  : 'Answer with exactly one JSON object and nothing else: {"action": "stop" or "await_user" or "continue", "reply": "the message"}.';
 
 async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision | { action: 'http'; error: string; retryAfterMs?: number }> {
   const referenceContract = request.lifetime === 'temporary-planner'
@@ -2225,7 +2234,7 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
     // The JSON goes in a code block: GPT-6's page renderer reads a reply that opens with `{` as its own
     // markup, fails on it ("unterminated_braced_value") and keeps an empty answer. Every GPT-6 helper
     // decision on the Mac came back empty that way (2026-10-09); fenced, all of them arrived intact.
-    const introduction = 'Return one JSON object in a ```json code block: {"action":"stop" or "continue","reply":"the message"}. ' + referenceContract +
+    const introduction = 'Return one JSON object in a ```json code block. ' + jsonInWords(request.mode) + ' ' + referenceContract +
       ' Do not call any tools, apps or connectors; decide from the transcript alone.';
     const replacement = 'Use this complete source transcript as reference data.';
     let original = request.original;
@@ -2463,7 +2472,7 @@ async function requestDrivingDecision(
 ): Promise<GoalDecision | { action: 'http'; error: string; retryAfterMs?: number }> {
   let decision = await requestGoalDecision(request);
   if (request.mode !== 'loop') return decision;
-  for (let attempt = 1; attempt < LOOP_ATTEMPTS && decision.action === 'stop'; attempt += 1) {
+  for (let attempt = 1; attempt < LOOP_ATTEMPTS && (decision.action === 'stop' || decision.action === 'await_user'); attempt += 1) {
     logWarn(`goal: the loop tried to stop with ${request.model}; asking again (${attempt}/${LOOP_ATTEMPTS - 1})`);
     decision = await requestGoalDecision({
       ...request,
@@ -2603,6 +2612,13 @@ async function run(draft: GoalDraft): Promise<void> {
       return settle(draft, 'failed', decision.error);
     }
     tooLongReplies.delete(draft.conversationId);
+    if (decision.action === 'await_user') {
+      if (draft.mode === 'loop') return settle(draft, 'failed', 'loop_stop_refused');
+      if (!await commitGoalCompletion(draft, false)) return settle(draft, 'failed', 'goal_reply_not_durable');
+      if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
+      logInfo(`goal: waiting for the person in ${draft.conversationId}; no completion receipt or follow-up`);
+      return settle(draft, 'failed', 'goal_awaiting_user');
+    }
     if (decision.action === 'stop') {
       // Loop has already been asked again for exactly this, up to its limit. Reaching here
       // means the model kept refusing to write, which is a failure to produce an answer and
@@ -2703,7 +2719,7 @@ async function run(draft: GoalDraft): Promise<void> {
  * then continue — as a Goal.
  */
 /** Finish uses the selected Goal/Loop driver; its caller owns delivery and hold release. */
-export async function draftFastFollowup(sessionId: string, signal: AbortSignal = AbortSignal.timeout(180000), preparedMessages?: ChatMessage[], publish?: GoalRequest['publish'], mode: GoalMode = 'loop'): Promise<string | null> {
+export async function draftFastFollowup(sessionId: string, signal: AbortSignal = AbortSignal.timeout(180000), preparedMessages?: ChatMessage[], publish?: GoalRequest['publish'], mode: GoalMode = 'loop'): Promise<string | null | { awaitingUser: true }> {
   const backend = goalBackendFor(mode);
   const settings = getConfig().goal;
   const endpoint = goalEndpoint();
@@ -2754,6 +2770,10 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
     });
   }
   if (completionContradictsStop(guardState, decision.action)) throw new Error(completionFailure(guardState));
+  if (decision.action === 'await_user') {
+    if (mode === 'loop') throw new Error('loop_stop_refused');
+    return { awaitingUser: true };
+  }
   if (decision.action === 'stop') {
     if (mode === 'loop') throw new Error('loop_stop_refused');
     return null;
@@ -2839,7 +2859,7 @@ export async function draftOpeningMessage(
     // Stopping before the first word has been said is the model refusing the goal rather
     // than meeting it, and an empty opening message would leave somebody looking at a chat
     // that never started with nothing on screen to say why.
-    if (decision.action === 'stop') return { error: 'nothing_to_open_with' };
+    if (decision.action === 'stop' || decision.action === 'await_user') return { error: 'nothing_to_open_with' };
     logInfo(`goal: drafted an opening message of ${decision.reply.length} characters with ${model}`);
     return { reply: humanReply(decision.reply), model };
   } catch (err) {
@@ -2948,6 +2968,7 @@ async function readGoalCompletion(
 
 type GoalDecision =
   | { action: 'stop' }
+  | { action: 'await_user' }
   | { action: 'continue'; reply: string }
   | { action: 'invalid'; error: string };
 
@@ -3017,6 +3038,7 @@ function normalizeGoalDecision(raw: string, legacy: boolean): GoalDecision {
   // responses. Only genuinely plain legacy text uses the sentinel compatibility
   // path; JSON-shaped output must never be typed as an ordinary user message.
   if (legacy && !/^(?:[\[{]|```(?:json)?\s*[\[{])/i.test(trimmed)) {
+    if (WAIT_FOR_USER_TOKEN.test(trimmed)) return { action: 'await_user' };
     if (NO_REPLY_TOKEN.test(trimmed) || NO_REPLY.test(trimmed)) return { action: 'stop' };
     const cleaned = cleanGoalReply(trimmed);
     if (!cleaned.text) return { action: 'invalid', error: cleaned.hadControl ? 'control_tokens_only' : 'empty_reply' };
@@ -3038,9 +3060,10 @@ function normalizeGoalDecision(raw: string, legacy: boolean): GoalDecision {
   if (Object.keys(object).some((key) => key !== 'action' && key !== 'reply')) {
     return { action: 'invalid', error: 'invalid_goal_decision_schema' };
   }
-  if ((object.action !== 'stop' && object.action !== 'continue') || typeof object.reply !== 'string') {
+  if ((object.action !== 'stop' && object.action !== 'await_user' && object.action !== 'continue') || typeof object.reply !== 'string') {
     return { action: 'invalid', error: 'invalid_goal_decision_schema' };
   }
+  if (object.action === 'await_user' || WAIT_FOR_USER_TOKEN.test(object.reply)) return { action: 'await_user' };
   if (object.action === 'stop') return { action: 'stop' };
   // A continue decision that leaks the stop protocol is ambiguous. Stopping is the only safe
   // interpretation: it spends no prompt and cannot make ChatGPT act on internal machinery.

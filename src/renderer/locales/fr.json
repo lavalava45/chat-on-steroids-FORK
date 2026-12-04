@@ -2949,6 +2949,7 @@
   "(~{0} tokens)|one": "(~{0} jeton)",
   "(~{0} tokens)|many": "(~{0} de jetons)",
   "{0} · {1} {2} · {3}": "{0} · {1} {2} · {3}",
+  "Goal is waiting for an action only you can take. No follow-up was sent; the goal is not marked complete.": "Goal attend une action que vous seul pouvez effectuer. Aucun message de suivi n’a été envoyé ; l’objectif n’est pas marqué comme terminé.",
   "The helper says the goal is met, but this has not been checked. No follow-up was sent. Review the chat and continue if work remains.": "L’assistant indique que l’objectif est atteint, mais cela n’a pas été vérifié. Aucun message de suivi n’a été envoyé. Vérifiez la conversation et poursuivez s’il reste du travail.",
   "Goal result needs review": "Le résultat de Goal doit être vérifié",
   "The Goal helper thinks the work is complete, but this has not been checked. Review the chat or send another instruction.": "L’assistant Goal pense que le travail est terminé, mais cela n’a pas encore été vérifié. Vérifiez la conversation ou envoyez une autre instruction.",

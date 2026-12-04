@@ -1157,6 +1157,9 @@
   "content_goal_error_nothing_to_open_with": {
     "message": "보조 도구가 첫 메시지를 만들지 못했습니다. 작업을 더 구체적으로 작성하고 다시 시도하세요."
   },
+  "content_goal_error_goal_awaiting_user": {
+    "message": "Goal은 사용자만 수행할 수 있는 작업을 기다리고 있습니다. 후속 메시지는 전송되지 않았으며 목표가 완료로 표시되지 않았습니다."
+  },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "보조 도구는 목표를 달성했다고 했지만 확인되지 않았습니다. 후속 답변은 전송되지 않았습니다. 채팅을 확인하고 남은 작업이 있으면 계속하세요."
   },

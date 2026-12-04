@@ -78,6 +78,18 @@ afterEach(() => {
 });
 afterAll(async () => { setFinishNotifier(null); resetSessionStoreForTests(); await removeTempDir(directory); });
 describe('session finish turn identity', () => {
+  it('releases a user-only wait without manufacturing Goal completion', async () => {
+    hooks.hasInput = false;
+    await setGoalSwitchNow(hooks.caller.conversationId, 'goal', true);
+    hooks.followup.mockResolvedValueOnce({ awaitingUser: true });
+    await announceSessionFinish(sessionId, 'Waiting for the person');
+    expect(hooks.enqueue).not.toHaveBeenCalled();
+    expect(await sessionFinishHeld(sessionId, 'turn-one', hooks.caller.conversationId)).toBe(false);
+    const turn = (await getSession(sessionId))?.finishTurn;
+    expect(turn?.released).toBe(true);
+    expect(turn?.goalCompletion).toBeFalsy();
+    expect(JSON.stringify(await readRecentEvents(sessionId, 100, { kinds: ['progress'] }))).toContain('without recording Goal completion');
+  });
   it.each(['goal', 'loop'] as const)('honours explicit chat %s Off over the global automatic finish default, including restore', async mode => {
     await setGoalSwitchNow(hooks.caller.conversationId, mode, true);
     await setGoalSwitchNow(hooks.caller.conversationId, mode, false);

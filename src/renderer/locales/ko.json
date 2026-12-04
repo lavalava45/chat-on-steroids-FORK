@@ -2859,6 +2859,7 @@
   "from {0} events": "이벤트 {0}개에서 생성",
   "(~{0} tokens)": "(~{0} 토큰)",
   "{0} · {1} {2} · {3}": "{0} · {1} {2} · {3}",
+  "Goal is waiting for an action only you can take. No follow-up was sent; the goal is not marked complete.": "Goal은 사용자만 수행할 수 있는 작업을 기다리고 있습니다. 후속 메시지는 전송되지 않았으며 목표가 완료로 표시되지 않았습니다.",
   "The helper says the goal is met, but this has not been checked. No follow-up was sent. Review the chat and continue if work remains.": "보조 도구는 목표를 달성했다고 했지만 확인되지 않았습니다. 후속 답변은 전송되지 않았습니다. 채팅을 확인하고 남은 작업이 있으면 계속하세요.",
   "Goal result needs review": "Goal 결과를 확인하세요",
   "The Goal helper thinks the work is complete, but this has not been checked. Review the chat or send another instruction.": "Goal 보조 도구는 작업이 끝났다고 판단했지만 아직 확인되지 않았습니다. 채팅을 확인하거나 다음 지시를 보내세요.",

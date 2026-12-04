@@ -2859,6 +2859,7 @@
   "from {0} events": "từ {0} sự kiện",
   "(~{0} tokens)": "(~{0} token)",
   "{0} · {1} {2} · {3}": "{0} · {1} {2} · {3}",
+  "Goal is waiting for an action only you can take. No follow-up was sent; the goal is not marked complete.": "Goal đang chờ một hành động mà chỉ bạn có thể thực hiện. Không có tin nhắn tiếp theo được gửi; mục tiêu chưa được đánh dấu hoàn thành.",
   "The helper says the goal is met, but this has not been checked. No follow-up was sent. Review the chat and continue if work remains.": "Trợ lý cho biết mục tiêu đã hoàn thành nhưng điều đó chưa được kiểm tra. Chưa gửi phản hồi tiếp theo. Hãy kiểm tra cuộc trò chuyện và tiếp tục nếu còn việc.",
   "Goal result needs review": "Cần xem lại kết quả Goal",
   "The Goal helper thinks the work is complete, but this has not been checked. Review the chat or send another instruction.": "Trợ lý Goal cho rằng công việc đã hoàn tất, nhưng điều này chưa được kiểm tra. Hãy xem lại cuộc trò chuyện hoặc gửi chỉ dẫn tiếp theo.",

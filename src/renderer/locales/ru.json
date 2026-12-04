@@ -2997,6 +2997,7 @@
   "(~{0} tokens)|few": "(~{0} токена)",
   "(~{0} tokens)|many": "(~{0} токенов)",
   "{0} · {1} {2} · {3}": "{0} · {1} {2} · {3}",
+  "Goal is waiting for an action only you can take. No follow-up was sent; the goal is not marked complete.": "Цель ожидает действия, которое можете выполнить только вы. Продолжение не отправлено; цель не отмечена как выполненная.",
   "The helper says the goal is met, but this has not been checked. No follow-up was sent. Review the chat and continue if work remains.": "Помощник сообщает, что цель достигнута, но это не проверено. Ответ с дальнейшими инструкциями не отправлен. Проверьте чат и продолжите, если осталась работа.",
   "Goal result needs review": "Проверьте результат функции Цель",
   "The Goal helper thinks the work is complete, but this has not been checked. Review the chat or send another instruction.": "Помощник Цель считает, что работа завершена, но это ещё не проверено. Проверьте чат или отправьте следующую инструкцию.",

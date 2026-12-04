@@ -174,7 +174,11 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
         void recordProgress(sessionId, progressId, draft.text, anchor, turnId);
       });
       if (!(await currentDecision())) result = 'The turn changed or new user instructions took priority; the old Goal follow-up was discarded.';
-      else if (reply) {
+      else if (reply && typeof reply !== 'string') {
+        // A user-only wait can end the turn, but must not release After Goal inputs.
+        await releaseSessionFinish(sessionId, turnId, 'end', completionRevision, false);
+        result = 'Goal is waiting for a step only the user can take. No automatic follow-up was queued; the finish hold was released without recording Goal completion.';
+      } else if (reply) {
         if ((await listInputs()).some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, session) && ['queued', 'browser', 'tool'].includes(entry.state))) {
           result = `${notification} New user instructions took priority; the automatic follow-up was discarded.`;
         } else {
@@ -250,7 +254,7 @@ async function finishReleased(sessionId: string, turnId: string, conversationId:
   if (finish?.turnId !== turnId) throw new Error('This turn’s finish authority could not be recovered');
   return finish.conversationId === conversationId && finish.released;
 }
-export async function releaseSessionFinish(sessionId: string, expectedTurnId: string, reason: 'end' | 'stop' = 'end', goalCompletionRevision?: string): Promise<void> {
+export async function releaseSessionFinish(sessionId: string, expectedTurnId: string, reason: 'end' | 'stop' = 'end', goalCompletionRevision?: string, recordGoalCompletion = true): Promise<void> {
   const session = await getSession(sessionId);
   if (!session?.conversationId || session.activeTurnId !== expectedTurnId) throw new Error('The active turn changed; refresh before ending it');
   // #2082: a person's Stop never waits on finish bookkeeping. A turn whose finish record does not
@@ -270,7 +274,7 @@ export async function releaseSessionFinish(sessionId: string, expectedTurnId: st
     ? 'Stop requested. The finish hold was released; ChatGPT has not yet confirmed that generation stopped.'
     : 'Finish hold released. ChatGPT may finish its answer; generation has not been stopped.';
   const receipt = await recordProgress(sessionId, `finish-release:${expectedTurnId}`, message,
-    undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId, ...(goalCompletionRevision ? { goalCompletionRevision } : {}) },
+    undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId, ...(goalCompletionRevision && recordGoalCompletion ? { goalCompletionRevision } : {}) },
     undefined, goalCompletionRevision ? () => goalCompletionCurrent(session.conversationId!, goalCompletionRevision) : undefined);
   if (!receipt) throw new Error('End turn could not be saved; this turn remains held');
   for (const listener of releaseListeners) listener();

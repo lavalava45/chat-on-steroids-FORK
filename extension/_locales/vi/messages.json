@@ -1157,6 +1157,9 @@
   "content_goal_error_nothing_to_open_with": {
     "message": "Trợ lý không tạo tin nhắn mở đầu. Hãy làm tác vụ cụ thể hơn rồi thử lại."
   },
+  "content_goal_error_goal_awaiting_user": {
+    "message": "Goal đang chờ một hành động mà chỉ bạn có thể thực hiện. Không có tin nhắn tiếp theo được gửi; mục tiêu chưa được đánh dấu hoàn thành."
+  },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "Trợ lý cho biết mục tiêu đã hoàn thành nhưng điều đó chưa được kiểm tra. Chưa gửi phản hồi tiếp theo. Hãy kiểm tra cuộc trò chuyện và tiếp tục nếu còn việc."
   },

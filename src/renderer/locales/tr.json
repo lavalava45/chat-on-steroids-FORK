@@ -2904,6 +2904,7 @@
   "(~{0} tokens)": "(~{0} token)",
   "(~{0} tokens)|one": "(~{0} token)",
   "{0} · {1} {2} · {3}": "{0} · {1} {2} · {3}",
+  "Goal is waiting for an action only you can take. No follow-up was sent; the goal is not marked complete.": "Goal yalnızca sizin yapabileceğiniz bir işlemi bekliyor. Takip mesajı gönderilmedi; hedef tamamlandı olarak işaretlenmedi.",
   "The helper says the goal is met, but this has not been checked. No follow-up was sent. Review the chat and continue if work remains.": "Yardımcı hedefe ulaşıldığını söylüyor, ancak bu kontrol edilmedi. Takip yanıtı gönderilmedi. Sohbeti kontrol edin ve iş kaldıysa devam edin.",
   "Goal result needs review": "Hedef sonucunu gözden geçirin",
   "The Goal helper thinks the work is complete, but this has not been checked. Review the chat or send another instruction.": "Hedef yardımcısı işin tamamlandığını düşünüyor, ancak bu henüz kontrol edilmedi. Sohbeti gözden geçirin veya yeni bir talimat gönderin.",

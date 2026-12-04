@@ -64,7 +64,7 @@ function stream(chunks: string[]): Response {
 const delta = (text: string): string => `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n`;
 
 /** The non-streaming strict response shape requested from OpenRouter in production. */
-function decision(action: 'stop' | 'continue', reply = ''): Response {
+function decision(action: 'stop' | 'await_user' | 'continue', reply = ''): Response {
   return Response.json({
     choices: [{ message: { content: JSON.stringify({ action, reply }) } }]
   });
@@ -1069,7 +1069,7 @@ describe('the reply', () => {
     expect(goal.goalDraftBusy(id)).toBe(false);
   });
 
-  it('tells the helper that NO_REPLY also fits work only the person can do (#2357)', () => {
+  it('tells the helper to distinguish completion from work only the person can do (#2357)', () => {
     // A Goal whose last open step needs a human action (a manual switch, an approval) had the helper
     // keep writing "wait for the owner" instructions; no message to the executor can carry that step.
     for (const trailer of [prompts.GOAL_SYSTEM_TRAILER, prompts.GOAL_OBJECTIVE_TRAILER]) {
@@ -1077,6 +1077,7 @@ describe('the reply', () => {
       // The closing reminder says it is the one exception to the stored Goal rule, so the two never disagree.
       expect(trailer).toMatch(/one exception to the Goal rule/i);
       expect(trailer).toMatch(/NO_REPLY/);
+      expect(trailer).toMatch(/WAIT_FOR_USER/);
     }
     // Loop never answers NO_REPLY, so its reminder is unchanged.
     expect(prompts.GOAL_LOOP_TRAILER).not.toMatch(/only the user can take/i);
@@ -1090,6 +1091,52 @@ describe('the reply', () => {
     const view = await settled('c-done');
     expect(view.stage).toBe('no-reply');
     expect(view.reply).toBe('');
+  });
+
+  it.each(['structured', 'legacy', 'leaked sentinel', 'stop with wait sentinel'])('pauses for the person without recording completion (%s)', async format => {
+    const conversationId = 'c-wait-for-person', turnId = 'g-wait-person';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-wait', turnId, eventSeq: 1, blocked: false });
+    globalThis.fetch = (async () => format === 'structured' ? decision('await_user')
+      : format === 'legacy' ? stream([delta('WAIT_FOR_USER'), 'data: [DONE]\n'])
+      : decision(format === 'leaked sentinel' ? 'continue' : 'stop', 'WAIT_FOR_USER')) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    const view = await settled(conversationId);
+    expect(view).toMatchObject({ stage: 'failed', error: 'goal_awaiting_user', retryable: false, reply: '' });
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    expect(goal.goalOutcomeFor(conversationId)).toBeFalsy();
+    const snapshot = goal.snapshotGoalReplies();
+    expect(snapshot.replies.find(row => row.conversationId === conversationId)).toMatchObject({ state: 'handled' });
+    goal.restoreGoalReplies(snapshot);
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+  });
+
+  it('keeps a user-only wait distinct from native finish completion', async () => {
+    const sessionId = await seed('c-native-wait-person');
+    globalThis.fetch = (async () => decision('await_user')) as never;
+    expect(await goal.draftFastFollowup(sessionId, undefined, undefined, undefined, 'goal')).toEqual({ awaitingUser: true });
+  });
+
+  it.each([
+    ['structured', 'Complete the independent tests; do not wait for user approval yet.'],
+    ['legacy', 'Complete the independent tests; do not wait for user approval yet.'],
+    ['structured', 'Check the WAIT_FOR_USER implementation and run its tests.'],
+    ['legacy', 'Check the WAIT_FOR_USER implementation and run its tests.']
+  ])('preserves a real continuation containing wait words (%s, %s)', async (format, instruction) => {
+    const conversationId = 'c-continue-wait-words', turnId = 'g-continue-wait';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-continue', turnId, eventSeq: 1, blocked: false });
+    globalThis.fetch = (async () => format === 'structured' ? decision('continue', instruction)
+      : stream([delta(instruction), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    const view = await settled(conversationId);
+    expect(view).toMatchObject({ stage: 'ready', error: null, reply: goal.humanReply(instruction) });
+    expect(goal.goalPendingReplyFor(conversationId)?.turnId).toBe(turnId);
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    goal.restoreGoalReplies(goal.snapshotGoalReplies());
+    expect(goal.goalPendingReplyFor(conversationId)?.turnId).toBe(turnId);
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    expect(await goal.draftFastFollowup(sessionId, undefined, undefined, undefined, 'goal')).toBe(instruction);
   });
 
   it('records verified Goal STOP as a durable, restart-safe queue release but not a generic no-reply', async () => {
@@ -3152,7 +3199,7 @@ describe('the loop that never stops', () => {
     // Stopping is available again, and it was asked exactly once.
     expect(view.stage).toBe('no-reply');
     expect(body.messages[0].content).toBe(goal.goalObjectivePrompt());
-    expect(body.response_format.json_schema.schema.properties.action.enum).toEqual(['stop', 'continue']);
+    expect(body.response_format.json_schema.schema.properties.action.enum).toEqual(['stop', 'await_user', 'continue']);
   });
 
   /**
@@ -3344,8 +3391,8 @@ describe('a custom OpenAI-compatible provider', () => {
     expect((await settled('c-format-1')).stage).toBe('ready');
     expect(sent.map(body => body.response_format?.type)).toEqual(['json_schema', 'json_object']);
     // The JSON is asked for in words too: json_object carries no schema.
-    expect(sent[1].messages.at(-1)).toEqual({ role: 'system', content: expect.stringContaining('{"action": "stop" or "continue"') });
-    expect(sent[0].messages.some((message: any) => message.content.includes('{"action": "stop" or "continue"'))).toBe(false);
+    expect(sent[1].messages.at(-1)).toEqual({ role: 'system', content: expect.stringContaining('{"action": "stop" or "await_user" or "continue"') });
+    expect(sent[0].messages.some((message: any) => message.content.includes('{"action": "stop" or "await_user" or "continue"'))).toBe(false);
     // The next decision for this endpoint goes straight to what it accepts.
     goal.startGoalDraft({ sessionId: (await userSession('c-format-2')).id, conversationId: 'c-format-2', turnId: 'g-1' });
     expect((await settled('c-format-2')).stage).toBe('ready');

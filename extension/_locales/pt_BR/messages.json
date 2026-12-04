@@ -1223,6 +1223,9 @@
   "content_goal_error_nothing_to_open_with": {
     "message": "O helper não gerou uma mensagem inicial. Deixe a tarefa mais específica e tente de novo."
   },
+  "content_goal_error_goal_awaiting_user": {
+    "message": "Goal está aguardando uma ação que só você pode realizar. Nenhuma mensagem de acompanhamento foi enviada; a meta não foi marcada como concluída."
+  },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "O assistente diz que a meta foi atingida, mas isso não foi verificado. Nenhuma resposta de acompanhamento foi enviada. Confira o chat e continue se ainda houver trabalho."
   },
