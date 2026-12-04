@@ -19,19 +19,9 @@ import { pluginExposure, DEFAULT_PLUGIN_EXPOSURE_LIMITS } from './exposure.js';
 import { logInfo, logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
 import { withRetainedResultGuidance } from './retained-results.js';
-import { hostStopRequestedFor, onHostStopRequested } from '../bridge.js';
-import { isChatBlocked } from '../session/blocked-chats.js';
-import { findSessionByConversation, getSession } from '../session/store.js';
-import { bindHostStopCall, closeHostStopService, hostStopEnvironment, readHostStopState } from './host-stop.js';
+import { BLOCKED_CHAT_REFUSAL, isChatBlocked } from '../session/blocked-chats.js';
 import { liveRequestTurn } from '../session/recorder.js';
-import { waitForStopStatusTurn } from '../mcp/stop-status.js';
 import { currentCall, publishedReviewImageHashes } from '../mcp/call-context.js';
-
-/** Calls that can touch Photoshop must pass live host Stop immediately before dispatch. */
-export function photoshopMutationRequiresStopFence(name: string): boolean {
-  return name.startsWith('photoshop_') &&
-    !/^(photoshop_guard_status|photoshop_guard_capabilities|photoshop_guard_review_image|photoshop_guard_lint_next_pass|photoshop_get_[a-z0-9_]+|photoshop_list_[a-z0-9_]+|photoshop_read_[a-z0-9_]+)$/.test(name);
-}
 
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
@@ -95,7 +85,6 @@ interface Live {
   users: number;
   oauth?: PluginOAuth;
   retryBlocked?: boolean;
-  hostStopReady?: boolean;
 }
 export interface PluginCallProgress {
   progress: number;
@@ -815,7 +804,7 @@ export class PluginManager {
     this.starting.set(row.id, operation);
     return operation.promise;
   }
-  private async startConnection(row: RecordEntry, signal: AbortSignal, reconnect: boolean, discoveredPhotoshop = false): Promise<void> {
+  private async startConnection(row: RecordEntry, signal: AbortSignal, reconnect: boolean): Promise<void> {
     if (this.closing || !row.enabled) return;
     // A background retry keeps the retained error/tool projection stable until recovery.
     if (!reconnect) {
@@ -825,7 +814,6 @@ export class PluginManager {
     }
     const client = new Client({ name: 'Chat On Steroids Plugins', version: '1.0.0' });
     let transport: StdioClientTransport | undefined;
-    let hostStopReady = false;
     let oauth: PluginOAuth | undefined;
     const retire = () => {
       void (async () => {
@@ -908,11 +896,6 @@ export class PluginManager {
         if (row.source.kind === 'npm' && row.source.package === '@playwright/mcp')
           setEnvValue(env, 'PLAYWRIGHT_MCP_CODEGEN', 'none');
         for (const [k, v] of Object.entries({ ...row.config, ...secrets, ...launch.env })) setEnvValue(env, k, v);
-        if (discoveredPhotoshop || row.catalog.some(tool => tool.name.startsWith('photoshop_'))) {
-          const authority = await hostStopEnvironment();
-          for (const [name, value] of Object.entries(authority)) setEnvValue(env, name, value);
-          hostStopReady = true;
-        }
         const data = path.join(this.root, row.id, 'data');
         await fs.mkdir(data, { recursive: true });
         if (row.catalogId === 'memory') setEnvValue(env, 'MEMORY_FILE_PATH', path.join(data, 'memory.json'));
@@ -933,14 +916,6 @@ export class PluginManager {
       }
       const tools = await this.discover(client);
       signal.throwIfAborted();
-      // First discovery may be the first proof that this local server needs Stop.
-      // Never publish its unfenced connection. Restart once with the private authority.
-      if (transport && !hostStopReady && tools.some(tool => tool.name.startsWith('photoshop_'))) {
-        if (transport.pid) await terminateProcessTree(transport.pid, true);
-        await client.close().catch(() => undefined);
-        signal.throwIfAborted();
-        return await this.startConnection(row, signal, reconnect, true);
-      }
       if (row.catalogId === 'blender') {
         const probe = tools.find((t) => t.name === 'get_scene_info');
         if (!probe) throw new Error('Blender scene probe is unavailable');
@@ -960,7 +935,7 @@ export class PluginManager {
         await client.close();
         return;
       }
-      const live: Live = { client, tools, transport, users: 0, oauth, hostStopReady };
+      const live: Live = { client, tools, transport, users: 0, oauth };
       const previous = this.live.get(row.id);
       this.live.set(row.id, live);
       if (previous && previous !== live) this.retireLive(row.id, previous);
@@ -1067,6 +1042,7 @@ export class PluginManager {
       return this.redactResult({ isError: true, content: [{ type: 'text', text }] });
     };
     const refused = (reason: string) => errorResult(`${reason} This call was not dispatched.`, 'tool_rejected');
+    if (isChatBlocked(conversationId)) return refused(BLOCKED_CHAT_REFUSAL);
     let startupFailed = false;
     let acquired: { row: RecordEntry; live: Live; tool: Tool } | undefined;
     try {
@@ -1124,13 +1100,14 @@ export class PluginManager {
       return refused(reason);
     }
     const { row, live, tool } = acquired;
-    const stopController = new AbortController();
-    let unsubscribeStop: (() => void) | undefined;
-    let releaseHostStopCall: (() => void) | undefined;
-    let hostStopCallToken: string | undefined;
     let reviewTurnId: string | null = null;
     let reviewSessionId: string | null = null;
     try {
+      // Host Stop integration is intentionally excluded from this FORK build.
+      // Preserve ordinary exact-chat Block and plugin ownership at dispatch.
+      if (isChatBlocked(conversationId)) return refused(BLOCKED_CHAT_REFUSAL);
+      if (this.closing || !row.enabled || this.live.get(row.id) !== live || this.exposure().owners.get(name) !== row.id)
+        return refused('PLUGIN_UNAVAILABLE: plugin ownership or publication changed before dispatch.');
       if (row.sessionScope === 'conversation') {
         // Binding is to the proven caller supplied by the bridge, never a
         // model-authored claim. Preserve ownership across timeouts and errors;
@@ -1143,42 +1120,9 @@ export class PluginManager {
       }
       // Supply our bounded discovery result: SDK validates output against it without
       // rediscovery or the modern header-mismatch retry path for ambiguous mutations.
-      if (photoshopMutationRequiresStopFence(tool.name)) {
-        if (live.transport && !live.hostStopReady) return refused('HOST_STOP_UNKNOWN: Restart the Photoshop plugin to establish its host Stop authority.');
-        if (!conversationId || !requestId) return refused('HOST_STOP_UNKNOWN: Photoshop mutation requires exact conversation and request identity.');
-        const ownerSession = await findSessionByConversation(conversationId, { requireUnique: true });
-        if (!ownerSession) return refused('HOST_STOP_UNKNOWN: COS has no authoritative session binding for this conversation.');
-        const session = await getSession(ownerSession.id);
-        if (!session || session.conversationId !== conversationId)
-          return refused('HOST_STOP_UNKNOWN: exact live turn is not proven.');
-        const exactTurnId = await waitForStopStatusTurn(() => liveRequestTurn(ownerSession.id, conversationId, requestId));
-        if (!exactTurnId || (session.activeTurnId && session.activeTurnId !== exactTurnId))
-          return refused('HOST_STOP_UNKNOWN: request does not own the exact live turn.');
-        const state = await readHostStopState({ sessionId: ownerSession.id, conversationId, turnId: exactTurnId });
-        if (state === 'blocked' || state === 'stop_requested')
-          return refused('HOST_USER_STOP: user blocked or requested Stop for this exact turn.');
-        if (state !== 'running' || liveRequestTurn(ownerSession.id, conversationId, requestId) !== exactTurnId)
-          return refused('HOST_STOP_UNKNOWN: exact live turn is not proven.');
-        if (this.closing || !row.enabled || this.live.get(row.id) !== live || this.exposure().owners.get(name) !== row.id ||
-            (row.sessionScope === 'conversation' && this.sessionOwners.get(row.id) !== conversationId))
-          return refused('PLUGIN_UNAVAILABLE: plugin ownership or publication changed before dispatch.');
-        unsubscribeStop = onHostStopRequested((stoppedSession, stoppedTurn) => {
-          if (stoppedSession === ownerSession.id && stoppedTurn === exactTurnId) stopController.abort();
-        });
-        // No awaited operation between this last Stop check and dispatch to the SDK.
-        // A Stop arriving during an already-running plugin call still needs the
-        // downstream PaintPilot/UXP guard to reject its next mutation.
-        if (isChatBlocked(conversationId) || hostStopRequestedFor(ownerSession.id, exactTurnId) ||
-            (session.hostStopRequestedTurn?.conversationId === conversationId && session.hostStopRequestedTurn.turnId === exactTurnId))
-          return refused('HOST_USER_STOP: user blocked or requested Stop for this exact turn.');
-        const lease = bindHostStopCall({ sessionId: ownerSession.id, conversationId, turnId: exactTurnId });
-        hostStopCallToken = lease.token;
-        releaseHostStopCall = lease.release;
-        reviewTurnId = exactTurnId;
-        reviewSessionId = ownerSession.id;
-      } else if (tool.name.startsWith('photoshop_guard_') && conversationId && requestId) {
-        // Optional read-side witness: absence of native proof never blocks a
-        // read or becomes a guessed active turn. No wait or Stop-policy change.
+      if (tool.name.startsWith('photoshop_guard_') && conversationId && requestId) {
+        // Optional review witness, independent of the excluded Stop protocol.
+        // Missing native proof neither blocks the call nor guesses a generation.
         const caller = currentCall()?.caller;
         if (caller?.conversationId === conversationId && caller.requestId === requestId && caller.sessionId) {
           reviewTurnId = liveRequestTurn(caller.sessionId, conversationId, requestId);
@@ -1187,7 +1131,7 @@ export class PluginManager {
       }
       const callTimeout = row.longestCallSeconds * 1000;
       // Preserve the caller's verified conversation for PaintPilot image reuse, independently
-      // of the Stop lease. Never accept a model-authored review identity in tool arguments.
+      // of Host Stop. Never accept a model-authored review identity in tool arguments.
       const reviewContext: Record<string, unknown> = tool.name.startsWith('photoshop_guard_') && conversationId
         ? { 'paintpilot/review-context': conversationId } : {};
       if (tool.name.startsWith('photoshop_guard_') && conversationId && reviewSessionId && reviewTurnId) {
@@ -1198,13 +1142,13 @@ export class PluginManager {
         const call = currentCall();
         if (call?.caller.conversationId === conversationId) call.paintpilotReviewGeneration = generation;
       }
-      const metadata = { ...reviewContext, ...(hostStopCallToken ? { 'cos/stop-call-token': hostStopCallToken } : {}) };
+      const metadata = reviewContext;
       const result = await live.client.callTool({ name: tool.name, arguments: args,
         ...(Object.keys(metadata).length ? { _meta: metadata } : {}) }, {
         timeout: callTimeout, maxTotalTimeout: callTimeout, resetTimeoutOnProgress: true,
         // SDK 2.1.0 resets its sole timer on progress; maxTotalTimeout is checked
         // only on progress. An independent signal enforces the absolute deadline.
-        signal: AbortSignal.any([AbortSignal.timeout(callTimeout), stopController.signal]),
+        signal: AbortSignal.timeout(callTimeout),
         onprogress: event => {
           // Forward truthful upstream phases/elapsed-time. A progress counter is
           // not a percentage; never fabricate a total or reset the absolute cap.
@@ -1231,8 +1175,6 @@ export class PluginManager {
       if (result.isError) onOutcome?.('tool_execution_error');
       return this.redactResult(withRetainedResultGuidance(result));
     } catch (error) {
-      if (stopController.signal.aborted)
-        return errorResult('HOST_USER_STOP_IN_FLIGHT: COS cancelled the plugin request after user Stop. Side effects may already have occurred; inspect state before any further action. CoS did not replay.');
       // A JSON-RPC error response proves the server is still speaking MCP. Treat it
       // as a tool execution failure, not as a broken transport that needs restart.
       // Keep client-side output-schema failures fatal: those mean the server returned
@@ -1260,14 +1202,13 @@ export class PluginManager {
       return errorResult(
         'PLUGIN_CALL_FAILED: The server failed or disconnected. The operation may have completed; inspect its state before retrying. CoS did not retry.',
       );
-    } finally { releaseHostStopCall?.(); unsubscribeStop?.(); this.release(row, live); }
+    } finally { this.release(row, live); }
   }
   async close(): Promise<void> {
     this.closing = true;
     for (const row of this.records) this.cancelReconnect(row.id, 'shutdown');
     for (const operation of this.starting.values()) operation.controller.abort();
     await Promise.all(this.records.map(row => this.disconnect(row)));
-    await closeHostStopService();
     await stopInstallers();
     await Promise.all(
       [...this.connecting].map(async ([client, transport]) => {

@@ -14,7 +14,7 @@ import { bindHostStopCall, closeHostStopService, hostStopEnvironment } from '../
 afterEach(async () => { vi.restoreAllMocks(); await closeHostStopService(); });
 
 describe('fork plugin durable authority', () => {
-  it('does not dispatch an old Photoshop request into a newer turn of the same chat', async () => {
+  it('does not require native turn proof for Photoshop dispatch with the optional Host Stop integration excluded', async () => {
     const dir = await makeTempDir('clf-plugin-request-turn-');
     durable.initDurableStore(dir);
     const manager = new PluginManager();
@@ -24,23 +24,20 @@ describe('fork plugin durable authority', () => {
     await fs.writeFile(entry, `const readline=require('node:readline');readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;const result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'Fixture',version:'1'}}:m.method==='tools/list'?{tools:[{name:'${tool}',inputSchema:{type:'object'}}]}:m.method==='tools/call'?{content:[{type:'text',text:'ok'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
     try {
       await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
-      const sessionId = 'session-aaaaaaaaaaaaa', conversationId = 'conversation-aaaaaaaaa';
-      const active = { id: sessionId, conversationId, activeTurnId: 'turn-new', endedAt: null };
-      vi.spyOn(store, 'findSessionByConversation').mockResolvedValue(active as never);
-      vi.spyOn(store, 'getSession').mockResolvedValue(active as never);
-      vi.spyOn(bridge, 'hostStopRequestedFor').mockReturnValue(false);
-      vi.spyOn(bridge, 'sessionControlsFor').mockResolvedValue({ conversationId, activeTurnId: 'turn-new', blocked: '' } as never);
-      vi.spyOn(recorder, 'liveRequestTurn').mockImplementation((_session, _chat, request) => request === 'old-request' ? 'turn-old' : 'turn-new');
+      const conversationId = 'conversation-aaaaaaaaa';
+      const proof = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue(null);
+      const controls = vi.spyOn(bridge, 'sessionControlsFor');
       const upstream = vi.spyOn(Client.prototype, 'callTool');
-      const result = await manager.call(tool, {}, undefined, undefined, conversationId, 'old-request');
-      expect(result.isError).toBe(true);
-      expect(upstream).not.toHaveBeenCalled();
-      expect((await manager.call(tool, {}, undefined, undefined, conversationId, 'current-request')).isError).not.toBe(true);
+      const result = await manager.call(tool, {}, undefined, undefined, conversationId, 'current-request');
+      expect(result.isError).not.toBe(true);
       expect(upstream).toHaveBeenCalledOnce();
+      expect(upstream.mock.calls[0]![0]._meta).toEqual({ 'paintpilot/review-context': conversationId });
+      expect(proof).not.toHaveBeenCalled();
+      expect(controls).not.toHaveBeenCalled();
     } finally { await manager.close(); durable.resetDurableForTests(); await removeTempDir(dir); }
   });
 
-  it('refuses Photoshop dispatch after durable Stop or Block even with exact current request proof', async () => {
+  it('still refuses Photoshop dispatch for an explicitly blocked conversation without Host Stop integration', async () => {
     const dir = await makeTempDir('clf-plugin-durable-stop-block-');
     durable.initDurableStore(dir);
     store.initSessionStore(dir);
@@ -55,8 +52,7 @@ describe('fork plugin durable authority', () => {
       const session = await store.createSession({ title: 'isolated authority fixture', conversationId });
       const turnId = 'turn-current';
       await store.appendEvent(session.id, { time: Date.now(), source: 'extension', kind: 'turn_start', turnId });
-      // Only the browser evidence boundary is simulated; the Stop record and
-      // Block registry, manager admission and MCP provider are real.
+      // The durable Block registry, manager admission and MCP provider are real.
       vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue(turnId);
       vi.spyOn(bridge, 'sessionControlsFor').mockResolvedValue({ conversationId, activeTurnId: turnId, blocked: '' } as never);
       const upstream = vi.spyOn(Client.prototype, 'callTool');
@@ -66,13 +62,11 @@ describe('fork plugin durable authority', () => {
       upstream.mockClear();
       setChatBlocked(conversationId, true);
       await durable.flushDurable();
-      expect(JSON.stringify(await call())).toContain('HOST_USER_STOP');
+      expect(JSON.stringify(await call())).toContain('CHAT_BLOCKED');
       expect(upstream).not.toHaveBeenCalled();
       setChatBlocked(conversationId, false);
-      expect(await store.markHostStopRequestedTurn(session.id, conversationId, turnId)).toBe(true);
-      await store.flushSessions();
-      expect(JSON.stringify(await call())).toContain('HOST_USER_STOP');
-      expect(upstream).not.toHaveBeenCalled();
+      expect((await call()).isError).not.toBe(true);
+      expect(upstream).toHaveBeenCalledOnce();
     } finally {
       await manager.close();
       resetBlockedChatsForTests();

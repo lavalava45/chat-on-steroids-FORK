@@ -25,10 +25,8 @@ import { PluginOAuth, PluginNeedsAuth } from '../src/main/plugins/oauth.js';
 import * as pluginInstaller from '../src/main/plugins/installer.js';
 import * as exposureModule from '../src/main/plugins/exposure.js';
 import * as durableModule from '../src/main/durable.js';
-import * as bridgeStop from '../src/main/bridge.js';
 import * as sessionStore from '../src/main/session/store.js';
 import * as recorder from '../src/main/session/recorder.js';
-import { photoshopMutationRequiresStopFence } from '../src/main/plugins/manager.js';
 import { emptyEvidence, runInCallContext } from '../src/main/mcp/call-context.js';
 
 const fixture = `const readline=require('node:readline');
@@ -159,24 +157,25 @@ describe('external plugin authority', () => {
     expect(params._meta).toEqual(expected);
   });
 
-  it('preserves both PaintPilot review context and host Stop token on an admitted Guard mutation', async () => {
-    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', 'photoshop_guard_cycle_auto').replace('process.env.TEST_SECRET||m.params.arguments.value','String(Boolean(process.env.COS_HOST_STOP_ENDPOINT && process.env.COS_HOST_STOP_KEY))'));
+  it('dispatches Guard mutations without Host Stop environment or token and retains exact review provenance', async () => {
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', 'photoshop_guard_cycle_auto').replace('process.env.TEST_SECRET||m.params.arguments.value',"String(['COS_HOST_STOP_ENDPOINT','COS_HOST_STOP_KEY','PHOTOSHOP_COS_HOST_STOP_REQUIRED'].some(k=>process.env[k]!==undefined))"));
     await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
-    vi.spyOn(sessionStore, 'findSessionByConversation').mockResolvedValue({ id: 'session-1' } as never);
-    vi.spyOn(sessionStore, 'getSession').mockResolvedValue({
-      id: 'session-1', conversationId: 'chat-a', activeTurnId: 'turn-1'
-    } as never);
-    vi.spyOn(bridgeStop, 'hostStopRequestedFor').mockReturnValue(false);
-    vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
-    vi.spyOn(bridgeStop, 'sessionControlsFor').mockResolvedValue({ conversationId: 'chat-a', activeTurnId: 'turn-1', blocked: '' } as never);
+    const witness = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
     const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const result = await manager.call('photoshop_guard_cycle_auto', { value: 'safe' }, undefined, undefined, 'chat-a', 'request-1');
+    const call = () => runInCallContext({
+      startedAt: Date.now(), transportKey: null, agent: null, outcome: null, evidence: emptyEvidence(),
+      caller: { transportKey: null, conversationId: 'chat-a', requestId: 'request-1', sessionId: 'session-1' },
+    }, () => manager.call('photoshop_guard_cycle_auto', { value: 'safe' }, undefined, undefined, 'chat-a', 'request-1'));
+    const result = await call();
     expect(result.isError).toBe(false);
-    expect(result.content[0]).toMatchObject({ type: 'text', text: 'true' });
+    expect(result.content[0]).toMatchObject({ type: 'text', text: 'false' });
     const meta = upstream.mock.calls.at(-1)![0]._meta;
     expect(meta?.['paintpilot/review-context']).toBe('chat-a');
     expect(meta?.['paintpilot/review-generation']).toMatch(/^[a-f0-9]{64}$/);
-    expect(meta?.['cos/stop-call-token']).toMatch(/^[a-f0-9]{64}$/);
+    expect(meta?.['cos/stop-call-token']).toBeUndefined();
+    witness.mockReturnValue(null);
+    expect((await call()).isError).toBe(false);
+    expect(upstream.mock.calls.at(-1)![0]._meta).toEqual({ 'paintpilot/review-context': 'chat-a' });
   });
 
   it('never inherits a review generation after loss of exact native turn proof or session rebinding', async () => {
@@ -204,29 +203,17 @@ describe('external plugin authority', () => {
     expect((await call('session-2', 'request-5'))?.['paintpilot/review-generation']).not.toBe(next?.['paintpilot/review-generation']);
   });
 
-  it('fences Photoshop writes but keeps Guard inspection tools callable', () => {
-    expect(photoshopMutationRequiresStopFence('photoshop_guard_cycle_auto')).toBe(true);
-    expect(photoshopMutationRequiresStopFence('photoshop_apply_local_deformation')).toBe(true);
-    expect(photoshopMutationRequiresStopFence('photoshop_guard_status')).toBe(false);
-    expect(photoshopMutationRequiresStopFence('photoshop_guard_review_image')).toBe(false);
-    expect(photoshopMutationRequiresStopFence('other_plugin_mutate')).toBe(false);
-  });
-
-  it('rejects a Photoshop mutation for the exact caller Stop before invoking the provider', async () => {
+  it('does not require the optional Photoshop Host Stop proof for ordinary plugin dispatch', async () => {
     await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', 'photoshop_apply_local_deformation'));
     await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
-    vi.spyOn(sessionStore, 'findSessionByConversation').mockResolvedValue({ id: 'session-1' } as never);
-    vi.spyOn(sessionStore, 'getSession').mockResolvedValue({
-      id: 'session-1', conversationId: 'conversation-1', activeTurnId: 'turn-1'
-    } as never);
-    vi.spyOn(bridgeStop, 'hostStopRequestedFor').mockImplementation((sessionId, turnId) =>
-      sessionId === 'session-1' && turnId === 'turn-1');
-    vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
+    const proof = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue(null);
     const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const refused = await manager.call('photoshop_apply_local_deformation', { value: 'unsafe' },
+    const result = await manager.call('photoshop_apply_local_deformation', { value: 'fixture' },
       undefined, undefined, 'conversation-1', 'request-1');
-    expect(JSON.stringify(refused)).toContain('HOST_USER_STOP');
-    expect(upstream).not.toHaveBeenCalled();
+    expect(result.isError).toBe(false);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(upstream.mock.calls[0]![0]._meta).toBeUndefined();
+    expect(proof).not.toHaveBeenCalled();
   });
   it.each(['read', 'exec_command', 'write_stdin', 'agents'] as const)('names the Core connector for %s without dispatching or implying a disabled permission', async (name) => {
     const upstream = vi.spyOn(Client.prototype, 'callTool');
