@@ -192,6 +192,8 @@ interface Harness {
   runtimeMessage(message: Record<string, any>): Promise<unknown>;
   /** Browser-extension listeners still owned by live recorder instances in this document. */
   listenerCounts(): { runtime: number; storage: number };
+  /** Delivers Chrome's actual storage.onChanged listener notification to this document. */
+  storageChange(changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName?: string): void;
   /** Invoke document capture listeners with native trust; jsdom only dispatches synthetic clicks. */
   trustedClick(target: Element): void;
   /** Moves the clock the script reads. Nothing else advances it between ticks. */
@@ -422,6 +424,15 @@ async function harness(
         if (async !== true && !answered) resolve(undefined);
       }),
     listenerCounts: () => ({ runtime: runtimeListeners.size, storage: storageListeners.size }),
+    storageChange: (changes, areaName = 'local') => {
+      if (areaName === 'local' && pluginSettings) {
+        for (const [key, change] of Object.entries(changes)) {
+          if (typeof change.newValue === 'boolean') pluginSettings.set(key, change.newValue);
+          else if (change.newValue === undefined) pluginSettings.delete(key);
+        }
+      }
+      for (const listener of storageListeners) listener(changes, areaName);
+    },
     trustedClick: target => {
       const click = new window.MouseEvent('click', { bubbles: true });
       const event = new Proxy(click, { get: (value, key) => key === 'isTrusted' ? true : key === 'target' ? target :
@@ -591,6 +602,95 @@ describe('fork Manual Plugins editor ownership', () => {
     editor().textContent = 'Fresh manual draft'; input(); await settle();
     expect(chip()?.getAttribute('app-mention-path')).toBe(PATH);
     expect(editor().querySelectorAll('[app-mention-path]')).toHaveLength(1);
+  });
+  it.each(['off-on', 'remove-on'] as const)('invalidates a held manual callback through storage.onChanged (%s)', async kind => {
+    const key = 'cosManualPlugins:' + CHAT;
+    const settings = new Map([[key, true]]);
+    live = await harness(undefined, { status, activity }, undefined, false, false, settings);
+    await enable();
+    nativeInput();
+    const timers = holdZeroTimers();
+    const box = editor();
+    box.textContent = 'Unchanged manual draft';
+    const revision = dom().editorMutation().revision;
+    input();
+    expect(timers.callbacks).toHaveLength(1);
+    live.storageChange({ [key]: { oldValue: true, ...(kind === 'off-on' ? { newValue: false } : {}) } });
+    expect(plugin().getAttribute('aria-pressed')).toBe('false');
+    live.storageChange({ [key]: { oldValue: kind === 'off-on' ? false : undefined, newValue: true } });
+    expect(plugin().getAttribute('aria-pressed')).toBe('true');
+    expect(editor()).toBe(box);
+    expect(editor().textContent).toBe('Unchanged manual draft');
+    expect(dom().editorMutation().revision).toBe(revision);
+    const sends = watchSend(live.document);
+    timers.restore(); timers.drain(); await settle();
+    expect(chip()).toBeNull();
+    expect(editor().textContent).toBe('Unchanged manual draft');
+    expect(sends()).toBe(0);
+    // A new edit under the new opt-in lifetime may prepare exactly one chip.
+    box.textContent = 'Fresh edit'; input(); await settle();
+    expect(chip()?.getAttribute('app-mention-path')).toBe(PATH);
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+    expect(sends()).toBe(0);
+    live.document.querySelector<HTMLButtonElement>('[data-testid="send-button"]')!.click();
+    expect(sends()).toBe(1);
+  });
+  it('keeps a fresh manual ticket through irrelevant storage events and same-state echoes', async () => {
+    const key = 'cosManualPlugins:' + CHAT;
+    live = await harness(undefined, { status, activity }, undefined, false, false, new Map([[key, true]]));
+    await enable();
+    nativeInput();
+    const timers = holdZeroTimers();
+    editor().textContent = 'Fresh manual edit'; input();
+    expect(timers.callbacks).toHaveLength(1);
+    live.storageChange({ [key]: { oldValue: true, newValue: false } }, 'sync');
+    live.storageChange({ ['cosManualPlugins:' + OTHER]: { newValue: false } });
+    live.storageChange({ [key]: { oldValue: false, newValue: true } });
+    expect(plugin().getAttribute('aria-pressed')).toBe('true');
+    timers.restore(); timers.drain(); await settle();
+    expect(chip()?.getAttribute('app-mention-path')).toBe(PATH);
+    expect(editor().querySelectorAll('[app-mention-path]')).toHaveLength(1);
+  });
+  it('does not let an older storage read override a later remote opt-out while loading', async () => {
+    const key = 'cosManualPlugins:' + OTHER;
+    live = await harness(undefined, { status, activity }, undefined, false, false, new Map([[key, true]]));
+    await enable();
+    const storage = (live.window as any).chrome.storage.local;
+    const original = storage.get;
+    let release!: (rows: Record<string, boolean>) => void;
+    storage.get = (keys: string | string[]) => keys === key
+      ? new Promise(resolve => { release = resolve; }) : original(keys);
+    live.dom.reconfigure({ url: 'https://chatgpt.com/c/' + OTHER });
+    live.hook.observe(); live.hook.injectControl(); await settle();
+    expect(release).toBeTypeOf('function');
+    live.storageChange({ [key]: { oldValue: true, newValue: false } });
+    release({ [key]: true }); await settle();
+    expect(plugin().getAttribute('aria-pressed')).toBe('false');
+    expect(plugin().disabled).toBe(false);
+    editor().textContent = 'Manual edit after opt-out'; input(); await settle();
+    expect(chip()).toBeNull();
+  });
+  it('rejects a delayed settings read from an earlier A visit after A to B to A', async () => {
+    const key = 'cosManualPlugins:' + CHAT;
+    live = await harness(undefined, { status, activity }, undefined, false, false, new Map([[key, true]]));
+    await enable();
+    const storage = (live.window as any).chrome.storage.local;
+    const original = storage.get;
+    const reads: Array<(rows: Record<string, boolean>) => void> = [];
+    storage.get = (keys: string | string[]) => keys === key
+      ? new Promise(resolve => { reads.push(resolve); }) : original(keys);
+    const visit = async (id: string) => {
+      live!.dom.reconfigure({ url: 'https://chatgpt.com/c/' + id });
+      live!.hook.observe(); live!.hook.injectControl(); await settle();
+    };
+    await visit(OTHER); await visit(CHAT);
+    await visit(OTHER); await visit(CHAT);
+    expect(reads).toHaveLength(2);
+    reads[1]!({ [key]: false }); await settle();
+    reads[0]!({ [key]: true }); await settle();
+    expect(plugin().getAttribute('aria-pressed')).toBe('false');
+    editor().textContent = 'Manual edit in current A visit'; input(); await settle();
+    expect(chip()).toBeNull();
   });
   it('does not decorate a queue-owned draft while its admission receipt is pending', async () => {
     let accept!: (value: unknown) => void;

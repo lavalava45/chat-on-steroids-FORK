@@ -8798,6 +8798,12 @@
   let manualPluginsDraft = null;
   let manualPluginsAttempted = false;
   let manualPluginsInput = null;
+  let manualPluginsLoad = null;
+  function resetManualPluginsDraft() {
+    manualPluginsDraft = null;
+    manualPluginsAttempted = false;
+    manualPluginsInput = null;
+  }
   function manualPluginsCurrentChat() {
     const where = composerChat();
     return where.state === 'chat' && !agent && bootstrap !== 'worker' ? where.id : '';
@@ -8808,30 +8814,35 @@
     manualPluginsChat = id;
     manualPluginsEnabled = false;
     manualPluginsReady = !id;
-    manualPluginsDraft = null;
-    manualPluginsAttempted = false;
-    manualPluginsInput = null;
+    resetManualPluginsDraft();
+    manualPluginsLoad = null;
     if (!id) return;
     if (!globalThis.chrome?.storage?.local?.get) {
       manualPluginsReady = true;
       return;
     }
+    // A settings read belongs to one visit, not merely the chat ID. A newer
+    // storage event also supersedes that read even before initial readiness.
+    const load = {};
+    manualPluginsLoad = load;
     void chrome.storage.local.get(MANUAL_PLUGINS_KEY + id).then(rows => {
-      if (!alive || manualPluginsChat !== id) return;
+      if (!alive || manualPluginsChat !== id || manualPluginsLoad !== load) return;
+      manualPluginsLoad = null;
       manualPluginsEnabled = rows?.[MANUAL_PLUGINS_KEY + id] === true;
       manualPluginsReady = true;
       renderManualPlugins();
     }).catch(() => {
-      if (manualPluginsChat === id) { manualPluginsReady = true; renderManualPlugins(); }
+      if (!alive || manualPluginsChat !== id || manualPluginsLoad !== load) return;
+      manualPluginsLoad = null;
+      manualPluginsReady = true;
+      renderManualPlugins();
     });
   }
   function writeManualPlugins(enabled) {
     const id = manualPluginsChat;
     if (!id || !manualPluginsReady) return;
     manualPluginsEnabled = enabled;
-    manualPluginsDraft = null;
-    manualPluginsAttempted = false;
-    manualPluginsInput = null;
+    resetManualPluginsDraft();
     if (globalThis.chrome?.storage?.local?.set) {
       void chrome.storage.local.set({ [MANUAL_PLUGINS_KEY + id]: enabled }).catch(() => undefined);
     }
@@ -8881,9 +8892,7 @@
     const box = CLF_DOM.composer();
     if (!box?.isConnected || manualPluginsCurrentChat() !== manualPluginsChat) return;
     if (!(box.textContent || '').trim() && !box.querySelector('[app-mention-path], [data-prompt-link-href^="app://"]')) {
-      manualPluginsDraft = null;
-      manualPluginsAttempted = false;
-      manualPluginsInput = null;
+      resetManualPluginsDraft();
     }
   }
   listen(document, 'input', event => {
@@ -14012,12 +14021,14 @@
       if (!alive) return;
       if (areaName !== 'local' || !changes) return;
       const manualKey = MANUAL_PLUGINS_KEY + manualPluginsChat;
-      if (manualPluginsChat && changes[manualKey] && manualPluginsReady) {
+      if (manualPluginsChat && changes[manualKey]) {
         const enabled = changes[manualKey].newValue === true;
-        if (manualPluginsEnabled !== enabled) {
+        const changed = manualPluginsEnabled !== enabled || !manualPluginsReady;
+        manualPluginsLoad = null;
+        manualPluginsReady = true;
+        if (changed) {
           manualPluginsEnabled = enabled;
-          manualPluginsDraft = null;
-          manualPluginsAttempted = false;
+          resetManualPluginsDraft();
           renderManualPlugins();
         }
       }
