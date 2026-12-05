@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { createSession, flushSessions, initSessionStore, readSessionPlan, rebindSession, resetSessionStoreForTests, sessionsRoot, updateSessionPlan } from '../src/main/session/store.js';
 import { agentPlanUpdateSchema, MAX_AGENT_PLAN_BYTES } from '../src/shared/agent-plan.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
-import { prepareHandoff, resumeBootstrapMatches, resumeBootstrapText } from '../src/main/session/handoff.js';
+import { HandoffBudgetError, prepareHandoff, resumeBootstrapMatches, resumeBootstrapText } from '../src/main/session/handoff.js';
 import { MAX_CHATGPT_MESSAGE_CHARS } from '../src/shared/user-prompt.js';
 import { flushDurable, initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { attachRequestPlan, reconcileRequestPlans, resetRequestPlansForTests, updateRequestPlan } from '../src/main/session/request-plans.js';
@@ -34,7 +34,7 @@ it('carries the saved plan in the durable handoff without requesting a removed t
   expect((await prepareHandoff({ sessionId: session.id, text })).text).toBe(text.trim());
 });
 
-it('keeps the full plan and both brief ends within the replacement message budget', async () => {
+it('refuses an oversized brief and preserves the full plan and every brief character when it fits', async () => {
   const session = await createSession({ conversationId: 'plan-budget' });
   const saved = agentPlanUpdateSchema.parse({
     explanation: 'Keep all verification obligations. '.repeat(25),
@@ -47,13 +47,18 @@ it('keeps the full plan and both brief ends within the replacement message budge
   await updateSessionPlan(session.id, 'plan-budget', saved, 100);
   const start = 'TASK: preserve the original objective.\n';
   const end = '\nNEXT: finish the pending checks.\nDO NOT: repeat successful commands.';
-  const handoff = await prepareHandoff({ sessionId: session.id,
-    text: start + 'operational details '.repeat(8_000) + end });
+  const before = await fs.readdir(path.join(sessionsRoot(), session.id));
+  await expect(prepareHandoff({ sessionId: session.id,
+    text: start + 'operational details '.repeat(8_000) + end })).rejects.toBeInstanceOf(HandoffBudgetError);
+  expect(await fs.readdir(path.join(sessionsRoot(), session.id))).toEqual(before);
+  const complete = start + 'operational details '.repeat(4_000) + '\nUSER CORRECTION: keep the middle.\n' + end;
+  const handoff = await prepareHandoff({ sessionId: session.id, text: complete });
   const bootstrap = resumeBootstrapText(handoff.text);
   expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
   expect(bootstrap).toContain(start);
   expect(bootstrap).toContain(end);
-  expect(bootstrap).toContain('left out');
+  expect(handoff.text.startsWith(complete)).toBe(true);
+  expect(bootstrap).toContain(complete);
   expect(bootstrap).toContain(saved.explanation);
   for (const step of saved.plan) {
     expect(bootstrap).toContain(step.step);

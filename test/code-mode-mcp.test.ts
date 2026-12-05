@@ -511,17 +511,29 @@ it('keeps simultaneous chats separate and delivers queued input once outside scr
 
 it('uses existing process custody for nested exec and write_stdin across a conversation rebind', async () => {
   const a = await identity(), stranger = await identity();
-  await fs.writeFile(path.join(directory, 'owned.cjs'), 'process.stdin.once("data",()=>{console.log("OWNED_RESULT");process.exit(0)});');
+  await fs.writeFile(path.join(directory, 'owned.cjs'), 'process.stdin.once("data",data=>{console.log(data.toString().trim()==="owner"?"OWNED_RESULT":"WRONG_INPUT");process.exit(0)});console.log("OWNER_READY");');
   const started = await call(a.requestId, 'text(await tools.exec_command({cmd:"node owned.cjs",workdir:"/workspace",tty:true,yield_time_ms:25}));');
   const processId = Number(text(started).match(/Process running with session ID (\d+)/)?.[1]);
   expect(Number.isInteger(processId), text(started)).toBe(true);
+  let output = text(started);
+  const poll = async (owner: string) => text(await call(owner, `text(await tools.write_stdin({session_id:${processId},chars:"",yield_time_ms:1000}));`));
+  for (let i = 0; i < 5 && !output.includes('OWNER_READY'); i++) output += await poll(a.requestId);
+  expect(output).toContain('OWNER_READY');
   const denied = await call(stranger.requestId, `text(await tools.write_stdin({session_id:${processId},chars:"stolen\\r",yield_time_ms:50}));`);
   expect(text(denied)).toContain('EXEC_SESSION_OWNER_MISMATCH');
   const replacement = randomUUID(), requestId = `wfr_${randomUUID().replaceAll('-', '')}`;
   expect(await rebindSession(a.session.id, a.conversationId, replacement)).toBe(true);
   observeRequestCorrelation({ requestId, conversationId: replacement, sessionId: a.session.id, messageId: randomUUID(), tool: 'exec', observedAt: Date.now() });
   const continued = await call(requestId, `text(await tools.write_stdin({session_id:${processId},chars:"owner\\r",yield_time_ms:1000}));`);
-  expect(text(continued)).toContain('OWNED_RESULT');
+  let terminal = text(continued);
+  let last = terminal;
+  for (let i = 0; i < 5 && last.includes('Process running with session ID'); i++) {
+    last = await poll(requestId);
+    terminal += last;
+  }
+  expect(terminal).toContain('OWNED_RESULT');
+  expect(terminal).not.toContain('WRONG_INPUT');
+  expect(JSON.parse(last).structuredContent.exit_code).toBe(0);
 });
 
 it('explains a "not a function" from another connector\'s tool in a Core script (#1287)', async () => {

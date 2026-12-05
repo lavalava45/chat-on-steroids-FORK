@@ -44,7 +44,10 @@ it('keeps endpoints the system reaches directly out of the proxy', () => {
 });
 
 it.skipIf(!builtIn)('routes fetch through the proxy, skips direct endpoints, and goes back to direct', async () => {
-  const target = http.createServer((_req, res) => res.end('reached'));
+  const target = http.createServer((_req, res) => {
+    res.setHeader('content-length', Buffer.byteLength('reached'));
+    res.end('reached');
+  });
   const routed: string[] = [];
   // HTTP proxy clients can either tunnel with CONNECT (Node 24) or send an
   // absolute-form HTTP request (Node 26). Both must reach our local target.
@@ -53,8 +56,9 @@ it.skipIf(!builtIn)('routes fetch through the proxy, skips direct endpoints, and
     const expected = `http://updates.invalid:${(target.address() as AddressInfo).port}/`;
     if (req.url !== expected) { res.writeHead(400).end('unexpected proxy target'); return; }
     routed.push(new URL(req.url).host);
-    const upstream = http.request({ hostname: '127.0.0.1', port: (target.address() as AddressInfo).port, path: '/', method: req.method, agent: false }, response => {
-      res.writeHead(response.statusCode ?? 502);
+    const upstream = http.request({ hostname: '127.0.0.1', port: (target.address() as AddressInfo).port, path: '/', method: req.method }, response => {
+      res.writeHead(response.statusCode ?? 502, { 'content-length': response.headers['content-length']! });
+      response.on('error', error => res.destroy(error));
       response.pipe(res);
     });
     upstream.on('error', () => res.destroy());

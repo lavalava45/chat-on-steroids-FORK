@@ -288,21 +288,34 @@ describe('who may call', () => {
     const sends = vi.spyOn(startInput, 'sendDesktopInput');
     let raw = '';
     let attempted = false;
+    let completeRefusal = false;
     try {
       await new Promise<void>((resolve, reject) => {
         socket.setTimeout(5000, () => socket.destroy(new Error('retiring socket did not close')));
-        socket.on('error', reject);
+        socket.on('error', (error: NodeJS.ErrnoException) => {
+          // Windows may abort the deliberately invalid second write rather
+          // than deliver a FIN. Never excuse loss of the first HTTP response.
+          if (!completeRefusal || !attempted || !['ECONNABORTED', 'ECONNRESET', 'EPIPE'].includes(error.code ?? '')) reject(error);
+        });
         socket.on('connect', () => socket.write(request));
         socket.on('data', chunk => {
           raw += chunk.toString('utf8');
-          if (!attempted && raw.includes('{"error":"actions_disabled"}')) {
+          const boundary = raw.indexOf('\r\n\r\n');
+          if (!attempted && boundary >= 0) {
+            const header = raw.slice(0, boundary);
+            const length = /^content-length: (\d+)\r?$/im.exec(header);
+            const expected = '{"error":"actions_disabled"}';
+            completeRefusal = /^HTTP\/1\.1 403\b/.test(header) && /^connection: close\r?$/im.test(header) &&
+              Number(length?.[1]) === Buffer.byteLength(expected) && raw.slice(boundary + 4) === expected;
+            if (!completeRefusal) return;
             attempted = true;
             gate.actions = true;
             socket.write(request);
           }
         });
-        socket.on('end', resolve);
+        socket.on('close', () => resolve());
       });
+      expect(completeRefusal).toBe(true);
       expect(attempted).toBe(true);
       expect(raw).toContain('HTTP/1.1 403');
       expect(raw).not.toContain('HTTP/1.1 202');
