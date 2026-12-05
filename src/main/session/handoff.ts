@@ -96,18 +96,12 @@ export function resumeBootstrapText(summary: string, token = ''): string {
   );
 }
 
-/** Keep TASK and NEXT / DO NOT when a brief exceeds the replacement message budget. */
-function boundBrief(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const marker = '\n\n[… the middle of this brief was longer than the app carries across and was left out …]\n\n';
-  const room = maxChars - marker.length;
-  const headRoom = Math.floor(room * 0.4);
-  const head = text.slice(0, headRoom);
-  const tail = text.slice(text.length - (room - headRoom));
-  const headBreak = head.lastIndexOf('\n');
-  const tailBreak = tail.indexOf('\n');
-  return (headBreak > headRoom - 400 ? head.slice(0, headBreak) : head) + marker +
-    (tailBreak >= 0 && tailBreak < 400 ? tail.slice(tailBreak + 1) : tail);
+/** A complete handoff cannot fit the replacement message; retrying its bytes cannot fix it. */
+export class HandoffBudgetError extends Error {
+  constructor(chars: number) {
+    super(`The complete handoff including its saved plan, pending requests and resume framing is ${chars} characters, exceeding the ${MAX_CHATGPT_MESSAGE_CHARS}-character replacement message limit. Request a shorter brief.`);
+    this.name = 'HandoffBudgetError';
+  }
 }
 
 /**
@@ -193,7 +187,7 @@ export function newHandoffId(now: Date = new Date()): string {
  * its semantic state is durable; restart recovery repairs the tiny opposite crash window.
  */
 export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handoff> {
-  let text = input.text.trim();
+  const text = input.text.trim();
   if (!text) throw new Error('A handoff cannot be empty');
   const summary = await getSession(input.sessionId);
   if (!summary) throw new Error('That session no longer exists');
@@ -201,8 +195,10 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
   // tool cannot supply it to the replacement model. Budget this same snapshot once.
   const planNotice = handoffPlanNotice(await readSessionPlan(input.sessionId)) +
     handoffUserRequestsNotice(await readSessionUserRequests(input.sessionId));
-  const overhead = resumeBootstrapText('', input.continuationToken).length + planNotice.length;
-  text = boundBrief(text, MAX_CHATGPT_MESSAGE_CHARS - overhead);
+  const chars = resumeBootstrapText(text + planNotice, input.continuationToken).length;
+  // Removing arbitrary middle content can discard user requirements or verification receipts.
+  // Reject before saving any new handoff; existing persisted summaries are unaffected.
+  if (chars > MAX_CHATGPT_MESSAGE_CHARS) throw new HandoffBudgetError(chars);
   // Checked again here, and not only at the bridge route that can word the refusal well,
   // because this is the one function that writes a handoff to disk. A stub that reaches the
   // store is indistinguishable from a real brief for the rest of its life.

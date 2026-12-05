@@ -45,6 +45,8 @@ interface Open {
   frames: Frame[];
   comments: string[];
   closed: Promise<void>;
+  /** A complete HTTP response, rather than a socket reset. */
+  complete: () => boolean;
   close: () => void;
   /** Resolves once `count` event frames have arrived. */
   got: (count: number) => Promise<Frame[]>;
@@ -61,15 +63,20 @@ function open(route: string, headers: Record<string, string> = auth): Promise<Op
       const closed = new Promise<void>((done) => { ended = done; });
       res.on('close', () => ended());
       res.on('end', () => ended());
+      res.on('error', reject);
       const result: Open = {
         status: res.statusCode ?? 0, headers: res.headers, body: null, frames, comments, closed,
+        complete: () => res.complete,
         close: () => req.destroy(),
         got: (count) => vi.waitFor(() => { expect(frames.length).toBeGreaterThanOrEqual(count); return frames; }, { timeout: 5_000 })
       };
       if (res.statusCode !== 200) {
         const chunks: Buffer[] = [];
         res.on('data', (chunk) => chunks.push(chunk));
-        res.on('end', () => { result.body = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'); resolve(result); });
+        res.on('end', () => {
+          try { result.body = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'); resolve(result); }
+          catch (error) { reject(error); }
+        });
         return;
       }
       res.setEncoding('utf8');
@@ -89,7 +96,8 @@ function open(route: string, headers: Record<string, string> = auth): Promise<Op
       });
       resolve(result);
     });
-    req.on('error', (error) => { if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(error); });
+    req.on('error', reject);
+    req.setTimeout(10_000, () => req.destroy(new Error('stream request timed out')));
     req.end();
   });
 }
@@ -217,20 +225,41 @@ describe('GET /v1/sessions/{id}/events/stream', () => {
   });
 
   it('ends every stream when the API stops', async () => {
-    const live = await open(`/v1/sessions/${sessionId}/events/stream?from=10000000`);
-    const began = Date.now();
-    await controlApi.stopControlApi();
-    await live.closed;
-    expect(live.frames.at(-1)).toMatchObject({ event: 'end', data: { reason: 'stopped' } });
-    // The stream does not hold the listener open for its drain grace.
-    expect(Date.now() - began).toBeLessThan(3_000);
-    await restart();
+    const held: Open[] = [];
+    try {
+      for (let index = 0; index < stream.MAX_EVENT_STREAMS; index++) {
+        const live = await open(`/v1/sessions/${sessionId}/events/stream?from=10000000`);
+        held.push(live);
+        expect(live.status).toBe(200);
+        await vi.waitFor(() => expect(live.comments).toContain(': stream open'));
+      }
+      const began = Date.now();
+      await controlApi.stopControlApi();
+      await Promise.all(held.map(async (live) => {
+        await live.closed;
+        expect(live.complete()).toBe(true);
+        expect(live.frames.at(-1)).toMatchObject({ event: 'end', data: { reason: 'stopped' } });
+      }));
+      // Shutdown is bounded, and each stream delivered a complete HTTP answer.
+      expect(Date.now() - began).toBeLessThan(3_000);
+    } finally {
+      for (const live of held) live.close();
+      await restart();
+    }
   });
 
   it('is listed among the routes this build serves', async () => {
-    const health = await new Promise<any>((resolve) => http.get({ hostname: '127.0.0.1', port, path: '/v1/health', headers: auth }, (res) => {
-      let raw = ''; res.setEncoding('utf8'); res.on('data', (c) => { raw += c; }); res.on('end', () => resolve(JSON.parse(raw)));
-    }));
+    const health = await new Promise<any>((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port, path: '/v1/health', headers: auth }, (res) => {
+        let raw = ''; res.setEncoding('utf8'); res.on('data', (c) => { raw += c; });
+        res.on('error', reject);
+        res.on('end', () => {
+          try { resolve(JSON.parse(raw)); } catch (error) { reject(error); }
+        });
+      });
+      req.on('error', reject);
+      req.setTimeout(10_000, () => req.destroy(new Error('health request timed out')));
+    });
     expect(health.routes).toContain('/v1/sessions/{id}/events/stream');
   });
 });

@@ -592,6 +592,43 @@ export async function withSessionMutationFence<T>(
 }
 
 /**
+ * A reloaded page is not allowed to contradict a source handoff already observed in
+ * the independent message journal. Serialize the negative-evidence decision with
+ * canonical message writes and rebind, not just the continuation's own checkpoint.
+ */
+export async function withUnrecordedHandoffSource<T>(
+  id: string, conversationId: string, token: string, operation: () => Promise<T>
+): Promise<T | null> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'source handoff receipt fence', async () => {
+    if (entry.summary.conversationId !== conversationId) return null;
+    for (const message of entry.messages.values()) {
+      if (message.kind !== 'user_message' || (message.conversationId && message.conversationId !== conversationId)) continue;
+      const marker = continuationMarkerOf(message.message.text);
+      if (marker?.kind === 'HANDOFF' && marker.token === token) return null;
+    }
+    return operation();
+  });
+}
+
+/** A late receipt after a released dispatch must name the independently recorded marker. */
+export async function withRecordedHandoffSource<T>(
+  id: string, conversationId: string, token: string, messageId: string, operation: () => Promise<T>
+): Promise<T | null> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'late source handoff receipt fence', async () => {
+    if (entry.summary.conversationId !== conversationId) return null;
+    const matches = [...entry.messages.values()].flatMap(message => {
+      if (message.kind !== 'user_message' || (message.conversationId && message.conversationId !== conversationId)) return [];
+      const marker = continuationMarkerOf(message.message.text);
+      return marker?.kind === 'HANDOFF' && marker.token === token ? [message.messageId] : [];
+    });
+    if (matches.length !== 1 || matches[0] !== messageId) return null;
+    return operation();
+  });
+}
+
+/**
  * The summary is rewritten on a short delay rather than on every event. A long agent
  * session appends thousands of events; rewriting the summary for each one would turn
  * an append-only log into a write-amplified one for no benefit.
@@ -1377,7 +1414,9 @@ export function autoCompactionReady(
    * continuation is itself a fence against a second one, so the refiling cadence can never be
    * faster than a ticket's own lifetime. A chat that refuses again simply refuses again.
    */
-  working = false
+  working = false,
+  /** Exact current failed turn, validated against the recorder by the caller. */
+  failedTurn?: string
 ): boolean {
   if (!summary) return false;
   const refusal = summary.autoCompactionRefusal;
@@ -1386,7 +1425,7 @@ export function autoCompactionReady(
   // The relaxation is for the other branch — no turn at all — which is both "this chat stopped"
   // and "this chat's page lost its turn while it kept working", and only the second should pass.
   if (refusal?.conversationId === summary.conversationId &&
-      (summary.activeTurnId ? summary.activeTurnId === refusal.turnId : !working)) return false;
+      (summary.activeTurnId ? summary.activeTurnId === refusal.turnId : failedTurn ? refusal.turnId === null || failedTurn === refusal.turnId : !working)) return false;
   const config = getConfig().compaction;
   return automaticCompactionAllowed(summary) && config.autoTokens > 0 && summary.contextTokens >= config.autoTokens;
 }

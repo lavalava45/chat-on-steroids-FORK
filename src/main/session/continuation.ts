@@ -65,8 +65,8 @@ import {
 } from '../agents.js';
 import { clearChatWorkspace, moveChatWorkspace, workspaceForChat } from '../workspace.js';
 import { clearGoalObjective, clearGoalSwitch, goalObjectiveFor, goalObjectiveSavePending, goalSwitchFor, moveGoalObjective, moveGoalSwitch, moveInterruptedGoalForResumeNow, retireGoalDraftsFor, retireMovedGoalFence } from '../goal.js';
-import { writeDurableNow, writeDurableSoon } from '../durable.js';
-import { handoffContinuationId, handoffMatchesContinuation, prepareHandoff, resumeBootstrapMatches } from './handoff.js';
+import { writeDurableNow, writeDurableSnapshotSoon } from '../durable.js';
+import { HandoffBudgetError, handoffContinuationId, handoffMatchesContinuation, prepareHandoff, resumeBootstrapMatches } from './handoff.js';
 import { ensureHandoffRecorded, recordHandoff, recordNote, rebindConversation } from './recorder.js';
 import { endResumeClaim, noteResumeClaim, noteResumeDispatch, resetResumeGate } from './resume-gate.js';
 import {
@@ -76,7 +76,8 @@ import {
   readEvents,
   readHandoff,
   refuseAutomaticCompactionNow,
-  rebindSession
+  rebindSession,
+  withUnrecordedHandoffSource, withRecordedHandoffSource
 } from './store.js';
 
 /**
@@ -359,11 +360,22 @@ export function snapshotContinuations(): ContinuationSnapshot {
 }
 
 function changed(): void {
-  writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
+  // Capture background mutations at the actual write boundary, after any
+  // acknowledged staged transaction has published its record.
+  writeDurableSnapshotSoon(CONTINUATIONS_STATE, snapshotContinuations);
+}
+
+// Checkpoint locks serialize each token; the WAL contains every token. Build
+// and persist each whole-file generation only after its predecessor publishes.
+let walTail: Promise<unknown> = Promise.resolve();
+function serializeWal<T>(work: () => Promise<T>): Promise<T> {
+  const next = walTail.then(work, work);
+  walTail = next.catch(() => undefined);
+  return next;
 }
 
 async function changedNow(): Promise<void> {
-  await writeDurableNow(CONTINUATIONS_STATE, snapshotContinuations());
+  await serializeWal(() => writeDurableNow(CONTINUATIONS_STATE, snapshotContinuations()));
 }
 
 function publishRecord(entry: Continuation, record: ContinuationRecord): void {
@@ -402,6 +414,7 @@ async function transitionNow(
   entry: Continuation,
   derive: (current: ContinuationRecord) => ContinuationRecord
 ): Promise<ContinuationRecord> {
+  return serializeWal(async () => {
   const current = durableRecord(entry);
   const next = derive(current);
   // Any semantic transition is forward progress, so it renews the waiting deadline. Without this
@@ -412,16 +425,19 @@ async function transitionNow(
     // Persist the proposed semantic state before publishing it into the live transaction.
     // If the durable boundary rejects, callers still see the previous state and can retry or
     // abort safely instead of inheriting a half-published `committing`/handoff transition.
-    await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, next));
+    await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, next), {
+      onPersisted: () => publishRecord(entry, next)
+    });
   } catch (err) {
     // writeDurableNow deliberately preserves a failed generation for retry. This staged
     // transaction rejected that generation, so supersede it with the still-authoritative
     // current snapshot before a background retry can publish a transition we never accepted.
-    writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
+    changed();
     throw err;
   }
   publishRecord(entry, next);
   return next;
+  });
 }
 
 export type ContinuationCommitResult =
@@ -549,6 +565,15 @@ export function continuationForSession(sessionId: string): ContinuationView | nu
     if (entry.sessionId === sessionId && isOpen(entry)) return view(entry);
   }
   return null;
+}
+
+/** Display only: recover the latest retained terminal outcome as well as live work. */
+export function continuationStatusForSession(sessionId: string): ContinuationView | null {
+  sweep();
+  const entries = [...byToken.values()].filter(entry => entry.sessionId === sessionId);
+  const current = entries.find(entry => entry.state === 'committing' || isOpen(entry));
+  const latest = current ?? entries.sort((a, b) => b.openedAt - a.openedAt)[0];
+  return latest ? view(latest) : null;
 }
 
 /** The still-open transfer intent for a source chat, including a ticket before its brief Send. */
@@ -809,7 +834,8 @@ export async function openContinuationNow(
   sessionId: string,
   fromConversationId: string,
   automatic = false,
-  project: string | null = null
+  project: string | null = null,
+  failedTurn?: string
 ): Promise<ContinuationView> {
   sweep();
   const existing = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
@@ -822,16 +848,21 @@ export async function openContinuationNow(
     if (again) return view(again);
     const entry = makeContinuation(sessionId, fromConversationId, automatic, normalizeProjectId(project));
     const source = await getSession(sessionId);
-    entry.sourceTurnId = source?.activeTurnId ?? null;
+    entry.sourceTurnId = source?.activeTurnId ?? failedTurn ?? null;
     if (source?.conversationId === fromConversationId && source.selectedModel?.conversationId === fromConversationId) {
       entry.requestedModel = requestedModel(source.selectedModel);
     }
     try {
-      await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, durableRecord(entry)));
+      await serializeWal(async () => {
+        await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, durableRecord(entry)), {
+          onPersisted: () => byToken.set(entry.token, entry)
+        });
+        byToken.set(entry.token, entry);
+      });
     } catch (err) {
       // Rejecting the staged open must supersede durable.ts's retained failed generation,
       // otherwise its retry could resurrect a token the bridge never returned to the page.
-      writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
+      changed();
       throw err;
     }
     byToken.set(entry.token, entry);
@@ -904,15 +935,22 @@ export async function dispatchContinuationSourceSendNow(token: string, before?: 
     const entry = byToken.get(token);
     if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary') return false;
     if (entry.sourceSend.state !== 'attempted-unresolved') return false;
-    await transitionNow(entry, (current) => ({
-      ...current,
-      sourceSend: {
-        state: 'dispatched-unresolved', messageId: null,
-        before: typeof before === 'string' && before ? before.slice(0, 200) : null,
-        dispatchedAt: Date.now()
-      }
-    }));
-    return true;
+    // A receipt can arrive after a release but before the replacement click. Check
+    // the independent journal again at the irreversible dispatch boundary.
+    return (await withUnrecordedHandoffSource(entry.sessionId, entry.from, token, async () => {
+      if (!isOpen(entry)) return false;
+      const dispatchedAt = Date.now();
+      await transitionNow(entry, (current) => ({
+        ...current,
+        askedAt: current.askedAt ?? dispatchedAt,
+        sourceSend: {
+          state: 'dispatched-unresolved', messageId: null,
+          before: typeof before === 'string' && before ? before.slice(0, 200) : null,
+          dispatchedAt
+        }
+      }));
+      return true;
+    })) ?? false;
   });
 }
 
@@ -937,11 +975,14 @@ export async function releaseUndeliveredSourceDispatchNow(
     if (send.state !== 'dispatched-unresolved' || typeof send.before !== 'string' || !send.before ||
         typeof send.dispatchedAt !== 'number' || newestUserMessage !== send.before ||
         !(documentSince > send.dispatchedAt) || Date.now() - send.dispatchedAt < SOURCE_UNDELIVERED_AFTER_MS) return null;
-    await transitionNow(entry, (current) => ({
-      ...current,
-      sourceSend: { state: 'attempted-unresolved', messageId: null }
-    }));
-    return { ...entry.sourceSend };
+    return withUnrecordedHandoffSource(entry.sessionId, entry.from, token, async () => {
+      if (!isOpen(entry)) return null;
+      await transitionNow(entry, (current) => ({
+        ...current,
+        sourceSend: { state: 'attempted-unresolved', messageId: null }
+      }));
+      return { ...entry.sourceSend };
+    });
   });
 }
 
@@ -986,13 +1027,23 @@ export async function bindContinuationSourceMessageNow(token: string, messageId:
       }
       return true;
     }
-    if (entry.sourceSend.state !== 'dispatched-unresolved') return false;
-    await transitionNow(entry, (current) => ({
-      ...current,
-      sourceProgress: Number.isSafeInteger(progress) && progress! >= 0 && progress! <= 4_000_000 ? progress! : 0,
-      sourceSend: { state: 'sent', messageId }
-    }));
-    return true;
+    // The exact marked message can be reported late, after a document released a
+    // previous dispatch. The durable first-dispatch timestamp proves that this is
+    // a receipt for an actual attempt, not authority to bind an unasked ticket.
+    if (entry.sourceSend.state !== 'dispatched-unresolved' &&
+        !(entry.sourceSend.state === 'attempted-unresolved' && entry.askedAt !== null)) return false;
+    const bind = async () => {
+      if (!isOpen(entry)) return false;
+      await transitionNow(entry, (current) => ({
+        ...current,
+        sourceProgress: Number.isSafeInteger(progress) && progress! >= 0 && progress! <= 4_000_000 ? progress! : 0,
+        sourceSend: { state: 'sent', messageId }
+      }));
+      return true;
+    };
+    return entry.sourceSend.state === 'attempted-unresolved'
+      ? (await withRecordedHandoffSource(entry.sessionId, entry.from, token, messageId, bind)) ?? false
+      : bind();
   });
 }
 
@@ -1206,7 +1257,14 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
     return true;
   });
   if (!marked) return null;
-  const handoff = await attachSummary(entry.token, brief);
+  let handoff: Handoff | null;
+  try {
+    handoff = await attachSummary(entry.token, brief);
+  } catch (err) {
+    if (!(err instanceof HandoffBudgetError)) throw err;
+    await abortContinuationNow(entry.token, err.message);
+    return null;
+  }
   if (!handoff) {
     await abortContinuationNow(entry.token, 'the saved summary could not be stored again');
     return null;
@@ -1310,6 +1368,7 @@ async function settle(entry: Continuation, capture: Promise<Handoff | null>): Pr
     // published unless the WAL write succeeded. Clearing the single-flight lock therefore
     // makes the semantic step retryable without pretending the continuation advanced.
     if (entry.capture === capture) entry.capture = null;
+    if (err instanceof HandoffBudgetError) throw err;
     logWarn(`continuation ${entry.token.slice(0, 8)} could not store the brief — ${(err as Error).message}`);
     return null;
   }
@@ -1711,6 +1770,7 @@ export function abortContinuation(token: string, reason: string): boolean {
   if (!entry || entry.state === 'committing' || commitLocks.has(token) || checkpointLocks.has(token)) return false;
   if (entry.state === 'committed' || entry.state === 'aborted') return false;
   entry.state = 'aborted';
+  entry.touchedAt = Math.max(entry.touchedAt, Date.now());
   entry.error = reason;
   endResumeClaim(entry.token);
   cancelPrimeTransfer(entry.from);
@@ -1730,11 +1790,12 @@ function noteAbandoned(entry: Continuation, reason: string): void {
 }
 
 /** Durable abort for user-visible cancellation paths. */
-export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[]): Promise<boolean> {
+export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[], onlyWhileAwaitingSummary = false): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
     if (entry.state === 'committed' || entry.state === 'aborted') return false;
+    if (onlyWhileAwaitingSummary && entry.state !== 'awaiting-summary') return false;
     // Read under the lock: a caller that decided from an earlier copy of the ticket must not end one whose new chat has
     // reported its message meanwhile (#2336).
     if (onlyWhileDestination && !onlyWhileDestination.includes(entry.destinationSend.state)) return false;
@@ -1854,7 +1915,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
           : { state: 'not-attempted', conversationId: null, messageId: null },
       error: typeof raw.error === 'string' ? raw.error : null
     };
-    if (handoffAsked(entry)) {
+    if (handoffAsked(entry) || (entry.sourceSend.state === 'attempted-unresolved' && typeof raw.askedAt === 'number' && Number.isFinite(raw.askedAt))) {
       // A record from before the automatic deadline existed starts its clock at this
       // restart: this process has watched the handover for exactly no time.
       entry.askedAt = typeof raw.askedAt === 'number' && Number.isFinite(raw.askedAt) ? raw.askedAt : now;
@@ -1974,6 +2035,12 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       } else {
         beginPrimeTransfer(entry.from);
       }
+    }
+    // Retain a newly recovered terminal outcome from the time it was determined,
+    // not the last progress of the expired transaction. Never renew old terminals.
+    if (entry.state === 'aborted' && raw.state !== 'aborted') {
+      entry.touchedAt = Math.max(entry.touchedAt, now);
+      noteAbandoned(entry, entry.error ?? 'Recovery abandoned the continuation.');
     }
     // A continuation recovered still holding its claim is a move that has not landed yet, and
     // the replacement chat may be sitting in a tab about to report in. Nothing re-arms the

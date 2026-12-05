@@ -4265,5 +4265,15 @@
   "Goal and Loop let go": "Objetivo y Bucle sueltan",
   "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Una ejecución terminada de Objetivo o Bucle libera sus pestañas del navegador, y Objetivo ya no termina mientras el plan tenga pasos abiertos.",
   "A newer browser engine": "Un motor de navegador más nuevo",
-  "The built-in browser now runs on Electron 45 (Chromium 156).": "El navegador integrado ahora usa Electron 45 (Chromium 156)."
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "El navegador integrado ahora usa Electron 45 (Chromium 156).",
+  "Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.": "La compactación no ha guardado un resumen tras 15 minutos. El último resumen guardado permite continuar el trabajo en un nuevo chat.",
+  "Compaction completed.": "Compactación completada.",
+  "Compaction — committing the session": "Compactación — transfiriendo la sesión",
+  "Summary saved — waiting for the new chat's confirmation": "Resumen guardado — esperando la confirmación del nuevo chat",
+  "Compaction — waiting for Send confirmation": "Compactación — esperando la confirmación del envío",
+  "Next recovery check is not known yet.": "Todavía no se conoce la próxima comprobación de recuperación.",
+  "Next recovery check at {0}": "Próxima comprobación de recuperación a las {0}",
+  "Recovery paused: open the chat to continue.": "Recuperación en pausa: abre el chat para continuar.",
+  "Auto-compaction refused this turn. A new turn can try again.": "Compactación automática rechazada para este turno. Un nuevo turno puede volver a intentarlo.",
+  "Auto-compaction is waiting for current work.": "La compactación automática espera actividad actual."
 }

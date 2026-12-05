@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import path from 'node:path';
 import {
   CONTROL_API_ACTION_ROUTES,
@@ -86,7 +86,8 @@ export function setReadDeadlineForTests(ms?: number): void {
 }
 
 let directory: string | null = null;
-let server: http.Server | null = null;
+type ControlListener = http.Server & { beginDrain: () => void };
+let server: ControlListener | null = null;
 let shutdownRequested = false;
 let lifecycle: Promise<void> = Promise.resolve();
 const recentRequests: number[] = [];
@@ -145,14 +146,60 @@ async function startOnce(): Promise<void> {
   if (shutdownRequested || server) return;
   if (!directory) throw new Error('The control API path was not initialised.');
   const token = randomBytes(32).toString('base64url');
+  const sockets = new Map<Socket, Set<http.ServerResponse>>();
+  const retiring = new WeakSet<Socket>();
+  let stopping = false;
   const onRequest = (req: http.IncomingMessage, res: http.ServerResponse): void => {
-    handle(req, res, token, instance).catch((error: Error) => {
+    const socket = req.socket;
+    // A Connection: close response may still be draining. No later request
+    // on that transport may acquire authority to perform an action.
+    if (retiring.has(socket)) return;
+    const responses = sockets.get(socket)!;
+    responses.add(res);
+    const release = (): void => {
+      responses.delete(res);
+      if (stopping && responses.size === 0 && !socket.destroyed) socket.destroySoon();
+    };
+    res.once('finish', release);
+    res.once('close', release);
+    handle(req, res, token, instance, stopping).catch((error: Error) => {
       logWarn(`control API request failed: ${redact(error.message)}`);
       if (!res.headersSent) reply(res, 500, { error: 'internal_error' });
       else res.destroy();
     });
   };
-  const instance = http.createServer(onRequest);
+  const instance = Object.assign(http.createServer(onRequest), { beginDrain: () => { stopping = true; } });
+  instance.on('connection', (socket) => {
+    sockets.set(socket, new Set());
+    socket.once('close', () => sockets.delete(socket));
+    // Node's HTTP Connection: close calls destroySoon(), which destroys the
+    // socket as soon as its writes finish, before a Windows peer may have read
+    // them. Half-close instead, allowing the peer to receive the complete HTTP
+    // response and close its side. A stalled peer still has a bounded lifetime.
+    socket.destroySoon = () => {
+      if (retiring.has(socket) || socket.destroyed || socket.writableEnded) return;
+      retiring.add(socket);
+      // Give the peer a bounded receive window after the final HTTP write on
+      // Windows, including the final chunk of an SSE response. Do not rely on
+      // writableFinished as proof that the peer received the response.
+      const halfClose = setTimeout(() => {
+        if (!socket.destroyed) socket.end();
+      }, process.platform === 'win32' ? 100 : 0);
+      const force = setTimeout(() => socket.destroy(), DRAIN_MS);
+      halfClose.unref();
+      force.unref();
+      socket.once('close', () => { clearTimeout(halfClose); clearTimeout(force); });
+    };
+    if (stopping) socket.destroy();
+  });
+  // server.close() itself calls closeIdleConnections(). The default destroys
+  // even a socket whose final HTTP bytes have only just reached the kernel.
+  // Track admitted responses and half-close idle connections instead.
+  instance.closeIdleConnections = () => {
+    for (const [socket, responses] of sockets) {
+      if (responses.size === 0) socket.destroySoon();
+    }
+  };
   // Without a listener Node answers `Expect: 100-continue` before any check runs. With one, the
   // handler decides, and only an action that passed every check before its body is invited to send it.
   instance.on('checkContinue', onRequest);
@@ -189,6 +236,7 @@ async function startOnce(): Promise<void> {
 async function stopOnce(): Promise<void> {
   const instance = server;
   server = null;
+  instance?.beginDrain();
   recentRequests.length = 0;
   recentActions.length = 0;
   await removeFiles();
@@ -199,7 +247,8 @@ async function stopOnce(): Promise<void> {
   logInfo('control API stopped');
 }
 
-function drain(instance: http.Server): Promise<void> {
+function drain(instance: ControlListener): Promise<void> {
+  instance.beginDrain();
   return new Promise((resolve) => {
     const force = setTimeout(() => instance.closeAllConnections(), DRAIN_MS);
     force.unref();
@@ -221,17 +270,7 @@ function reply(res: http.ServerResponse, status: number, body: unknown, headers:
       'cache-control': 'no-store',
       ...headers
     });
-    if (process.platform === 'win32' && headers.connection === 'close') {
-      // On Windows, immediately ending a response with Connection: close can
-      // reset the TCP stream even after the request has been consumed (confirmed
-      // with a standalone Node 22 loopback repro). Flush the *entire* bounded
-      // response first, then let the peer read it before the final FIN.
-      res.write(text);
-      const settle = setTimeout(() => { if (!res.destroyed) res.end(); }, 10);
-      settle.unref?.();
-    } else {
-      res.end(text);
-    }
+    res.end(text);
   };
   // A rejection can happen before Node has read a request's already-sent body.
   // Closing that TCP connection with unread bytes can turn a valid 403/415/429
@@ -405,7 +444,7 @@ async function handleAction(req: http.IncomingMessage, res: http.ServerResponse,
   }
 }
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse, token: string, instance: http.Server): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, token: string, instance: http.Server, stopping: boolean): Promise<void> {
   // Never answer a browser, not even with an error body it could learn from.
   if (req.headers.origin !== undefined) return reply(res, 403, { error: 'origin_forbidden' });
   const port = (instance.address() as AddressInfo | null)?.port;
@@ -417,6 +456,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
   if (!header.startsWith('Bearer ') || !safeEqual(header.slice(7), token)) {
     return reply(res, 401, { error: 'unauthorized' });
   }
+  if (stopping) return reply(res, 503, { error: 'shutting_down' }, { connection: 'close' });
   // A target that is not plain origin-form is refused before it is parsed, so that no spelling of a
   // path (a backslash, a leading `//`) can reach a route the checks below would treat differently.
   const target = req.url ?? '/';

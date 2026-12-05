@@ -3910,7 +3910,7 @@ async function refreshSessionControls(): Promise<void> {
     if (wait !== null) lastSummaryTimer = setTimeout(() => { lastSummaryTimer = null; if (selectedId === id) void refreshSessionControls(); }, wait);
   }
   ui($('contextMeterNotice'), 'textContent', () => lastSummary
-    ? t("ChatGPT has not written the summary for 15 minutes. The last saved summary can continue the work in a new chat.") : '');
+    ? t("Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.") : '');
   $('resumeLastSummary').hidden = !lastSummary;
   $('resumeLastSummary').dataset.handoffId = lastSummary?.handoffId ?? '';
   $<HTMLButtonElement>('resumeLastSummary').disabled = summaryActions.has(id);
@@ -3919,8 +3919,41 @@ async function refreshSessionControls(): Promise<void> {
   // without announcing them again (CodeRabbit on #2019).
   $('sessionControlStatus').setAttribute('aria-live', lastSummary ? 'off' : 'polite');
   ui($('sessionControlStatus'), 'textContent', () => controls.blocked === 'worker' ? t("This sub-agent is managed by its prime.") : controls.blocked === 'blocked' ? t("This chat is blocked.")
-    : lastSummary ? t("ChatGPT has not written the summary for 15 minutes. The last saved summary can continue the work in a new chat.")
-    : controls.job?.busy ? t("Compaction is running in ChatGPT.") : '');
+    : [controls.job ? resumeStatusText(controls.job) : '',
+      !controls.job?.busy ? compactionWaitText(controls.compactionWait) : '',
+      lastSummary ? t("Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.") : ''].filter(Boolean).join(' · '));
+}
+
+function resumeStatusText(job: import('../main/bridge.js').ResumeJobView): string {
+  if (job.stage === 'failed') return t("Failed — {0}", [job.error ?? t("Summary generation failed")]);
+  if (job.stage === 'done') return t("Compaction completed.");
+  if (!job.busy) return '';
+  const status = job.transactionState === 'committing' ? t("Compaction — committing the session")
+    : job.destinationSend?.state === 'dispatched-unresolved' || job.destinationSend?.state === 'sent' ? t("Summary saved — waiting for the new chat's confirmation")
+    : job.handoffId ? t("Summary saved{0} — opening the new chat…", [''])
+    : job.sourceSend?.state === 'sent' ? t("Summary requested — waiting for ChatGPT…")
+    : job.sourceSend?.state === 'dispatched-unresolved' ? t("Compaction — waiting for Send confirmation")
+    : job.recovery?.reason ? t("Compact & Resume · the ChatGPT tab could not ask yet")
+    : job.sourceSend ? t("Compact & Resume · asking ChatGPT for the handoff")
+    : t("Compaction is running in ChatGPT.");
+  const watch = job.recovery;
+  const paused = job.paused === 'blocked' ? t("This chat is blocked.") : compactionWaitText(job.paused);
+  const check = paused || job.transactionState === 'committing' ? '' : watch?.exhausted ? t("Recovery stopped") + ' · ' + t("Open chat") + ' / ' + t("Cancel compaction")
+    : watch?.nextCheckAt == null ? t("Next recovery check is not known yet.")
+    : watch.nextCheckAt > Date.now() ? t("Next recovery check at {0}", [clockTime(watch.nextCheckAt)]) : t("Recovery pending…");
+  return [status, paused, watch?.reason, watch?.slow ? t("Recovery slowed") : '', check].filter(Boolean).join(' · ');
+}
+
+function compactionWaitText(reason?: import('../main/bridge.js').SessionControlsView['compactionWait'] | 'blocked'): string {
+  switch (reason) {
+    case 'off': return t("Auto-compaction off");
+    case 'pro': return t("Auto-compaction off for Pro");
+    case 'dismissed': return t("Recovery paused: open the chat to continue.");
+    case 'stopped': return t("Stop requested");
+    case 'refused': return t("Auto-compaction refused this turn. A new turn can try again.");
+    case 'idle': return t("Auto-compaction is waiting for current work.");
+    default: return '';
+  }
 }
 
 async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: number): Promise<boolean> {

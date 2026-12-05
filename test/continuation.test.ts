@@ -68,6 +68,7 @@ const {
   continuationForSession,
   dispatchContinuationDestinationSendNow,
   dispatchContinuationSourceSendNow,
+  releaseUndeliveredSourceDispatchNow,
   openContinuationNow,
   releaseContinuationDestinationSendNow,
   reopenWithHandoffNow,
@@ -597,13 +598,16 @@ describe('claiming', () => {
       release = resolve;
     });
     const real = store.rebindSession;
+    let entered!: () => void;
+    const rebindEntered = new Promise<void>(resolve => { entered = resolve; });
     const spy = vi.spyOn(store, 'rebindSession').mockImplementation(async (...args) => {
+      entered();
       await held;
       return real(...args);
     });
 
     const commit = commitContinuation(token, CHAT_B);
-    await Promise.resolve();
+    await rebindEntered;
     expect(continuationForSession(sessionId)?.state).toBe('committing');
 
     // The retrying claimant wants its brief; what it must not get is the state put back to
@@ -1264,7 +1268,11 @@ describe('the swarm handover', () => {
     // Recovery must not mint a fresh transfer lease for a transaction whose writing
     // deadline already elapsed. The reusable worker run is independent of that expired
     // continuation, so losing the prime browser view pauses the run rather than destroying it.
-    expect(continuationByToken('expired-wait-token')).toBeNull();
+    // A recovered terminal is now retained for the UI's failure explanation;
+    // it must never become an open transaction or renew its transfer lease.
+    expect(continuationByToken('expired-wait-token')).toMatchObject({ state: 'aborted', error: 'Recovery found the continuation had already expired.' });
+    expect(continuationForSession(summary.id)).toBeNull();
+    expect(compactingConversation(CHAT_A)).toBeNull();
     expect(primeConversationGone(CHAT_A)).toBe(false);
     expect(swarmRunning()).toBe(true);
   });
@@ -1291,6 +1299,31 @@ describe('the swarm handover', () => {
 });
 
 describe('restart lifetime recovery', () => {
+  it('retains the original automatic deadline after a released Send and repeated restart', async () => {
+    vi.useFakeTimers();
+    const session = await createSession({ title: 'released automatic Send', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A, true);
+    await beginContinuationSourceSendNow(opened.token);
+    const askedAt = Date.now();
+    expect(await dispatchContinuationSourceSendNow(opened.token, 'before')).toBe(true);
+    vi.setSystemTime(askedAt + 20_000);
+    expect(await releaseUndeliveredSourceDispatchNow(opened.token, 'before', askedAt + 10_000)).toMatchObject({ state: 'attempted-unresolved' });
+    for (let restart = 0; restart < 2; restart++) {
+      const saved = snapshotContinuations();
+      resetContinuationsForTests();
+      await restoreContinuations(saved);
+      expect(continuationByToken(opened.token)).toMatchObject({ askedAt, sourceSend: { state: 'attempted-unresolved' } });
+    }
+    vi.setSystemTime(askedAt + AUTOMATIC_HANDOVER_TTL_MS - 1);
+    expect(continuationForSession(session.id)?.token).toBe(opened.token);
+    const saved = snapshotContinuations();
+    vi.setSystemTime(askedAt + AUTOMATIC_HANDOVER_TTL_MS);
+    resetContinuationsForTests();
+    await restoreContinuations(saved);
+    expect(continuationForSession(session.id)).toBeNull();
+    expect(continuationByToken(opened.token)?.state).toBe('aborted');
+  });
+
   it('gives up an automatic handover that never lands, so the source chat gets its tools back', async () => {
     vi.useFakeTimers();
     const summary = await createSession({ title: 'stuck auto handover', conversationId: CHAT_A });

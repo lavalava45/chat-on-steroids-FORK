@@ -4180,5 +4180,15 @@
   "Goal and Loop let go": "Goal und Loop lassen los",
   "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Ein beendeter Goal- oder Loop-Lauf gibt seine Browser-Tabs frei, und Goal endet nicht mehr, solange der Plan offene Schritte hat.",
   "A newer browser engine": "Eine neuere Browser-Engine",
-  "The built-in browser now runs on Electron 45 (Chromium 156).": "Der integrierte Browser läuft jetzt auf Electron 45 (Chromium 156)."
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "Der integrierte Browser läuft jetzt auf Electron 45 (Chromium 156).",
+  "Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.": "Nach 15 Minuten wurde noch keine Zusammenfassung gespeichert. Mit der zuletzt gespeicherten Zusammenfassung kann die Arbeit in einem neuen Chat fortgesetzt werden.",
+  "Compaction completed.": "Komprimierung abgeschlossen.",
+  "Compaction — committing the session": "Komprimierung – Sitzung wird übertragen",
+  "Summary saved — waiting for the new chat's confirmation": "Zusammenfassung gespeichert – warte auf Bestätigung des neuen Chats",
+  "Compaction — waiting for Send confirmation": "Komprimierung – warte auf Sendebestätigung",
+  "Next recovery check is not known yet.": "Die nächste Wiederherstellungsprüfung ist noch nicht bekannt.",
+  "Next recovery check at {0}": "Nächste Wiederherstellungsprüfung um {0}",
+  "Recovery paused: open the chat to continue.": "Wiederherstellung pausiert: Chat öffnen, um fortzufahren.",
+  "Auto-compaction refused this turn. A new turn can try again.": "Automatische Komprimierung für diesen Zug abgelehnt. Ein neuer Zug kann es erneut versuchen.",
+  "Auto-compaction is waiting for current work.": "Automatische Komprimierung wartet auf aktuelle Arbeit."
 }

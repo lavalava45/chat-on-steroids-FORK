@@ -4415,8 +4415,9 @@ describe('exec sessions belong to the chat that opened them', () => {
   });
 
   it('reoffers completed output after the real HTTP connection closes before publication', async () => {
-    const requestId = 'wfr_background_disconnect';
-    expect(prove(requestId, 'conv-background-disconnect')).toBe('stored');
+    const run = ++execOwnRuns;
+    const requestId = `wfr_background_disconnect_${run}`;
+    expect(prove(requestId, `conv-background-disconnect-${run}`)).toBe('stored');
     const started = await asChat(requestId, 'exec_command', {
       cmd: IS_WINDOWS ? "Start-Sleep -Milliseconds 650; Write-Output 'transport-replay'" : "sleep 0.65; echo transport-replay",
       workdir: '/workspace', yield_time_ms: 250
@@ -4439,18 +4440,22 @@ describe('exec sessions belong to the chat that opened them', () => {
       await gate;
       return result;
     });
-    const controller = new AbortController();
-    const aborted = fetch(endpoint.url, {
-      method: 'POST', signal: controller.signal,
-      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-request-id': requestId },
-      body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: 'read', arguments: { paths: ['/workspace/src/app.ts'] } } })
-    }).catch(() => null);
+    const body = JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: 'read', arguments: { paths: ['/workspace/src/app.ts'] } } });
+    // Destroy the actual TCP connection, not a fetch promise whose abort may
+    // return before (or without) disconnecting its pooled transport.
+    const req = http.request(endpoint.url, {
+      method: 'POST', agent: false,
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-request-id': `${requestId}/att1`, 'content-length': Buffer.byteLength(body) }
+    });
+    const closed = new Promise<void>(resolve => req.once('close', resolve));
+    req.on('error', () => undefined); // Expected local socket destruction.
+    req.end(body);
     try {
-      await vi.waitFor(() => expect(publication).toBeDefined());
-      controller.abort();
-      await aborted;
-      await vi.waitFor(() => expect(publication?.failed).toBe(true));
-    } finally { unblock(); spy.mockRestore(); }
+      await vi.waitFor(() => expect(publication).toBeDefined(), { timeout: 5_000 });
+      req.destroy();
+      await closed;
+      await vi.waitFor(() => expect(publication?.failed).toBe(true), { timeout: 5_000 });
+    } finally { req.destroy(); unblock(); spy.mockRestore(); }
     const replay = await asChat(requestId, 'read', { paths: ['/workspace/src/app.ts'] });
     expect(textOf(replay)).toContain('transport-replay');
     expect(unifiedExecManager.exitedUnread(new Set([id]))).toHaveLength(1);

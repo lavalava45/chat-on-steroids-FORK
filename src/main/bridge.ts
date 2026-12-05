@@ -175,7 +175,7 @@ import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToo
 import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT } from '../shared/handoff.js';
-import { briefShortfall, resumeBootstrapText } from './session/handoff.js';
+import { HandoffBudgetError, briefShortfall, resumeBootstrapText } from './session/handoff.js';
 import { ownCoreHint,
   PRIME_ID,
   agentConversation,
@@ -246,7 +246,7 @@ import {
   commitContinuationResult,
   CONTINUATION_TTL_MS,
   continuationByToken,
-  continuationForSession,
+  continuationForSession, continuationStatusForSession,
   pendingContinuations,
   supersededSourceConversations,
   dispatchContinuationDestinationSendNow,
@@ -2618,6 +2618,8 @@ export type SessionControlsView = {
   finishGoalDraft?: Pick<import('./goal.js').GoalDraftView, 'stage' | 'model' | 'text' | 'error'> | null;
   blocked: 'worker' | 'blocked' | '';
   job: ResumeJobView | null;
+  /** Read-only explanation for a chat above the automatic threshold without an open ticket. */
+  compactionWait?: 'off' | 'pro' | 'dismissed' | 'stopped' | 'refused' | 'idle';
   /**
    * The session's latest saved summary, offered when a Compact & Resume has waited STUCK_SUMMARY_MS without
    * ChatGPT writing one (2026-11-01): "Continue in a new chat from the last summary" replaces that ticket.
@@ -2722,7 +2724,21 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary, pageless: pagelessChats.has(id) };
+    blocked, job: resumeJobFor(sessionId, session), compactionWait: compactionWaitReason(session), lastSummary, pageless: pagelessChats.has(id) };
+}
+
+function compactionWaitReason(session: SessionSummary): SessionControlsView['compactionWait'] {
+  const id = session.conversationId;
+  const config = getConfig().compaction;
+  if (!id || config.autoTokens <= 0 || session.contextTokens < config.autoTokens || continuationForSession(session.id)) return undefined;
+  if (!config.auto) return 'off';
+  if (!automaticCompactionAllowed(session)) return 'pro';
+  if (session.browserRecoveryDismissedAt !== undefined) return 'dismissed';
+  if (stopRequestedFor(id)) return 'stopped';
+  const working = hasCurrentCompactionWork(id, session.id);
+  if (!autoCompactionReady(session, working)) return 'refused';
+  if (session.endedAt !== null || !working) return 'idle';
+  return undefined;
 }
 
 /**
@@ -2788,7 +2804,7 @@ async function releaseNormalChatFromSilentTicket(entry: { token: string; session
   // The sweep awaited since it read this ticket: cancelResumeNow ends the session's current ticket, so it must still be
   // this one (the person may have cancelled it and started another meanwhile; CodeRabbit on #2336). No await between
   // this check and the first read inside cancelResumeNow.
-  if ((sessionTokens.get(entry.sessionId) ?? continuationForSession(entry.sessionId)?.token) !== entry.token) return refuse('another ticket owns the chat now');
+  if (continuationForSession(entry.sessionId)?.token !== entry.token) return refuse('another ticket owns the chat now');
   // The new chat may have reported its message since the sweep read the ticket: the guard reads that under the lock.
   if (!await cancelResumeNow(entry.sessionId, ['dispatched-unresolved'], SILENT_TICKET_RELEASED_NOTE)) return refuse('its ticket could not be ended, or its new chat reported meanwhile');
   logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} opened its new chat but it never reported back; ` +
@@ -5412,7 +5428,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const anchor = body['sourceMessageId'].slice(0, 200);
       const bound = await bindContinuationSourceMessageNow(checkpointToken, anchor,
         typeof body['sourceProgress'] === 'number' ? body['sourceProgress'] : undefined);
-      if (!bound) return json(res, 409, { error: 'source_message_conflict' }, origin);
+      if (!bound) {
+        const current = continuationByToken(checkpointToken);
+        // The page reconciles a stable marker before its ordinary journal batch.
+        // After release, only the recorded marker can bind: let that batch land
+        // and retry instead of permanently retiring the marker as a conflict.
+        const waitingForReceipt = current?.state === 'awaiting-summary' && current.from === id &&
+          current.sourceSend.state === 'attempted-unresolved' && current.askedAt !== null;
+        return json(res, 409, { error: waitingForReceipt ? 'source_receipt_unconfirmed' : 'source_message_conflict' }, origin);
+      }
       // With the authored anchor durable, the recorder's bounded response to it is the capture
       // authority (#787): ChatGPT may remount a long answer under another assistant id, so the
       // page's mounted Fiber shape can miss a brief the recorder already holds complete.
@@ -8014,6 +8038,11 @@ export interface ResumeJobView {
     messageId: string | null;
   };
   error: string | null;
+  /** Actual WAL state, not an inference from the browser opening stage. */
+  transactionState?: ContinuationView['state'];
+  paused?: 'dismissed' | 'stopped' | 'blocked' | 'off';
+  /** Live recovery projection; absent when no matching watch is known. */
+  recovery?: { phase: CompactionPhase; nextCheckAt: number | null; attempts: number; reason?: string; slow: boolean; exhausted?: boolean };
 }
 
 const RUNNING_STAGES = new Set<ResumeStage>(['handoff-pending', 'opening', 'waiting-for-browser']);
@@ -8037,11 +8066,11 @@ function rememberToken(sessionId: string, token: string): void {
 }
 
 /** The job for a session, if there is one worth telling the page about. */
-export function resumeJobFor(sessionId: string): ResumeJobView | null {
+export function resumeJobFor(sessionId: string, session?: SessionSummary | null): ResumeJobView | null {
   const token = sessionTokens.get(sessionId);
-  const entry = (token ? continuationByToken(token) : null) ?? continuationForSession(sessionId);
+  const entry = continuationStatusForSession(sessionId) ?? (token ? continuationByToken(token) : null);
   if (!entry) return null;
-  const command = commands.find((cmd) => cmd.spec.type === 'resume' && cmd.spec.sessionId === sessionId);
+  const command = commands.find((cmd) => cmd.spec.type === 'resume' && cmd.spec.sessionId === sessionId && cmd.spec.token === entry.token);
   const stage: ResumeStage =
     entry.state === 'committed'
       ? 'done'
@@ -8052,17 +8081,29 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
           : command && !isLeased(command) && !openInBrowser
             ? 'waiting-for-browser'
             : 'opening';
+  const watch = compactionWatch.get(entry.from);
+  const busy = RUNNING_STAGES.has(stage);
+  const paused = busy && entry.state !== 'committing' ? session?.browserRecoveryDismissedAt !== undefined ? 'dismissed' : stopRequestedFor(entry.from) ? 'stopped'
+    : goalBlockReason(entry.from) ? 'blocked' : entry.automatic && !automaticCompactionAllowed(session) ? 'off' : undefined : undefined;
+  const phase = compactionPhaseOf(entry);
+  const matchingWatch = watch?.token === entry.token && watch.phase === phase ? watch : undefined;
+  const exhausted = matchingWatch && !entry.automatic && phase !== 'asking' && matchingWatch.attempts >= COMPACTION_PICKUPS[phase].attempts;
+  const reason = phase === 'asking' ? compactionDeferrals.get(entry.token) : undefined;
+  const recovery = busy && entry.state !== 'committing' && !paused && (matchingWatch || reason)
+    ? { phase, nextCheckAt: exhausted ? null : matchingWatch?.nextAt ?? null, attempts: matchingWatch?.attempts ?? 0, reason, slow: matchingWatch?.slow === true, ...(exhausted ? { exhausted: true } : {}) }
+    : undefined;
   return {
     sessionId,
     token: entry.token,
     stage,
     startedAt: entry.openedAt,
     automatic: entry.automatic,
-    busy: RUNNING_STAGES.has(stage),
+    busy,
     handoffId: entry.handoffId,
     sourceSend: entry.sourceSend,
     destinationSend: entry.destinationSend,
-    error: entry.error
+    error: entry.error, transactionState: entry.state, paused,
+    recovery
   };
 }
 
@@ -8100,7 +8141,7 @@ function contextView(autoAllowed = true): {
  */
 export function cancelResume(sessionId: string): boolean {
   const token = sessionTokens.get(sessionId);
-  const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
+  const entry = continuationForSession(sessionId) ?? (token ? continuationByToken(token) : null);
   const aborted = entry ? abortContinuation(entry.token, 'cancelled') : false;
   const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId);
   const afterAbort = entry ? continuationByToken(entry.token) : null;
@@ -8129,17 +8170,19 @@ export function cancelResume(sessionId: string): boolean {
  */
 export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: readonly ContinuationSendState[],
   /** Why the ticket ended, as the timeline's note says it. */
-  reason = 'cancelled'): Promise<boolean> {
-  const token = sessionTokens.get(sessionId);
-  const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
-  const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId) ?? null;
+  reason = 'cancelled', expectedBriefToken?: string): Promise<boolean> {
+  const token = expectedBriefToken ?? sessionTokens.get(sessionId);
+  const entry = expectedBriefToken ? continuationByToken(expectedBriefToken) : continuationForSession(sessionId) ?? (token ? continuationByToken(token) : null);
+  if (expectedBriefToken && (entry?.sessionId !== sessionId || entry.state !== 'awaiting-summary')) return false;
+  const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId &&
+    (!expectedBriefToken || command.spec.token === expectedBriefToken)) ?? null;
 
   if (entry?.state === 'committing' || entry?.state === 'committed') return false;
   let aborted = false;
   if (entry && entry.state !== 'aborted') {
-    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination);
+    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination, expectedBriefToken !== undefined);
     // A guarded cancel that was refused leaves the ticket and its queued command as they are.
-    if (onlyWhileDestination && !aborted) return false;
+    if ((onlyWhileDestination || expectedBriefToken) && !aborted) return false;
     const afterAbort = continuationByToken(entry.token);
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;
   }
@@ -8493,10 +8536,17 @@ async function captureCompactionBrief(
   // refusing that text would refuse a capture that already succeeded.
   const source = known ?? (await getSession(sessionId));
   const shortfall = entry.handoffId ? null : briefShortfall(brief, source?.estimatedTokens ?? 0);
-  if (shortfall) {
-    logWarn(`bridge: refused the compaction brief for ${sessionId} — ${shortfall}`);
+  const refuseBrief = async (reason: string): Promise<{ status: number; body: Record<string, unknown> }> => {
+    logWarn(`bridge: refused the compaction brief for ${sessionId} — ${reason}`);
     try {
-      await cancelResumeNow(sessionId);
+      // A delayed capture refusal must never cancel a successor ticket for this session.
+      const cancelled = await cancelResumeNow(sessionId, undefined, reason, token);
+      if (!cancelled) {
+        const current = continuationByToken(token);
+        if (current?.handoffId && current.state !== 'aborted') {
+          return captureCompactionBrief(conversationId, current, brief, known, collectPlacement);
+        }
+      }
     } catch (err) {
       // The semantic refusal is terminal only once its matching abort is durable. Returning
       // 409 here used to make content.js discard the generation-bound brief even though the
@@ -8521,13 +8571,20 @@ async function captureCompactionBrief(
       status: 409,
       body: {
         error: 'brief_incomplete',
-        message: `${shortfall} Nothing was compacted — this chat still has its session.`,
+        message: `${reason} Nothing was compacted — this chat still has its session.`,
         sessionId,
         job: resumeJobFor(sessionId)
       }
     };
+  };
+  if (shortfall) return refuseBrief(shortfall);
+  let handoff: Awaited<ReturnType<typeof attachSummary>>;
+  try {
+    handoff = await attachSummary(token, brief);
+  } catch (err) {
+    if (!(err instanceof HandoffBudgetError)) throw err;
+    return refuseBrief(err.message);
   }
-  const handoff = await attachSummary(token, brief);
   if (!handoff) {
     // `attachSummary` deliberately turns a rejected continuation-WAL write back into an
     // `awaiting-summary` transaction so the exact token/brief can be retried. Report that
@@ -9079,26 +9136,21 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
   // Exact tool attribution already owns this grant and consumes it on final/Stop.
   // Re-read it after storage awaits, rather than carrying a stale boolean or
   // maintaining a second blind-page clock beside the existing activity owner.
-  const hasCurrentWork = (): boolean => {
-    const grant = activeUntil.get(conversationId);
-    const now = Date.now();
-    return liveTurnIsCurrent(conversationId, now) || Boolean(grant?.sessionId === sessionId && grant.mcpBacked &&
-      !grant.thinkingFailed && grant.evidenceAt <= now && grant.until > now);
-  };
+  const hasCurrentWork = (): boolean => hasCurrentCompactionWork(conversationId, sessionId);
   if (!failedTurn && !hasCurrentWork()) return;
   compactionFilings.add(conversationId);
   try {
     const summary = await getSession(sessionId).catch(() => null);
-    if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(summary, hasCurrentWork())) return;
+    if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(summary, hasCurrentWork(), failedTurn)) return;
     if (await conversationWasSuperseded(conversationId)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
     // Re-read after the awaits: the turn may have ended, or a page may have filed by hand.
     const current = await getSession(sessionId);
-    if (!current || current.conversationId !== conversationId || current.endedAt !== null || current.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(current, hasCurrentWork())) return;
+    if (!current || current.conversationId !== conversationId || current.endedAt !== null || current.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(current, hasCurrentWork(), failedTurn)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
     if ((!failedTurn && !hasCurrentWork()) || continuationForSession(sessionId) || goalFencedChat(conversationId) ||
         stopRequestedFor(conversationId) || !getConfig().compaction.auto || !automaticCompactionAllowed(current)) return;
-    const opened = await openContinuationNow(sessionId, conversationId, true);
+    const opened = await openContinuationNow(sessionId, conversationId, true, null, failedTurn);
     rememberToken(sessionId, opened.token);
     changed();
     logInfo(
@@ -9109,6 +9161,13 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
   } finally {
     compactionFilings.delete(conversationId);
   }
+}
+
+function hasCurrentCompactionWork(conversationId: string, sessionId: string): boolean {
+  const grant = activeUntil.get(conversationId);
+  const now = Date.now();
+  return liveTurnIsCurrent(conversationId, now) || Boolean(grant?.sessionId === sessionId && grant.mcpBacked &&
+    !grant.thinkingFailed && grant.evidenceAt <= now && grant.until > now);
 }
 
 /** File the shared outbox ticket, retaining only handled Off sources for explicit activation. */

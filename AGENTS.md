@@ -4250,8 +4250,12 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    duplicate, foreign and positional-only DOM associations never authorize it.
    Content and the `/events` parser preserve this larger final; the existing
    recorder cap spills full HTML to an overflow asset. The handoff reader retrieves
-   the whole authored text (and any overflow) before the existing 96k-character
-   replacement-prompt budget retains its beginning and end. Ordinary streaming
+   the whole authored text (and any overflow). A new handoff must fit the existing
+   96k-character replacement-prompt budget together with its frozen saved plan,
+   pending-request notice and exact resume framing; otherwise it is refused before
+   storage. Cutting the middle can discard user corrections or verification receipts
+   even when the beginning and end remain. Previously persisted summaries remain
+   readable and recoverable without rewriting their contents. Ordinary streaming
    markup keeps the 120k presentation cap. The user may edit the **content instructions** used to
    write that brief; continuation markers, send/provenance framing, tool-detail policy and the
    requirement that the compaction reply contain only the brief remain code-owned invariants.

@@ -4180,5 +4180,15 @@
   "Goal and Loop let go": "Hedef ve Döngü bırakıyor",
   "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Biten bir Hedef veya Döngü çalışması tarayıcı sekmelerini serbest bırakıyor ve Hedef, planda açık adımlar varken artık bitmiyor.",
   "A newer browser engine": "Daha yeni bir tarayıcı motoru",
-  "The built-in browser now runs on Electron 45 (Chromium 156).": "Yerleşik tarayıcı artık Electron 45 (Chromium 156) üzerinde çalışıyor."
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "Yerleşik tarayıcı artık Electron 45 (Chromium 156) üzerinde çalışıyor.",
+  "Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.": "Sıkıştırma 15 dakika sonra bir özet kaydetmedi. Son kaydedilen özetle yeni bir sohbette çalışmaya devam edilebilir.",
+  "Compaction completed.": "Sıkıştırma tamamlandı.",
+  "Compaction — committing the session": "Sıkıştırma — oturum aktarılıyor",
+  "Summary saved — waiting for the new chat's confirmation": "Özet kaydedildi — yeni sohbetin onayı bekleniyor",
+  "Compaction — waiting for Send confirmation": "Sıkıştırma — gönderim onayı bekleniyor",
+  "Next recovery check is not known yet.": "Sonraki kurtarma kontrolünün zamanı henüz bilinmiyor.",
+  "Next recovery check at {0}": "Sonraki kurtarma kontrolü: {0}",
+  "Recovery paused: open the chat to continue.": "Kurtarma duraklatıldı: devam etmek için sohbeti açın.",
+  "Auto-compaction refused this turn. A new turn can try again.": "Bu turda otomatik sıkıştırma reddedildi. Yeni bir tur tekrar deneyebilir.",
+  "Auto-compaction is waiting for current work.": "Otomatik sıkıştırma mevcut etkinliği bekliyor."
 }

@@ -4350,5 +4350,15 @@
   "Goal and Loop let go": "Цель и Цикл отпускают вкладки",
   "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Завершённый запуск Цель или Цикл освобождает свои вкладки браузера, а Цель больше не завершается, пока в плане есть открытые шаги.",
   "A newer browser engine": "Более новый движок браузера",
-  "The built-in browser now runs on Electron 45 (Chromium 156).": "Встроенный браузер теперь работает на Electron 45 (Chromium 156)."
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "Встроенный браузер теперь работает на Electron 45 (Chromium 156).",
+  "Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.": "За 15 минут сжатия не сохранена сводка. С последней сохранённой сводкой можно продолжить работу в новом чате.",
+  "Compaction completed.": "Сжатие завершено.",
+  "Compaction — committing the session": "Сжатие — подтверждение переноса сессии",
+  "Summary saved — waiting for the new chat's confirmation": "Сводка сохранена — ожидание подтверждения нового чата",
+  "Compaction — waiting for Send confirmation": "Сжатие — ожидание подтверждения отправки",
+  "Next recovery check is not known yet.": "Время следующей проверки восстановления пока неизвестно.",
+  "Next recovery check at {0}": "Следующая проверка восстановления в {0}",
+  "Recovery paused: open the chat to continue.": "Восстановление приостановлено: откройте чат, чтобы продолжить.",
+  "Auto-compaction refused this turn. A new turn can try again.": "Автосжатие отклонено для этого хода. Новый ход может повторить попытку.",
+  "Auto-compaction is waiting for current work.": "Автосжатие ожидает текущей активности."
 }

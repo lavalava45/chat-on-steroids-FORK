@@ -4448,7 +4448,7 @@ describe('automatic compaction', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(['failed', 'old-turn', 'new-question', 'completed', 'stopped', 'auto-off', 'pro'] as const)(
+  it.each(['failed', 'refused-previous-turn', 'refused-same-turn', 'old-turn', 'new-question', 'completed', 'stopped', 'auto-off', 'pro'] as const)(
     'compacts only the exact failed oversized source after a transport error (%s)', async scenario => {
       await pair();
       const conversationId = randomUUID();
@@ -4464,6 +4464,10 @@ describe('automatic compaction', () => {
         await settled();
         const sessionId = (await request('GET', `/activity?conversationId=${conversationId}`)).body.sessionId;
         expect(continuationForSession(sessionId)).toBeNull();
+        if (scenario === 'refused-previous-turn' || scenario === 'refused-same-turn') {
+          const { refuseAutomaticCompactionNow } = await import('../src/main/session/store.js');
+          await refuseAutomaticCompactionNow(sessionId, conversationId, scenario === 'refused-same-turn' ? 'lost-turn' : 'previous-turn');
+        }
         if (scenario === 'completed') await recordFinalForTest(conversationId, 'lost-turn');
         if (scenario === 'new-question') await request('POST', '/events', { body: { conversationId, events: [
           { kind: 'user_message', time: Date.now(), messageId: 'new-question', text: 'A different request' }
@@ -4473,7 +4477,7 @@ describe('automatic compaction', () => {
           { kind: 'chat_error', time: Date.now(), turnId: scenario === 'old-turn' ? 'earlier-turn' : 'lost-turn',
             recoverable: true, text: 'Connection interrupted. Waiting for the complete answer' }
         ] } });
-        if (scenario === 'failed') expect(continuationForSession(sessionId)).toMatchObject({ automatic: true });
+        if (scenario === 'failed' || scenario === 'refused-previous-turn') expect(continuationForSession(sessionId)).toMatchObject({ automatic: true });
         else expect(continuationForSession(sessionId)).toBeNull();
       });
     });
@@ -5289,11 +5293,13 @@ describe('automatic compaction', () => {
       expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', sourceSend: { state: 'not-attempted' } });
       expect(getLog().map(entry => entry.message)).toContainEqual(expect.stringContaining(`could not ask for the handoff yet: ${why}`));
       expect(await phase()).toEqual(['held']);
+      expect(resumeJobFor(sessionId)).toMatchObject({ token, transactionState: 'awaiting-summary', recovery: { phase: 'asking', reason: why, nextCheckAt: expect.any(Number) } });
 
       // The next pickup lets the page try again, so the app is asking once more.
       await vi.advanceTimersByTimeAsync(2 * 60_000);
       expect(await takeRepair()).toMatchObject({ reason: 'compaction' });
       expect(await phase()).toEqual(['asking']);
+      expect(resumeJobFor(sessionId)?.recovery?.reason).toBeUndefined();
 
       // Only the open, still unsent automatic ticket of this chat takes a reason.
       expect((await request('POST', '/compact', { body: { conversationId, token: 'not-a-ticket', sourceDeferred: true, sourceError: why } })).status).toBe(409);
@@ -5674,6 +5680,76 @@ describe('releasing a handoff click ChatGPT never received', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps both acknowledged source dispatches in the shared WAL across restart', async () => {
+    await pair();
+    const sources = [randomUUID(), randomUUID()];
+    const tickets = await Promise.all(sources.map(async conversationId => {
+      await request('POST', '/events', { body: { conversationId, events: [{ kind: 'user_message', time: Date.now(), text: 'continue work', messageId: `m-${conversationId}` }] } });
+      const filed = await request('POST', '/compact', { body: { conversationId, ticket: true, automatic: true } });
+      return { conversationId, token: filed.body.token as string };
+    }));
+    await Promise.all(tickets.map(async ticket => {
+      expect((await request('POST', '/compact', { body: { ...ticket, sourceAttempt: true } })).body.allowed).toBe(true);
+    }));
+    await Promise.all(tickets.map(async ticket => {
+      expect((await request('POST', '/compact', { body: { ...ticket, sourceDispatch: true, before: `m-${ticket.conversationId}` } })).body.armed).toBe(true);
+    }));
+    const snapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+    expect(snapshot?.entries).toEqual(expect.arrayContaining(tickets.map(ticket => expect.objectContaining({ token: ticket.token, from: ticket.conversationId, askedAt: expect.any(Number), sourceSend: expect.objectContaining({ state: 'dispatched-unresolved' }) }))));
+    resetBridgeForTests();
+    await pair();
+    await restoreContinuations(snapshot!);
+    for (const ticket of tickets) {
+      expect(continuationByToken(ticket.token)?.sourceSend.state).toBe('dispatched-unresolved');
+      expect((await request('POST', '/compact', { body: { ...ticket, sourceDispatch: true } })).status).toBe(409);
+    }
+  });
+
+  it('does not release an armed Send when the recorder already has its exact handoff marker', async () => {
+    vi.useFakeTimers();
+    try {
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ad04';
+      const token = await armed(conversationId, 'm-before');
+      const dispatchedAt = continuationByToken(token)!.sourceSend.dispatchedAt!;
+      // The independent journal arrived, but the separate source-message checkpoint did not.
+      const recorded = await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: `[[CLF-HANDOFF:${token}]]\n\nwrite the brief`, messageId: 'accepted-handoff' }
+      ] } });
+      expect(recorded.status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend.state).toBe('dispatched-unresolved');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await undelivered(conversationId, token, 'm-before', dispatchedAt + 10_000)).status).toBe(409);
+      expect(continuationByToken(token)?.sourceSend.state).toBe('dispatched-unresolved');
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'accepted-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'accepted-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses a replacement Send when the receipt arrives after release, and accepts the late checkpoint', async () => {
+    vi.useFakeTimers();
+    try {
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ad05';
+      const token = await armed(conversationId, 'm-before');
+      const dispatchedAt = continuationByToken(token)!.sourceSend.dispatchedAt!;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await undelivered(conversationId, token, 'm-before', dispatchedAt + 10_000)).status).toBe(200);
+      const premature = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'late-handoff' } });
+      expect(premature.status).toBe(409);
+      expect(premature.body.error).toBe('source_receipt_unconfirmed');
+      expect((await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: `[[CLF-HANDOFF:${token}]]\n\nwrite the brief`, messageId: 'late-handoff' }
+      ] } })).status).toBe(200);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceDispatch: true, before: 'm-before' } })).status).toBe(409);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'invented-receipt' } })).status).toBe(409);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'late-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 /**
@@ -5767,17 +5843,14 @@ describe('capturing a sent handoff from the recorder', () => {
     expect(await sessionStoreModule.readOverflowText(sessionId, event.renderedHtml!.assetId!)).toContain('END_OF_BRIEF');
 
     const bound = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
-    expect(bound.status).toBe(200);
-    expect(bound.body.stored).toBe(true);
-    const handoffId = continuationByToken(token)?.handoffId;
-    expect(handoffId).toBeTruthy();
-    const saved = await sessionStoreModule.readHandoff(sessionId, handoffId!);
-    // The replacement ChatGPT prompt deliberately has a 96k character ceiling.
-    // Its handoff formatter removes the middle, but preserves the last actions.
-    expect(saved?.text).toContain('TASK: Synthetic large handoff');
-    expect(saved?.text).toContain('… the middle of this brief was longer');
-    expect(saved?.text.length).toBeLessThanOrEqual(96_000);
-    expect(saved?.text.endsWith('END_OF_BRIEF')).toBe(true);
+    // The recorder retains all text. A complete replacement message cannot fit;
+    // preserve the source instead of silently removing arbitrary obligations.
+    expect(bound.status).toBe(409);
+    expect(bound.body.error).toBe('brief_incomplete');
+    expect(continuationByToken(token)).toMatchObject({ state: 'aborted', handoffId: null });
+    expect((await getSession(sessionId))?.conversationId).toBe(conversationId);
+    expect((await getSession(sessionId))?.lastHandoffId).toBeFalsy();
+    expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
   });
 
   // 2026-10-12: the source turn was stopped and its end arrived with the handoff request, so the
@@ -6433,6 +6506,53 @@ describe('delivering a bootstrap', () => {
     expect(
       getLog().filter((entry) => entry.message.includes(`marked replacement ${settled}`))
     ).toHaveLength(1);
+  });
+
+  it.each([false, true])('restores the current writing ticket independently of an expired replacement marker (stale: %s)', async stale => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = 'a3a3a3a3-2222-4333-8444-555555555555';
+      const chatB = 'b3b3b3b3-2222-4333-8444-555555555555';
+      const { sessionId, token: oldToken } = await compactedSession(chatA, 'previous brief');
+      const command = queueResume(sessionId, oldToken)!;
+      await redeem(command.id, 'tab-b3');
+      expect((await request('POST', '/compact', { body: { token: oldToken, commandId: command.id, client: 'tab-b3', destinationAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { token: oldToken, commandId: command.id, client: 'tab-b3', destinationDispatch: true } })).body.armed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: oldToken, destinationMessageId: 'm-old-resume' } })).body.committed).toBe(true);
+      vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
+      const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+      const token = filed.body.token as string;
+      expect(token).not.toBe(oldToken);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token, sourceAttempt: true } })).body.allowed).toBe(true);
+      const askedAt = Date.now();
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token, sourceDispatch: true } })).body.armed).toBe(true);
+      const snapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+      expect(snapshot?.entries.find(e => e.token === token)?.askedAt).toBe(askedAt);
+      for (let restart = 0; restart < 2; restart += 1) {
+        vi.setSystemTime(Date.now() + 60_000);
+        resetBridgeForTests();
+        await pair();
+        await restoreContinuations(snapshot!);
+        if (stale) {
+          const reply = await request('POST', '/compact', { body: { conversationId: 'c3c3c3c3-2222-4333-8444-555555555555', token: oldToken, destinationMessageId: 'm-old-resume' } });
+          expect(reply.status).toBe(409);
+          expect(reply.body.error).toBe('no_such_continuation');
+        }
+        expect(continuationForSession(sessionId)).toMatchObject({ token, from: chatB, askedAt, state: 'awaiting-summary' });
+        expect(resumeJobFor(sessionId)).toMatchObject({ token, transactionState: 'awaiting-summary', sourceSend: { state: 'dispatched-unresolved' } });
+        expect(resumeJobFor(sessionId)?.recovery).toBeUndefined();
+        expect((await getSession(sessionId))?.conversationId).toBe(chatB);
+      }
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect((await request('GET', '/status')).body.repairs).toContainEqual(expect.objectContaining({ conversationId: chatB, reason: 'compaction' }));
+      expect(resumeJobFor(sessionId)?.recovery).toMatchObject({ phase: 'writing', nextCheckAt: expect.any(Number) });
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token, sourceMessageId: 'm-current-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'm-current-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('arms the resumed chat the moment the session moves onto it', async () => {

@@ -4095,5 +4095,15 @@
   "Goal and Loop let go": "Goal và Loop nhả ra",
   "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Một lần chạy Goal hoặc Loop đã xong sẽ nhả các tab trình duyệt của nó, và Goal không còn kết thúc khi kế hoạch còn bước chưa xong.",
   "A newer browser engine": "Công cụ trình duyệt mới hơn",
-  "The built-in browser now runs on Electron 45 (Chromium 156).": "Trình duyệt tích hợp giờ chạy trên Electron 45 (Chromium 156)."
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "Trình duyệt tích hợp giờ chạy trên Electron 45 (Chromium 156).",
+  "Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.": "Sau 15 phút nén, chưa có bản tóm tắt nào được lưu. Có thể dùng bản tóm tắt đã lưu gần nhất để tiếp tục công việc trong cuộc trò chuyện mới.",
+  "Compaction completed.": "Đã nén xong.",
+  "Compaction — committing the session": "Đang nén — xác nhận chuyển phiên",
+  "Summary saved — waiting for the new chat's confirmation": "Đã lưu tóm tắt — đang chờ xác nhận từ cuộc trò chuyện mới",
+  "Compaction — waiting for Send confirmation": "Đang nén — chờ xác nhận gửi",
+  "Next recovery check is not known yet.": "Chưa biết thời điểm kiểm tra khôi phục tiếp theo.",
+  "Next recovery check at {0}": "Kiểm tra khôi phục tiếp theo lúc {0}",
+  "Recovery paused: open the chat to continue.": "Đã tạm dừng khôi phục: mở cuộc trò chuyện để tiếp tục.",
+  "Auto-compaction refused this turn. A new turn can try again.": "Tự động nén bị từ chối trong lượt này. Lượt mới có thể thử lại.",
+  "Auto-compaction is waiting for current work.": "Tự động nén đang chờ hoạt động hiện tại."
 }

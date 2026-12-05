@@ -7,6 +7,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionControlsView } from '../src/main/bridge.js';
@@ -279,6 +280,40 @@ describe('with actions switched off', () => {
 });
 
 describe('who may call', () => {
+  it('does not admit another action on a connection after its close response', async () => {
+    gate.actions = false;
+    const body = JSON.stringify(sendBody());
+    const request = `POST /v1/inputs HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const sends = vi.spyOn(startInput, 'sendDesktopInput');
+    let raw = '';
+    let attempted = false;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.setTimeout(5000, () => socket.destroy(new Error('retiring socket did not close')));
+        socket.on('error', reject);
+        socket.on('connect', () => socket.write(request));
+        socket.on('data', chunk => {
+          raw += chunk.toString('utf8');
+          if (!attempted && raw.includes('{"error":"actions_disabled"}')) {
+            attempted = true;
+            gate.actions = true;
+            socket.write(request);
+          }
+        });
+        socket.on('end', resolve);
+      });
+      expect(attempted).toBe(true);
+      expect(raw).toContain('HTTP/1.1 403');
+      expect(raw).not.toContain('HTTP/1.1 202');
+      expect(sends).not.toHaveBeenCalled();
+      expect(await outbox()).toEqual([]);
+      expect((await post('/v1/inputs', JSON.parse(body))).status).toBe(202);
+    } finally {
+      socket.destroy();
+      sends.mockRestore();
+    }
+  });
   it.each([false, true])('refuses a missing token, a wrong token, an Origin and a foreign Host (actions on: %s)', async (on) => {
     gate.actions = on;
     const body = JSON.stringify(sendBody());

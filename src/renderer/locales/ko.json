@@ -4095,5 +4095,15 @@
   "Goal and Loop let go": "Goal과 Loop가 놓아 줍니다",
   "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "끝난 Goal 또는 Loop 실행은 브라우저 탭을 풀어 주고, Goal은 계획에 남은 단계가 있는 동안 끝나지 않습니다.",
   "A newer browser engine": "더 새로운 브라우저 엔진",
-  "The built-in browser now runs on Electron 45 (Chromium 156).": "내장 브라우저가 이제 Electron 45(Chromium 156)로 실행됩니다."
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "내장 브라우저가 이제 Electron 45(Chromium 156)로 실행됩니다.",
+  "Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.": "압축을 시작한 지 15분이 지나도 요약이 저장되지 않았습니다. 마지막으로 저장된 요약으로 새 채팅에서 작업을 계속할 수 있습니다.",
+  "Compaction completed.": "압축 완료.",
+  "Compaction — committing the session": "압축 — 세션 이전 확정 중",
+  "Summary saved — waiting for the new chat's confirmation": "요약 저장됨 — 새 채팅의 확인 대기 중",
+  "Compaction — waiting for Send confirmation": "압축 — 전송 확인 대기 중",
+  "Next recovery check is not known yet.": "다음 복구 확인 시각은 아직 알 수 없습니다.",
+  "Next recovery check at {0}": "다음 복구 확인: {0}",
+  "Recovery paused: open the chat to continue.": "복구 일시 중지: 채팅을 열어 계속하세요.",
+  "Auto-compaction refused this turn. A new turn can try again.": "이 턴의 자동 압축이 거부되었습니다. 새 턴에서 다시 시도할 수 있습니다.",
+  "Auto-compaction is waiting for current work.": "자동 압축이 현재 작업을 기다리고 있습니다."
 }

@@ -4095,5 +4095,15 @@
   "Goal and Loop let go": "目标 和 循环 会放手",
   "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "已结束的 目标 或 循环 运行会释放它用过的浏览器标签页，计划中仍有未完成步骤时 目标 不再结束。",
   "A newer browser engine": "更新的浏览器引擎",
-  "The built-in browser now runs on Electron 45 (Chromium 156).": "内置浏览器现在运行在 Electron 45（Chromium 156）上。"
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "内置浏览器现在运行在 Electron 45（Chromium 156）上。",
+  "Compaction has not saved a summary after 15 minutes. The last saved summary can continue the work in a new chat.": "压缩开始15分钟后仍未保存摘要。可使用上次保存的摘要在新聊天中继续工作。",
+  "Compaction completed.": "压缩已完成。",
+  "Compaction — committing the session": "压缩 — 正在确认会话迁移",
+  "Summary saved — waiting for the new chat's confirmation": "摘要已保存 — 正在等待新聊天确认",
+  "Compaction — waiting for Send confirmation": "压缩 — 正在等待发送确认",
+  "Next recovery check is not known yet.": "下一次恢复检查时间尚未确定。",
+  "Next recovery check at {0}": "下一次恢复检查时间：{0}",
+  "Recovery paused: open the chat to continue.": "恢复已暂停：打开聊天以继续。",
+  "Auto-compaction refused this turn. A new turn can try again.": "本轮自动压缩被拒绝。新一轮可以重试。",
+  "Auto-compaction is waiting for current work.": "自动压缩正在等待当前活动。"
 }

@@ -288,6 +288,31 @@ it.each(['compaction', 'blocked', 'worker'])('retires %s control status when lea
   expect(status.textContent).not.toBe('');
 });
 
+it('distinguishes compact Send, saved brief, commit and recovery uncertainty in the control status', async () => {
+  const { w, append } = await boot([]);
+  const api = (w as any).api;
+  const status = w.document.getElementById('sessionControlStatus')!;
+  const base = { sessionId: summary([]).id, automation: 'off', objective: '', blocked: '' };
+  const show = async (job: object | null, compactionWait?: string) => {
+    api.getSessionControls = async () => ({ ok: true, data: { ...base, job, compactionWait } });
+    await append([]);
+    return status.textContent;
+  };
+  const pending = { busy: true, stage: 'handoff-pending', transactionState: 'awaiting-summary' };
+  expect(await show({ ...pending, sourceSend: { state: 'dispatched-unresolved' } })).toContain('waiting for Send confirmation');
+  expect(status.textContent).toContain('Next recovery check is not known yet.');
+  expect(await show({ ...pending, sourceSend: { state: 'sent' }, recovery: { phase: 'writing', nextCheckAt: Date.now() + 60_000, attempts: 1 } })).toContain('Summary requested');
+  expect(status.textContent).toContain('Next recovery check at');
+  expect(await show({ ...pending, sourceSend: { state: 'sent' }, paused: 'dismissed' })).toContain('Recovery paused: open the chat to continue.');
+  expect(status.textContent).not.toContain('Next recovery check');
+  expect(await show({ busy: true, stage: 'opening', handoffId: 'saved', destinationSend: { state: 'dispatched-unresolved' } })).toContain("waiting for the new chat's confirmation");
+  expect(status.textContent).not.toContain('Compaction completed.');
+  expect(await show({ busy: true, stage: 'opening', handoffId: 'saved', transactionState: 'committing' })).toContain('committing the session');
+  expect(await show({ busy: false, stage: 'done', transactionState: 'committed' })).toBe('Compaction completed.');
+  expect(await show({ busy: false, stage: 'failed', error: 'receipt missing' })).toContain('receipt missing');
+  expect(await show(null, 'refused')).toContain('A new turn can try again.');
+});
+
 it('localizes only the exact app-authored Goal helper stop note at draw time', async () => {
   const source = 'The helper says the goal is met, but this has not been checked. No follow-up was sent. Review the chat and continue if work remains.';
   const rows = [

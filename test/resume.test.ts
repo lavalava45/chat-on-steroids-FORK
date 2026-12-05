@@ -39,11 +39,14 @@ const { bridgePort, pendingCommands, resetBridgeForTests, resumeJobFor, setBrows
   await import('../src/main/bridge.js');
 const durable = await import('../src/main/durable.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableSoon } = durable;
-const { getSession, initSessionStore, resetSessionStoreForTests, updateSessionPlan } = await import('../src/main/session/store.js');
+const { fileUserRequest, getSession, initSessionStore, readHandoff, resetSessionStoreForTests, updateSessionPlan } = await import('../src/main/session/store.js');
 const { resetRecorderForTests, sessionForConversation } = await import('../src/main/session/recorder.js');
 const { resetSwarm } = await import('../src/main/agents.js');
 const {
+  abortContinuationNow,
   CONTINUATIONS_STATE,
+  continuationByToken,
+  reopenWithHandoffNow,
   restoreContinuations
 } = await import('../src/main/session/continuation.js');
 const { makeTempDir, removeTempDir, SAMPLE_BRIEF } = await import('./helpers.js');
@@ -505,35 +508,27 @@ describe('one press, one transaction', () => {
   });
 });
 
-describe('a brief longer than the app can type', () => {
-  /**
-   * A brief is written TASK first and NEXT / DO NOT last, so the end of it is the part the
-   * fresh chat acts on. Cutting the tail off would hand chat B pages of history with the
-   * instructions for what to do about them deleted — and nothing in the text saying so.
-   */
-  it('keeps both ends of an over-long brief, and says where the middle went', async () => {
+describe('complete brief budget', () => {
+  it('refuses an over-long brief rather than losing a user correction and worker receipt in its middle', async () => {
     await connect();
-    await record();
+    const sessionId = await record();
     const { token: continuation } = await press();
 
     const head = 'TASK — finish the bridge rewrite.\n';
-    const middle = 'FILES — src/main/bridge.ts, and a great many others.\n'.repeat(6000);
+    const detail = 'FILES — src/main/bridge.ts, and a great many others.\n'.repeat(3000);
+    const middle = detail + 'USER SPECIFICATION — later correction: never restart the active process.\n' +
+      'WORKER RECEIPT — worker-2 reports terminal 12345 is still running.\n' + detail;
     const tail = 'NEXT — run the full suite.\nDO NOT — rebuild or reload anything.';
     const huge = head + middle + tail;
     expect(huge.length).toBeGreaterThan(256_000);
 
     const stored = await capture(continuation, huge);
-    expect(stored.status).toBe(200);
-    const commandId = stored.body.commandId as string;
-    const text = (await redeem(commandId, 'page-1')).body.command.text as string;
-
-    expect(text).toContain('TASK — finish the bridge rewrite.');
-    expect(text).toContain('NEXT — run the full suite.');
-    expect(text).toContain('DO NOT — rebuild or reload anything.');
-    // And the cut is in the brief where the model reading it will see it, not silent.
-    expect(text).toMatch(/left out/);
-    expect(text.length).toBeLessThan(huge.length);
-    expect(text.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
+    expect(stored.status).toBe(409);
+    expect(stored.body.error).toBe('brief_incomplete');
+    expect(await sessionHandoffCount(sessionId)).toBe(0);
+    expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+    expect(pendingCommands()).toHaveLength(0);
+    expect(opened).toHaveLength(0);
   });
 
   it('carries a large near-budget handoff without a hidden character-budget truncation', async () => {
@@ -565,7 +560,7 @@ describe('a brief longer than the app can type', () => {
     ] };
     await updateSessionPlan(sessionId, CHAT_A, plan, Date.now());
     const { token: continuation } = await press();
-    const brief = 'TASK: finish the original work.\n' + 'verified detail '.repeat(8_000) + '\nNEXT: inspect the retained build result.';
+    const brief = 'TASK: finish the original work.\n' + 'verified detail '.repeat(5_000) + '\nNEXT: inspect the retained build result.';
     const stored = await capture(continuation, brief);
     expect(stored.status).toBe(200);
     const text = (await redeem(stored.body.commandId, 'page-plan')).body.command.text as string;
@@ -580,6 +575,105 @@ describe('a brief longer than the app can type', () => {
     }
     expect(text).not.toContain('session(action=');
     expect(text.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
+  });
+
+  it('refuses a brief that fits alone but exceeds the limit with the saved plan', async () => {
+    await connect();
+    const sessionId = await record();
+    await updateSessionPlan(sessionId, CHAT_A, { plan: [
+      { step: 'Keep the original requirement', status: 'in_progress', details: 'Do not discard the late user correction.' }
+    ] }, Date.now());
+    const { token: continuation } = await press();
+    const brief = 'x'.repeat(MAX_CHATGPT_MESSAGE_CHARS - resumeBootstrapText('', continuation).length);
+    const stored = await capture(continuation, brief);
+    expect(stored.status).toBe(409);
+    expect(stored.body.error).toBe('brief_incomplete');
+    expect(await sessionHandoffCount(sessionId)).toBe(0);
+    expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+    expect(pendingCommands()).toHaveLength(0);
+    expect(opened).toHaveLength(0);
+  });
+
+  it('includes the pending user request notice in the complete brief budget', async () => {
+    await connect();
+    const sessionId = await record();
+    await fileUserRequest(sessionId, { command: 'verify-output', folder: '/work', remote: false,
+      purpose: 'The person must inspect the result.', expected: [], conversationId: CHAT_A });
+    const { token: continuation } = await press();
+    const brief = 'x'.repeat(MAX_CHATGPT_MESSAGE_CHARS - resumeBootstrapText('', continuation).length);
+    const stored = await capture(continuation, brief);
+    expect(stored.status).toBe(409);
+    expect(stored.body.error).toBe('brief_incomplete');
+    expect(await sessionHandoffCount(sessionId)).toBe(0);
+    expect(pendingCommands()).toHaveLength(0);
+  });
+
+  it('keeps an oversize refusal retryable until its matching abort is durable', async () => {
+    await connect();
+    const sessionId = await record();
+    const { token: continuation } = await press();
+    const brief = 'x'.repeat(MAX_CHATGPT_MESSAGE_CHARS + 1);
+    vi.spyOn(durable, 'writeDurableNow').mockRejectedValueOnce(new Error('continuation abort disk full'));
+    try {
+      const failed = await capture(continuation, brief);
+      expect(failed.status).toBe(503);
+      expect(failed.body).toMatchObject({ error: 'resume_cancel_not_durable', retryable: true });
+      expect(continuationByToken(continuation)?.state).toBe('awaiting-summary');
+      const retried = await capture(continuation, brief);
+      expect(retried.status).toBe(409);
+      expect(retried.body.error).toBe('brief_incomplete');
+      expect(continuationByToken(continuation)?.state).toBe('aborted');
+      expect(await sessionHandoffCount(sessionId)).toBe(0);
+      expect(pendingCommands()).toHaveLength(0);
+      expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('retains the exact contents of a previously persisted legacy summary when reopened', async () => {
+    await connect();
+    const sessionId = await record();
+    const { token: continuation } = await press();
+    // Model an already-stored, bounded summary from the previous implementation.
+    // Its explicit historical omission cannot be reconstructed, but neither its file nor
+    // the surviving contents should be refused merely because it predates strict acceptance.
+    const legacy = BRIEF + '\n\n[… the middle of this brief was longer than the app carries across and was left out …]\n\nNEXT: verify retained evidence.';
+    const stored = await capture(continuation);
+    expect(stored.status).toBe(200);
+    const original = (await getSession(sessionId))!.lastHandoffId!;
+    const originalFile = nodePath.join(dir, 'sessions', sessionId, 'handoffs', `${original}.json`);
+    const persisted = JSON.parse(await fs.readFile(originalFile, 'utf8'));
+    persisted.text = legacy.trim();
+    delete persisted.version;
+    delete persisted.provenance;
+    await fs.writeFile(originalFile, JSON.stringify(persisted), 'utf8');
+    expect(await abortContinuationNow(continuation, 'test abandoned replacement')).toBe(true);
+    const reopened = await reopenWithHandoffNow(sessionId, original);
+    expect(reopened).toMatchObject({ state: 'awaiting-chat', sessionId });
+    expect((await readHandoff(sessionId, original))?.text).toBe(legacy.trim());
+    const replacement = (await getSession(sessionId))!.lastHandoffId!;
+    expect(replacement).not.toBe(original);
+    expect((await readHandoff(sessionId, replacement))?.text).toBe(legacy.trim());
+  });
+
+  it('preserves the original saved summary if an updated plan makes reopening exceed the limit', async () => {
+    await connect();
+    const sessionId = await record();
+    const { token: continuation } = await press();
+    const brief = 'x'.repeat(MAX_CHATGPT_MESSAGE_CHARS - resumeBootstrapText('', continuation).length);
+    expect((await capture(continuation, brief)).status).toBe(200);
+    const original = (await getSession(sessionId))!.lastHandoffId!;
+    await request('POST', '/compact', { body: { conversationId: CHAT_A, cancel: true } });
+    await updateSessionPlan(sessionId, CHAT_A, { plan: [
+      { step: 'New verification', status: 'in_progress', details: 'The updated plan must be preserved.' }
+    ] }, Date.now());
+    expect(await reopenWithHandoffNow(sessionId, original)).toBeNull();
+    expect(await sessionHandoffCount(sessionId)).toBe(1);
+    expect((await getSession(sessionId))?.lastHandoffId).toBe(original);
+    expect((await readHandoff(sessionId, original))?.text).toBe(brief);
+    expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+    expect(pendingCommands()).toHaveLength(0);
   });
 });
 

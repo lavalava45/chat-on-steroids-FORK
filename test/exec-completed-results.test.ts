@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { makeTempDir, removeTempDir } from './helpers.js';
 import { UnifiedExecProcessManager, MAX_COMPLETED_EXEC_RESULTS, COMPLETED_EXEC_OUTPUT_BYTES,
   execCommandResponseText, execCommandStructuredOutput } from '../src/main/codex/unified-exec.js';
 import { summarizeToolCall } from '../src/main/session/summarize.js';
@@ -40,19 +43,37 @@ it('rereads an immediately completed command without executing it again or accep
 
 it('rereads all retained output after automatic delivery and a later receipt', async () => {
   const m = manager();
-  const first = await start(m, "console.log('early'); setTimeout(()=>console.log('late'), 700)", 250);
-  const id = first.processId!;
-  expect(id).not.toBeNull();
-  const owned = new Set([id]);
-  const published = { completedAt: null as number | null, failed: false };
-  // The child needs about 0.7 s after Node has started, and a loaded full-suite run can delay that
-  // start past expect.poll's 1 s default; the test is about delivery, not speed.
-  await expect.poll(() => m.offerCompletedOutput(owned, published, 1000), { timeout: 10_000 }).toMatchObject({ output: 'late\n' });
-  published.completedAt = 100;
-  await m.acknowledgeCompletedOutput(owned, 101);
-  const reread = await poll(m, id);
-  expect(reread.rawOutput.toString()).toBe('early\nlate\n');
-  expect(await m.offerCompletedOutput(owned, { completedAt: null, failed: false }, 1000)).toBeNull();
+  const dir = await makeTempDir('clf-exec-receipt-');
+  const gate = path.join(dir, 'release');
+  try {
+    // The second chunk cannot arrive until the caller has actually drained the
+    // first one. Child startup latency cannot change which bytes are unread.
+    const first = await start(m, `console.log('early'); const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { clearInterval(timer); console.log('late'); } }, 20);`, 250);
+    const id = first.processId!;
+    expect(id).not.toBeNull();
+    let delivered = first.rawOutput.toString();
+    const deadline = Date.now() + 10_000;
+    while (delivered !== 'early\n' && Date.now() < deadline) {
+      const next = await poll(m, id);
+      expect(next.processId).toBe(id);
+      delivered += next.rawOutput.toString();
+    }
+    expect(delivered).toBe('early\n');
+    await fs.writeFile(gate, 'ready');
+    const owned = new Set([id]);
+    await expect(first.completion).resolves.toMatchObject({ exitCode: 0 });
+    const published = { completedAt: null as number | null, failed: false };
+    // offerCompletedOutput is a reservation, not a read-only readiness poll.
+    expect(await m.offerCompletedOutput(owned, published, 1000)).toMatchObject({ output: 'late\n' });
+    published.completedAt = 100;
+    await m.acknowledgeCompletedOutput(owned, 101);
+    const reread = await poll(m, id);
+    expect(reread.rawOutput.toString()).toBe('early\nlate\n');
+    expect(await m.offerCompletedOutput(owned, { completedAt: null, failed: false }, 1000)).toBeNull();
+  } finally {
+    await m.terminateAllProcesses();
+    await removeTempDir(dir);
+  }
 });
 
 it('bounds reread output, releases oldest completed custody, and keeps unread results separate', async () => {
