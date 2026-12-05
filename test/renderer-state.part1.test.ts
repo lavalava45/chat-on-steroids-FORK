@@ -1986,14 +1986,28 @@ it('keeps a quick Disconnecting on screen long enough to read, then shows the re
   const mounted = await mountChat({ hasApiKey: true });
   const doc = mounted.window.document;
   const title = () => doc.getElementById('connectionPopoverTitle')!.textContent;
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'connected' } });
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnecting' } });
-  expect(title()).toBe('Disconnecting');
-  // Over in a blink: the window still says Disconnecting for a moment.
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnected' } });
-  expect(title()).toBe('Disconnecting');
-  await waitFor(() => expect(title()).toBe('Not connected'), { timeout: 2500 });
-  expect(doc.getElementById('sidebarConnectionLabel')!.textContent).toBe('Connect');
+  // The renderer uses Date.now and window timers. Real wall-clock paint time
+  // on a loaded release runner can exceed the entire 1100ms hold.
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const w = mounted.window, originalSet = w.setTimeout, originalClear = w.clearTimeout;
+  w.setTimeout = setTimeout as unknown as typeof w.setTimeout;
+  w.clearTimeout = clearTimeout as unknown as typeof w.clearTimeout;
+  try {
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'connected' } });
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnecting' } });
+    expect(title()).toBe('Disconnecting');
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnected' } });
+    expect(title()).toBe('Disconnecting');
+    vi.advanceTimersByTime(1099);
+    expect(title()).toBe('Disconnecting');
+    vi.advanceTimersByTime(1);
+    expect(title()).toBe('Not connected');
+    expect(doc.getElementById('sidebarConnectionLabel')!.textContent).toBe('Connect');
+  } finally {
+    vi.clearAllTimers();
+    w.setTimeout = originalSet; w.clearTimeout = originalClear;
+    vi.useRealTimers();
+  }
 });
 
 it('keeps the Settings footer action visible while settings are open', async () => {

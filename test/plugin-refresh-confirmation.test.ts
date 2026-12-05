@@ -35,20 +35,31 @@ async function failedRound() {
 it('rechecks a consumed failed Plugins refresh on explicit Restart without authorizing another click', async () => {
   const first = await failedRound();
   expect(await rearmPluginRefresh('plugins')).toBe(true);
-  const observation = (await pendingPluginRefreshes())[0]!;
+  // Explicit Restart works with automatic refresh turned off.
+  const observation = (await pendingPluginRefreshes(false))[0]!;
   expect(observation).toMatchObject({ appId, schemaId: first.schemaId, observeOnly: true });
   expect(observation.id).not.toBe(first.id);
   expect(await rearmPluginRefresh('plugins')).toBe(false);
   expect(await claimPluginRefresh({ ...observation, appId, connectorName, tools: stale })).toBe(false);
   expect(await completePluginRefresh({ ...first, appId, tools: current })).toBe(false);
+  expect(await completePluginRefresh({ ...observation, appId, tools: current })).toBe(false);
   expect(await failPluginRefresh({ id: observation.id, error: 'Still behind' })).toBe(true);
-  expect((await pluginRefreshStatuses()).plugins).toMatchObject({ state: 'failed', failure: 'confirmation' });
+  expect((await pluginRefreshStatuses()).plugins).toMatchObject({ state: 'failed', failure: 'inspection' });
+  expect(await completePluginRefresh({ ...observation, appId, tools: current })).toBe(false);
+  // A duplicate failure receipt for this ended observation cannot relabel
+  // the original read-only round as a newly claimed click.
+  expect(await failPluginRefresh({ id: observation.id, error: 'Late duplicate' })).toBe(true);
+  expect((await pluginRefreshStatuses()).plugins).toMatchObject({ state: 'failed', failure: 'inspection' });
   expect((await readDurable('plugin-refresh') as any[])[0]).toMatchObject({ attempted: true, completedSchemaId: null, observe: false });
   expect(await pendingPluginRefreshes()).toEqual([]);
+  resetPluginRefreshForTests();
+  setPluginRefreshTunnelGraceForTests(0);
+  publishPluginSurface('plugins', connectorName, APP_VERSION, '', current);
+  expect(await completePluginRefresh({ ...observation, appId, tools: current })).toBe(false);
   expect(await rearmPluginRefresh('plugins')).toBe(true);
-  const second = (await pendingPluginRefreshes())[0]!;
+  const second = (await pendingPluginRefreshes(false))[0]!;
   expect(second.observeOnly).toBe(true);
-  expect(await claimPluginRefresh({ ...second, appId, connectorName, tools: current, alreadyCurrent: true })).toBe(true);
+  expect(await claimPluginRefresh({ ...second, appId, connectorName, tools: current, alreadyCurrent: true }, false)).toBe(true);
   expect((await pluginRefreshStatuses()).plugins).toMatchObject({ state: 'current' });
   expect(await pendingPluginRefreshes()).toEqual([]);
 });
