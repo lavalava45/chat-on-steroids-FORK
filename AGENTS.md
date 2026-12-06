@@ -6643,8 +6643,14 @@ It never calls `stopSessionTurn`: an outbox cancel and a native Stop are separat
 
 Disconnect immediately publishes `disconnecting` and coalesces repeated clicks into one
 transition. MCP drain protects only complete requests admitted to the adapter: idle TCP,
-partial headers and incomplete bodies are closed without waiting for HTTP timeouts. Accepted
-responses flush before tunnel retirement; no ordinary force timer truncates committed work.
+partial headers and incomplete bodies on never-completed transports are closed without waiting
+for HTTP timeouts. Accepted responses flush before tunnel retirement; no ordinary force timer
+truncates an active admitted operation. A response's `finish` is not a peer receipt: on Windows
+immediately destroying a just-idle socket can reset the entire HTTP response. Stop's idle sweep
+and post-finish release share the same retirement fence. After all admitted responses on that
+socket end, a completed-response transport gets the bounded receive window (100 ms on Windows),
+graceful FIN, and 2 s transport-only cleanup for a stuck peer. No new request or late body on a
+retiring socket may acquire tool admission. Normal running keep-alive behavior is unchanged.
 Final shutdown bypasses unfinished startup/keychain work and directly joins one shared teardown,
 including tunnel retirement. It can shorten an already-running HTTP drain to its final budget;
 it must not declare the phase complete while that drain or its transport cleanup is pending.
