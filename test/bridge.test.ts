@@ -295,7 +295,7 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string; deadlineMs?: number } = {}
 ): Promise<Reply> {
   const url = new URL(path, base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
@@ -321,10 +321,15 @@ function request(
   if (auth) headers['authorization'] = `Bearer ${auth}`;
 
   return new Promise((resolve, reject) => {
+    let stage = 'response headers';
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     const req = http.request(
       { hostname: url.hostname, port: url.port, path: url.pathname + url.search, method, headers },
       (res) => {
+        stage = 'response body';
         const chunks: Buffer[] = [];
+        res.on('error', fail);
+        res.on('aborted', () => fail(new Error('response aborted')));
         res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
@@ -334,11 +339,21 @@ function request(
           } catch {
             // Leave it as text; a non-JSON body is itself a finding.
           }
+          clearTimeout(deadline);
           resolve({ status: res.statusCode ?? 0, headers: res.headers, body });
         });
       }
     );
-    req.on('error', reject);
+    function fail(error: Error): void {
+      clearTimeout(deadline);
+      reject(new Error(`${method} ${path} (${stage}): ${error.message}`, { cause: error }));
+    }
+    req.on('error', fail);
+    if (options.deadlineMs !== undefined) deadline = setTimeout(() => {
+      const error = new Error(`deadline exceeded after ${options.deadlineMs} ms`);
+      fail(error);
+      req.destroy();
+    }, options.deadlineMs);
     if (payload !== null) req.write(payload);
     req.end();
   });
@@ -1317,22 +1332,53 @@ describe('who is allowed to talk to it', () => {
 
   it('serves a Firefox add-on, whose extension origin is moz-extension://, and nothing that only looks like one', async () => {
     const firefox = 'moz-extension://0d6c1b4e-3a5f-4c2b-9e7d-1f2a3b4c5d6e';
-    const hello = await request('GET', '/hello', { origin: firefox, auth: null });
+    const deadlineMs = 5_000;
+    const hello = await request('GET', '/hello', { origin: firefox, auth: null, deadlineMs });
     expect(hello.status).toBe(200);
     expect(hello.headers['access-control-allow-origin']).toBe(firefox);
-    const preflight = await request('OPTIONS', '/events', { origin: firefox, auth: null });
+    const preflight = await request('OPTIONS', '/events', { origin: firefox, auth: null, deadlineMs });
     expect(preflight.status).toBe(204);
     expect(preflight.headers['access-control-allow-origin']).toBe(firefox);
     for (const origin of ['https://moz-extension.example', 'moz-extensionx://abc', 'http://moz-extension://abc']) {
-      expect((await request('GET', '/hello', { origin, auth: null })).status, origin).toBe(403);
+      expect((await request('GET', '/hello', { origin, auth: null, deadlineMs })).status, origin).toBe(403);
     }
     // The wake channel is the app's only way to wake the add-on; Firefox opens it with that origin too.
-    await pair();
-    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake?host=browser', { origin: firefox });
+    const paired = await request('POST', '/pair', { auth: null, deadlineMs });
+    expect(paired.status).toBe(200);
+    token = paired.body.token as string;
+    expect(typeof token).toBe('string');
+    expect(token.length).toBeGreaterThan(0);
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake?host=browser', { origin: firefox, handshakeTimeout: deadlineMs });
+    // Observe terminal events from construction, including a close during authentication.
+    const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+    let stage = 'opening';
+    const failed = new Promise<never>((_, reject) => {
+      socket.on('error', error => reject(new Error(`Firefox wake ${stage}: ${error.message}`, { cause: error })));
+      socket.once('close', (code, reason) => {
+        if (stage !== 'closing') reject(new Error(`Firefox wake ${stage}: closed (${code}) ${reason.toString()}`));
+      });
+    });
+    const bounded = async <T>(label: string, work: Promise<T>, observeFailure = true): Promise<T> => {
+      stage = label;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([work, ...(observeFailure ? [failed] : []), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Firefox wake ${label}: deadline exceeded`)), deadlineMs);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
     try {
-      await once(socket, 'open');
-      const authenticated = once(socket, 'message'); socket.send(token!); await authenticated;
-    } finally { const closed = once(socket, 'close'); socket.close(); await closed; }
+      await bounded('opening', once(socket, 'open'));
+      const authenticated = once(socket, 'message');
+      socket.send(token);
+      expect(String((await bounded('authentication', authenticated))[0])).toBe('wake');
+    } finally {
+      stage = 'closing';
+      if (socket.readyState !== WebSocket.CLOSED) {
+        socket.terminate();
+        await bounded('cleanup', closed, false);
+      }
+    }
   });
 
   it('serves a request that carries no Origin at all', async () => {
