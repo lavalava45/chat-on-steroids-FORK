@@ -4964,6 +4964,13 @@ fixes are steps within that work, not separate rounds. Explicitly narrow user re
 narrow. Goal stops at the requested outcome; Loop raises the quality of the same outcome without
 recursively shrinking to the latest detail or repeating settled reports. Verbatim old defaults
 live in `shared/goal-prompt-history.ts` only for exact-match migration; custom wording is preserved.
+The saved Core `update_plan` is progress context, not an independent user instruction or authority
+to broaden the task. Goal reconciles unfinished plan steps with the original user request,
+subsequent user corrections and the still-current objective; the latest explicit instruction
+controls an explicit narrowing or change of scope. Continue only with steps needed for that current
+outcome or an explicit retained commitment. A plan-only answer is not execution, but stale,
+unrelated, optional or operator-only open items do not prevent completion once the requested outcome
+is achieved. Keep genuine person-only obligations separate in the existing user-request mechanism.
 API model discovery is bounded and cached by endpoint/key; a list entry does not prove an
 execution succeeded. Search stays on that main-process catalogue: a bounded name/id query filters
 the complete cached listing before results are paged back to the renderer, while an empty query

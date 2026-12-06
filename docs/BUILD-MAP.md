@@ -1,8 +1,8 @@
-# COS — current source and retained packages (2026-12-05 local)
+# COS — current source and retained packages (2026-12-06 local)
 
 | Role | Path relative to COS | Source |
 |---|---|---|
-| Primary source checkout | source/COS-FORK | main; code `3b2b9859` integrates upstream `eefe930b`, package source with generated notice `26731e6f`. Focused verification only. Existing selected package `e44c85dd` retains upstream `54b46df7`, integration `7504a3a1`. |
+| Primary source checkout | source/COS-FORK | main; code `b807605a2` adds Goal plan-scope and Resume abort-provenance fixes on top of the `3b2b9859` upstream `eefe930b` integration. Focused verification only; full verify not run. Existing staged package `26731e6f` predates `b807605a2` and does not contain these fixes. Selected package `e44c85dd` retains upstream `54b46df7`, integration `7504a3a1`. |
 | Staged candidate (not selected) 2.1.58 | source/COS-FORK/release/win-unpacked | `26731e6f7493725bb35495bd7c4a6ae90c452722`; extension `2b78f440a005`. Packaging, native smoke, byte proof and isolated Chromium smoke PASS. Full verify pending; no live acceptance. |
 | Selected for next start 2.1.58 | _cos-build-2.1.58-20261205-refresh-confirmation/release/win-unpacked | `e44c85dddc04d9620c1f78f58918b7d87a831a87` (build/current); extension `13ce06d3d123`. Verified artifact; not yet live accepted. |
 | Running / rollback 2.1.58 | _cos-build-2.1.58-20261204-plugin-refresh-rearm/release/win-unpacked | `0bb5b32f79a93b9690b3d5422d8712d3c7f883fa` (build/rollback); shipped extension `494c00a4a9c7`. |
