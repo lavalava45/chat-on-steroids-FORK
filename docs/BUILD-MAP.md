@@ -2,7 +2,7 @@
 
 | Role | Path relative to COS | Source |
 |---|---|---|
-| Sole checkout | source/COS-FORK | main; production package `e44c85dd`, upstream `54b46df7`, integration `7504a3a1`. Documentation may advance without changing package bytes. |
+| Primary source checkout | source/COS-FORK | main; source integrates upstream `eefe930b` with fork `b472a44b` (06.12), focused verification only. Existing selected package `e44c85dd` retains upstream `54b46df7`, integration `7504a3a1`. No new package or selection. |
 | Selected for next start 2.1.58 | _cos-build-2.1.58-20261205-refresh-confirmation/release/win-unpacked | `e44c85dddc04d9620c1f78f58918b7d87a831a87` (build/current); extension `13ce06d3d123`. Verified artifact; not yet live accepted. |
 | Running / rollback 2.1.58 | _cos-build-2.1.58-20261204-plugin-refresh-rearm/release/win-unpacked | `0bb5b32f79a93b9690b3d5422d8712d3c7f883fa` (build/rollback); shipped extension `494c00a4a9c7`. |
 | Third retained / Chrome Profile 1 2.1.58 | _cos-build-2.1.58-20261204-large-plugin-refresh/release/win-unpacked | `1ead56f7caed51259384f6093daadc0bb60c7d57`; extension `494c00a4a9c7` still referenced by Chrome. |

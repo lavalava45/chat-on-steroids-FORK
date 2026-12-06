@@ -1,6 +1,6 @@
 # COS FORK — актуальные патчи
 
-База пакета: upstream `54b46df72b65179d5fb40c4e0bf01e0d2ee5cac0` (04.12.2026, #2374/#2388 поверх #2385/#2386). Интеграция `7504a3a1` сохраняет согласованный локальный стек с двумя исключениями Stop, большие схемы `305f480e`, rearm `0bb5b32f`, Goal/After Goal `a0fcfcae` exact refresh confirmation `8adc149a`, `ec601d73`, `e44c85dd` и refresh observation compatibility `9676c449`. Current source — `9676c4496283f991f05329453ab85d58d53bf244`; selection is recorded separately in releases/selected.json. WIP сохранён `f9e2dfaa`; PaintPilot/Fiber включены. Состав проверяется через `git diff 54b46df7 9676c449 -- src extension test`; ancestry не заменяет приёмку.
+База выбранного пакета: upstream `54b46df72b65179d5fb40c4e0bf01e0d2ee5cac0` (04.12.2026, #2374/#2388 поверх #2385/#2386). Интеграция `7504a3a1` сохраняет согласованный локальный стек с двумя исключениями Stop, большие схемы `305f480e`, rearm `0bb5b32f`, Goal/After Goal `a0fcfcae` exact refresh confirmation `8adc149a`, `ec601d73`, `e44c85dd` и refresh observation compatibility `9676c449`. База текущих исходников — upstream `eefe930bbc61ce2a13b703d7de6aeb3e14e2c512`, локальный родитель интеграции `b472a44b` (Compact & Resume, MCP Disconnect). Пакет новой ревизии ещё не создан; selection is recorded separately in releases/selected.json. WIP сохранён `f9e2dfaa`; PaintPilot/Fiber включены. Состав текущего FORK проверяется через `git diff eefe930b HEAD -- src extension test`; ancestry не заменяет приёмку.
 
 | Семейство действующих отличий | Основные владельцы | Регрессии / границы |
 |---|---|---|
@@ -48,6 +48,7 @@
 
 ## Excluded or upstream-owned
 
+- #2389/#2403/#2353/#2408/#2413: integrated upstream `eefe930b` as a merge, no duplicate replay. Preserve independent fork WAL/brief-budget and MCP transport fixes; #2403 text-equivalence limitation tracked in ROADMAP UP-02.
 - #2374/#2388 integrated via `7504a3a1`; upstream-owned, no replay. `a0fcfcae` is the independent local compatibility fix.
 
 - **Постоянное решение FORK (04.12.2026):** исключены Core MCP `session_stop_status` (`54615310`, `6c400030`) и дополнительный Photoshop Host Stop (`463f9fa2`). Не возвращать их регистрацию, обязательный preflight, автоматический endpoint/key, per-call lease или специализированную отмену Host Stop. Сохранить штатные Stop/Block, права проектов, независимые request/turn evidence, PaintPilot review provenance и собственный Guard PaintPilot. Без дополнительного Host Stop уже выполняющийся Photoshop-вызов не имеет гарантии остановки между мутациями. Исторические записи ниже не заменяют эту политику.
