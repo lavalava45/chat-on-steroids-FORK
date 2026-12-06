@@ -88,65 +88,94 @@ interface RawResponse {
   status: number;
   headers: http.IncomingHttpHeaders;
   text: string;
+  reusedSocket: boolean;
 }
 
-function rawPost(
+function rawRequest(
+  method: 'GET' | 'POST',
   urlStr: string,
-  body: string,
-  headers: Record<string, string> = {}
+  body?: string,
+  headers: Record<string, string> = {},
+  sharedAgent?: http.Agent,
+  observeBytes?: (bytes: number) => void
 ): Promise<RawResponse> {
   const url = new URL(urlStr);
-  return new Promise((resolve, reject) => {
+  // These protocol/security assertions are independent requests. Own their
+  // connection instead of inheriting the process-wide pool across endpoints.
+  // Keep HTTP keep-alive framing; agent:false would request Connection: close.
+  // Explicit connection-reuse tests may supply their own long-lived agent.
+  const agent = sharedAgent ?? new http.Agent({ keepAlive: true, maxSockets: 1 });
+  return new Promise<RawResponse>((resolve, reject) => {
+    let response: http.IncomingMessage | undefined;
+    let received = 0;
+    let settled = false;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      if (deadline) clearTimeout(deadline);
+      reject(new Error(
+        `MCP ${method} reusedSocket=${req.reusedSocket} status=${response?.statusCode ?? 'none'} complete=${response?.complete ?? false} bytes=${received} connection=${response?.headers.connection ?? 'none'}: ${error.message}`,
+        { cause: error }
+      ));
+      req.destroy();
+    };
     const req = http.request(
       {
         hostname: url.hostname,
         port: url.port,
         path: url.pathname + url.search,
-        method: 'POST',
+        method,
+        agent,
         headers: {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          'content-length': Buffer.byteLength(body),
+          ...(body === undefined ? {} : {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            'content-length': Buffer.byteLength(body)
+          }),
           ...headers
         }
       },
       (res) => {
+        response = res;
         const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () =>
+        res.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          chunks.push(chunk);
+          observeBytes?.(received);
+        });
+        res.on('error', fail);
+        res.on('aborted', () => fail(new Error('response aborted')));
+        res.on('close', () => {
+          if (!settled) fail(new Error('response closed before end'));
+        });
+        res.on('end', () => {
+          if (settled) return;
+          if (!res.complete) { fail(new Error('incomplete HTTP response')); return; }
+          settled = true;
+          if (deadline) clearTimeout(deadline);
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
-            text: Buffer.concat(chunks).toString('utf8')
-          })
-        );
+            text: Buffer.concat(chunks).toString('utf8'),
+            reusedSocket: req.reusedSocket
+          });
+        });
       }
     );
-    req.on('error', reject);
+    req.on('error', fail);
+    // Report a bounded transport failure before Vitest's ordinary 30s deadline.
+    deadline = setTimeout(() => fail(new Error('HTTP request deadline exceeded')), 25_000);
     req.end(body);
-  });
+  }).finally(() => { if (!sharedAgent) agent.destroy(); });
+}
+
+function rawPost(urlStr: string, body: string, headers: Record<string, string> = {}, agent?: http.Agent): Promise<RawResponse> {
+  return rawRequest('POST', urlStr, body, headers, agent);
 }
 
 function rawGet(urlStr: string): Promise<RawResponse> {
-  const url = new URL(urlStr);
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      { hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: 'GET' },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () =>
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            text: Buffer.concat(chunks).toString('utf8')
-          })
-        );
-      }
-    );
-    req.on('error', reject);
-    req.end();
-  });
+  return rawRequest('GET', urlStr);
 }
 
 /** Streamable HTTP may answer as JSON or as a one-shot SSE stream. Accept both. */
@@ -336,6 +365,64 @@ beforeEach(async () => {
 // ------------------------------------------------------------------- tests
 
 describe('endpoint hardening', () => {
+  it('serves a denied read on the same explicit keep-alive connection as an allowed read', async () => {
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const send = (id: number, target: string) => rawPost(endpoint.url, JSON.stringify({
+      jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'read', arguments: { paths: [target] } }
+    }), {}, agent);
+    try {
+      const allowed = await send(1001, '/workspace/notes.txt');
+      expect(allowed.status).toBe(200);
+      expect(allowed.reusedSocket).toBe(false);
+      expect(decode(allowed)).toMatchObject({ id: 1001 });
+      expect(textOf({ body: decode(allowed) })).toContain('note line 1');
+      // Observe the actual pool, not a sleep or an unbounded 'free' event.
+      await vi.waitFor(() => expect(Object.values(agent.freeSockets).flat(), 'reusable socket').toHaveLength(1), { timeout: 2_000 });
+      const denied = await send(1002, '/workspace/../private/passwords.txt');
+      expect(denied.status).toBe(200);
+      expect(denied.reusedSocket).toBe(true);
+      expect(decode(denied)).toMatchObject({ id: 1002 });
+      const text = textOf({ body: decode(denied) });
+      expect(text).toContain('ERROR');
+      expect(text).not.toContain('hunter2');
+    } finally { agent.destroy(); }
+  });
+
+  it.each(['GET', 'POST'] as const)('rejects an incomplete %s response instead of accepting or hanging on it', async (method) => {
+    // The fixture intentionally promises more bytes than it sends. A complete
+    // JSON-RPC response is required even when its TCP transport is interrupted.
+    let partialResponse: http.ServerResponse | undefined;
+    const server = http.createServer((req, res) => {
+      req.resume();
+      partialResponse = res;
+      res.writeHead(200, { 'content-length': '64' });
+      res.write('short');
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing test server port');
+    const url = `http://127.0.0.1:${address.port}/incomplete`;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Close only after the real client observed the short body. A pre-header
+      // reset or refused connection must not satisfy this regression.
+      const request = rawRequest(method, url, method === 'POST' ? '{}' : undefined, {}, undefined, bytes => {
+        if (bytes === 5) partialResponse?.destroy();
+      });
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('incomplete response was not reported')), 2_000);
+      });
+      await expect(Promise.race([request, deadline])).rejects.toThrow(/status=200 complete=false bytes=5\b/);
+    } finally {
+      if (timer) clearTimeout(timer);
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it('does not expose native paths from uncommon filesystem errors', () => {
     const error = Object.assign(new Error(`ELOOP: too many symbolic links, realpath '${approved}\\loop\\file.txt'`), {
       code: 'ELOOP',
