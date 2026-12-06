@@ -1,5 +1,7 @@
 # COS — current source and retained packages (2026-12-06 local)
 
+**07.12.2026 update:** source code `8522c0a85` adds recorded-source Compact & Resume reconciliation (1277 full adjacent + 132 filtered extension/content-script tests PASS; typecheck PASS). Not packaged; full verify and live acceptance remain open. Read-only process check now confirms the former staged `d8a8e741` path is running (`_cos-build-2.1.58-20261206-goal-resume/release/win-unpacked`); the previous running-path row below is historical. No launcher, selected or rollback changes in this task.
+
 | Role | Path relative to COS | Source |
 |---|---|---|
 | Primary source checkout | source/COS-FORK | main; code `b807605a2`, exact new staged source `d8a8e741c`, upstream `eefe930b`. Full verify exit 1 (13 478 PASS, 1 FAIL, 195 SKIP); separate renderer repeat 2/2 and native serial 33/33 PASS. |
