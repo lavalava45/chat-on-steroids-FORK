@@ -52,7 +52,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
-import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort } from '../../shared/session.js';
+import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort, type SessionSummary } from '../../shared/session.js';
 import { logInfo, logWarn } from '../logger.js';
 import {
   PRIME_ID,
@@ -77,7 +77,7 @@ import {
   readHandoff,
   refuseAutomaticCompactionNow,
   rebindSession,
-  withUnrecordedHandoffSource, withRecordedHandoffSource
+  withUnrecordedHandoffSource, withRecordedHandoffSource, withHandoffResponseRevision
 } from './store.js';
 
 /**
@@ -1033,15 +1033,15 @@ export async function releaseUndeliveredSourceDispatchNow(
  * This is the source-side counterpart to releasing a lost destination draft, except there is
  * nothing useful to retry automatically in chat A: a composer that rejected the instruction is
  * liable to survive reloads with the same stale draft and turn one bounded pickup schedule into
- * repeated UI churn. Both `not-attempted` and `attempted-unresolved` are pre-Send proofs; once
- * the dispatch fence has been crossed the outcome is ambiguous and only ChatGPT's marker or an
- * explicit user cancellation may end the transaction.
+ * repeated UI churn. Both pre-Send states prove no dispatch only while `askedAt` is null.
+ * A release based on a later document is not proof that an earlier accepted marker cannot
+ * arrive late. Keep that ticket available for reconciliation, explicit cancellation or expiry.
  */
 export async function abortContinuationSourceBeforeSendNow(token: string, reason: string,
   source: ContinuationAbortSource = 'source-send'): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary' || !sendUnattempted(entry.sourceSend)) {
+    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary' || !sendUnattempted(entry.sourceSend) || entry.askedAt !== null) {
       return false;
     }
     if (entry.automatic) await refuseAutomaticCompactionNow(entry.sessionId, entry.from, entry.sourceTurnId);
@@ -1057,7 +1057,7 @@ export async function abortContinuationSourceBeforeSendNow(token: string, reason
 }
 
 /** Binds the marked source prompt to ChatGPT's stable user-message identity. */
-export async function bindContinuationSourceMessageNow(token: string, messageId: string, progress?: number): Promise<boolean> {
+export async function bindContinuationSourceMessageNow(token: string, messageId: string, progress?: number, recordedOnly = false): Promise<boolean> {
   if (!messageId || messageId.length > 200) return false;
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
@@ -1086,7 +1086,7 @@ export async function bindContinuationSourceMessageNow(token: string, messageId:
       }));
       return true;
     };
-    return entry.sourceSend.state === 'attempted-unresolved'
+    return recordedOnly || entry.sourceSend.state === 'attempted-unresolved'
       ? (await withRecordedHandoffSource(entry.sessionId, entry.from, token, messageId, bind)) ?? false
       : bind();
   });
@@ -1221,7 +1221,13 @@ export async function bindContinuationDestinationMessageNow(
  * the retry carries the identical text or a re-observed variant of it: there is one brief for
  * this compaction, and it is the one already stored.
  */
-export async function attachSummary(token: string, text: string): Promise<Handoff | null> {
+export interface RecordedBriefProof {
+  anchor: string;
+  revision: number;
+  allowed?: (summary: Readonly<SessionSummary>) => boolean;
+}
+
+export async function attachSummary(token: string, text: string, proof?: RecordedBriefProof): Promise<Handoff | null> {
   const brief = text.trim();
   if (!brief) return null;
   return capture(token, brief, async (entry) =>
@@ -1231,7 +1237,7 @@ export async function attachSummary(token: string, text: string): Promise<Handof
       continuationToken: entry.token,
       sourceConversationId: entry.from,
       sourceTurnId: entry.sourceTurnId
-    })
+    }), proof
   );
 }
 
@@ -1330,7 +1336,7 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
 async function capture(
   token: string,
   text: string,
-  produce: (entry: Continuation) => Promise<Handoff>
+  produce: (entry: Continuation) => Promise<Handoff>, proof?: RecordedBriefProof
 ): Promise<Handoff | null> {
   sweep();
   const entry = byToken.get(token);
@@ -1366,15 +1372,23 @@ async function capture(
     const handoff = await produce(entry);
     const accepted = await withCheckpointLock(token, async () => {
       if (!isOpen(entry) || entry.state !== 'awaiting-summary') return false;
-      await transitionNow(entry, (current) => ({
-        ...current,
-        summary: handoff.text,
-        handoffId: handoff.id,
-        state: 'awaiting-chat',
-        error: null
-      }));
-      entry.handoff = handoff;
-      return true;
+      const commit = async () => {
+        if (!isOpen(entry) || entry.state !== 'awaiting-summary') return false;
+        await transitionNow(entry, (current) => ({
+          ...current,
+          summary: handoff.text,
+          handoffId: handoff.id,
+          state: 'awaiting-chat',
+          error: null
+        }));
+        entry.handoff = handoff;
+        return true;
+      };
+      if (!proof) return commit();
+      if (entry.sourceSend.state !== 'sent' || entry.sourceSend.messageId !== proof.anchor) return false;
+      // Lock order is checkpoint -> session, as for source dispatch and binding.
+      return (await withHandoffResponseRevision(entry.sessionId, entry.from, proof.revision,
+        async summary => !proof.allowed || proof.allowed(summary) ? commit() : false)) ?? false;
     });
     if (!accepted) return null;
     // The handoff file was written before the continuation WAL record, but it is deliberately

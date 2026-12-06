@@ -628,6 +628,29 @@ export async function withRecordedHandoffSource<T>(
   });
 }
 
+/** Recover only a unique, independently recorded source marker in the current chat. */
+export async function recordedHandoffSourceMessageId(id: string, conversationId: string, token: string): Promise<string | null> {
+  const entry = await ensureOpen(id);
+  await settleSessionWrites(id);
+  if (entry.summary.conversationId !== conversationId) return null;
+  const matches = [...entry.messages.values()].flatMap(message => {
+    if (message.kind !== 'user_message' || (message.conversationId && message.conversationId !== conversationId)) return [];
+    const marker = continuationMarkerOf(message.message.text);
+    return marker?.kind === 'HANDOFF' && marker.token === token ? [message.messageId] : [];
+  });
+  return matches.length === 1 ? matches[0] ?? null : null;
+}
+
+/** Commit a recorded response only while its exact journal revision still owns the chat. */
+export async function withHandoffResponseRevision<T>(id: string, conversationId: string, revision: number,
+  operation: (summary: Readonly<SessionSummary>) => Promise<T>): Promise<T | null> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'handoff response commit fence', async () => {
+    if (entry.summary.conversationId !== conversationId || entry.nextSeq !== revision) return null;
+    return operation(entry.summary);
+  });
+}
+
 /**
  * The summary is rewritten on a short delay rather than on every event. A long agent
  * session appends thousands of events; rewriting the summary for each one would turn
@@ -2543,8 +2566,9 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
  * generation in the same interval is Retry/regenerate reusing the question and is ambiguous.
  * Anything short of that is `pending`; nothing here picks the newest or the mounted answer.
  */
-export async function readHandoffResponse(sessionId: string, conversationId: string, anchorMessageId: string, token: string): Promise<
-  { status: 'complete'; text: string; messageId: string } | { status: 'pending' | 'ambiguous' }
+export async function readHandoffResponse(sessionId: string, conversationId: string, anchorMessageId: string, token: string,
+  currentOnly = false): Promise<
+  { status: 'complete'; text: string; messageId: string; revision: number } | { status: 'pending' | 'ambiguous' }
 > {
   const pending = { status: 'pending' } as const, ambiguous = { status: 'ambiguous' } as const;
   const entry = await ensureOpen(sessionId);
@@ -2553,13 +2577,20 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   if (entry.summary.conversationId !== conversationId) return pending;
   const anchor = entry.messages.get(`user_message\u0000${anchorMessageId}`);
   const marker = anchor?.kind === 'user_message' ? continuationMarkerOf(anchor.message.text) : null;
-  if (!anchor || marker?.kind !== 'HANDOFF' || marker.token !== token) return pending;
+  if (anchor?.kind !== 'user_message' || (anchor.conversationId && anchor.conversationId !== conversationId) || marker?.kind !== 'HANDOFF' || marker.token !== token) return pending;
+  if (await recordedHandoffSourceMessageId(sessionId, conversationId, token) !== anchorMessageId) return ambiguous;
   const events = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, {
     kinds: ['turn_start', 'turn_end', 'user_message', 'assistant_message'], after: positionOf(anchor), orderByOrigin: true
   });
   if (entry.nextSeq !== revision || events.length >= MAX_EVENT_TAIL) return pending;
   const turns = entry.summary.timelineTurns;
-  const next = events.findIndex(event => event.kind === 'user_message' && !injectedUserMessage(event, turns));
+  // Presentation groups can move an answer across a later question. Bound capture by
+  // durable first appearance instead; another handoff marker is a question boundary
+  // even if an input receipt classified that message as an injected instruction.
+  events.sort((a, b) => positionOf(a) - positionOf(b) || a.seq - b.seq);
+  const next = events.findIndex(event => event.kind === 'user_message' &&
+    (continuationMarkerOf(event.message.text) !== null || !injectedUserMessage(event, turns)));
+  if (currentOnly && next >= 0) return pending;
   // The source turn can end after the handoff was sent: an interrupted or stopped turn whose end
   // the page reports only on its next load. That end belongs to the turn before the request, so a
   // bare `turn_end` of a turn with no start and no answer in this interval is not a second answer.
@@ -2578,6 +2609,10 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   const [generation] = generations;
   const boundary = interval.filter(event => event.kind === 'turn_start' || event.kind === 'turn_end').at(-1);
   if (!generation || boundary?.kind !== 'turn_end' || boundary.outcome !== 'completed') return pending;
+  // A final recorded under a different native question cannot be used for this
+  // token. In particular, never reuse a previous handoff's generation after a retry.
+  const question = turns?.[generation]?.questionId;
+  if (question !== anchorMessageId && (currentOnly || question !== undefined)) return ambiguous;
   const finals = interval.filter((event): event is Extract<SessionEvent, { kind: 'assistant_message' }> =>
     event.kind === 'assistant_message' && event.final === true && !!event.messageId && !!event.message.text.trim());
   if (finals.length > 1) return ambiguous;
@@ -2586,7 +2621,7 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   const text = final.message.truncated
     ? final.message.assetId ? await readOverflowText(sessionId, final.message.assetId) : null
     : final.message.text;
-  return text?.trim() ? { status: 'complete', text, messageId: final.messageId! } : pending;
+  return entry.nextSeq === revision && text?.trim() ? { status: 'complete', text, messageId: final.messageId!, revision } : pending;
 }
 
 /** Recorded local execution, not a native tool label or a request-id sighting alone. */
