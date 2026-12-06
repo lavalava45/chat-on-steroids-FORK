@@ -4233,11 +4233,32 @@ describe('automatic compaction', () => {
       await request('POST', '/compact', { body: { conversationId, token: ticket.token, sourceDispatch: true } });
     } else {
       await request('POST', '/compact', { body: { conversationId, cancel: true } });
+      expect(continuationByToken(ticket.token)).toMatchObject({
+        state: 'aborted', abortEvidence: { source: 'user-page-cancel', phase: 'awaiting-summary' }
+      });
       if (scenario === 'replaced') await request('POST', '/compact', { body: { conversationId, ticket: true } });
     }
     expect((await request('POST', '/repairs/claim', { body: { token: repair.token } })).body.allowed).toBe(false);
     const after = await request('GET', '/status');
     expect(after.body.repairs?.some((row: { token: string }) => row.token === repair.token)).toBe(false);
+  });
+
+  it.each([
+    ['page', 'user-page-cancel'],
+    ['app', 'user-app-cancel']
+  ] as const)('logs the pre-abort phase when a queued resume is cancelled from the %s', async (origin, source) => {
+    await pair();
+    const from = randomUUID();
+    const { sessionId, token: continuation } = await compactedSession(from, 'preserve the current work');
+    expect(queueResume(sessionId, continuation)).not.toBeNull();
+    if (origin === 'page') {
+      await request('POST', '/compact', { body: { conversationId: from, cancel: true } });
+    } else {
+      expect(cancelResume(sessionId, source)).toBe(true);
+    }
+    expect(getLog().some(entry => entry.message.includes(
+      `bridge: cancelled the queued fresh chat for ${sessionId} (source=${source}, phase=awaiting-chat)`
+    ))).toBe(true);
   });
 
   it('logs once, in words, why the page held a handed repair, and hands nothing out for that report', async () => {

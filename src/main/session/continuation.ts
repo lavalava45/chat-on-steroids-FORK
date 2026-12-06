@@ -134,6 +134,38 @@ export type ContinuationState =
   | 'committed'
   | 'aborted';
 
+/** Who retired a continuation and which durable phase it had reached. Legacy WALs have no evidence. */
+export type ContinuationAbortSource =
+  | 'user-page-cancel'
+  | 'user-page-auto-off'
+  | 'user-app-cancel'
+  | 'user-stop'
+  | 'automatic-policy'
+  | 'maintenance'
+  | 'saved-summary'
+  | 'handoff-validation'
+  | 'browser-ack'
+  | 'browser-start'
+  | 'browser-command-retired'
+  | 'source-send'
+  | 'timeout'
+  | 'recovery'
+  | 'unspecified';
+
+export interface ContinuationAbortEvidence {
+  source: ContinuationAbortSource;
+  /** State immediately before the terminal abort, not the resulting `aborted` state. */
+  phase: ContinuationState;
+  at: number;
+}
+
+const ABORT_SOURCES = new Set<ContinuationAbortSource>([
+  'user-page-cancel', 'user-page-auto-off', 'user-app-cancel', 'user-stop', 'automatic-policy', 'maintenance', 'saved-summary',
+  'handoff-validation', 'browser-ack', 'browser-start', 'browser-command-retired', 'source-send',
+  'timeout', 'recovery', 'unspecified'
+]);
+const ABORT_PHASES = new Set<ContinuationState>(['awaiting-summary', 'awaiting-chat', 'claimed', 'committing']);
+
 /**
  * The four durable positions of one prompt, in order.
  *
@@ -268,6 +300,7 @@ interface Continuation {
   sourceSend: ContinuationSendCheckpoint;
   destinationSend: ContinuationDestinationCheckpoint;
   error: string | null;
+  abortEvidence: ContinuationAbortEvidence | null;
 }
 
 /** At most one continuation per session, and at most one open per prime chat. */
@@ -306,6 +339,8 @@ interface ContinuationRecord {
   sourceSend?: ContinuationSendCheckpoint;
   destinationSend?: ContinuationDestinationCheckpoint;
   error: string | null;
+  /** Optional for compatibility with every earlier version of the continuation WAL. */
+  abortEvidence?: ContinuationAbortEvidence | null;
 }
 
 export interface ContinuationSnapshot {
@@ -334,7 +369,8 @@ function durableRecord(entry: Continuation): ContinuationRecord {
     claimedBy: entry.claimedBy,
     sourceSend: { ...entry.sourceSend },
     destinationSend: { ...entry.destinationSend },
-    error: entry.error
+    error: entry.error,
+    abortEvidence: entry.abortEvidence ? { ...entry.abortEvidence } : null
   };
 }
 
@@ -405,6 +441,7 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
     ? { ...record.destinationSend }
     : { state: 'not-attempted', conversationId: null, messageId: null };
   entry.error = record.error;
+  entry.abortEvidence = record.abortEvidence ? { ...record.abortEvidence } : null;
   if (entry.askedAt === null && handoffAsked(entry)) {
     entry.askedAt = typeof record.askedAt === 'number' && Number.isFinite(record.askedAt) ? record.askedAt : Date.now();
   }
@@ -475,6 +512,7 @@ export interface ContinuationView {
   state: ContinuationState;
   handoffId: string | null;
   error: string | null;
+  abortEvidence: ContinuationAbortEvidence | null;
   openedAt: number;
   automatic: boolean;
   /** When the brief request first went on its way, or null while it has not. */
@@ -500,7 +538,8 @@ const view = (entry: Continuation): ContinuationView => ({
   askedAt: entry.askedAt,
   project: entry.project,
   sourceSend: { ...entry.sourceSend },
-  destinationSend: { ...entry.destinationSend }
+  destinationSend: { ...entry.destinationSend },
+  abortEvidence: entry.abortEvidence ? { ...entry.abortEvidence } : null
 });
 
 /** Whether the brief has been asked for: the request is on its way, went out, or was answered. */
@@ -552,7 +591,8 @@ function sweep(): void {
     if (expired(entry)) {
       abortContinuation(
         entry.token,
-        entry.automatic ? 'the handover never landed and was given up on' : 'it took too long and was given up on'
+        entry.automatic ? 'the handover never landed and was given up on' : 'it took too long and was given up on',
+        'timeout'
       );
     }
   }
@@ -825,7 +865,8 @@ function makeContinuation(sessionId: string, fromConversationId: string, automat
     to: null,
     sourceSend: { state: 'not-attempted', messageId: null },
     destinationSend: { state: 'not-attempted', conversationId: null, messageId: null },
-    error: null
+    error: null,
+    abortEvidence: null
   };
 }
 
@@ -996,16 +1037,20 @@ export async function releaseUndeliveredSourceDispatchNow(
  * the dispatch fence has been crossed the outcome is ambiguous and only ChatGPT's marker or an
  * explicit user cancellation may end the transaction.
  */
-export async function abortContinuationSourceBeforeSendNow(token: string, reason: string): Promise<boolean> {
+export async function abortContinuationSourceBeforeSendNow(token: string, reason: string,
+  source: ContinuationAbortSource = 'source-send'): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary' || !sendUnattempted(entry.sourceSend)) {
       return false;
     }
     if (entry.automatic) await refuseAutomaticCompactionNow(entry.sessionId, entry.from, entry.sourceTurnId);
-    await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }));
+    const phase = entry.state;
+    const at = Date.now();
+    await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason,
+      abortEvidence: { source, phase: current.state, at } }));
     cancelPrimeTransfer(entry.from);
-    logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned before source Send — ${reason}`);
+    logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned before source Send — ${reason} (source=${source}, phase=${phase})`);
     noteAbandoned(entry, reason);
     return true;
   });
@@ -1262,11 +1307,11 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
     handoff = await attachSummary(entry.token, brief);
   } catch (err) {
     if (!(err instanceof HandoffBudgetError)) throw err;
-    await abortContinuationNow(entry.token, err.message);
+    await abortContinuationNow(entry.token, err.message, undefined, false, 'saved-summary');
     return null;
   }
   if (!handoff) {
-    await abortContinuationNow(entry.token, 'the saved summary could not be stored again');
+    await abortContinuationNow(entry.token, 'the saved summary could not be stored again', undefined, false, 'saved-summary');
     return null;
   }
   logInfo(`continuation ${entry.token.slice(0, 8)} reopened from handoff ${handoffId} as ${handoff.id}`);
@@ -1541,7 +1586,11 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
   if (session.conversationId !== entry.from) {
     const reason = 'the local session is attached to an unexpected chat, so recovery refused to guess';
     try {
-      await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }));
+      const phase = entry.state;
+      const at = Date.now();
+      await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason,
+        abortEvidence: { source: 'recovery', phase: current.state, at } }));
+      logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned during recovery — ${reason} (source=recovery, phase=${phase})`);
     } catch {
       return { status: 'retryable', reason };
     }
@@ -1608,7 +1657,11 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
     if (after && after.conversationId !== entry.from) {
       const reason = 'the local session changed ownership while the continuation was committing';
       try {
-        await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }));
+        const phase = entry.state;
+        const at = Date.now();
+        await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason,
+          abortEvidence: { source: 'recovery', phase: current.state, at } }));
+        logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned during recovery — ${reason} (source=recovery, phase=${phase})`);
       } catch {
         return { status: 'retryable', reason };
       }
@@ -1765,17 +1818,20 @@ export async function commitContinuation(token: string, toConversationId: string
  * still going to land — the session would move on disk while the swarm stayed behind. The
  * commit either succeeds, or restores a claimable state itself and can be aborted then.
  */
-export function abortContinuation(token: string, reason: string): boolean {
+export function abortContinuation(token: string, reason: string, source: ContinuationAbortSource = 'unspecified'): boolean {
   const entry = byToken.get(token);
   if (!entry || entry.state === 'committing' || commitLocks.has(token) || checkpointLocks.has(token)) return false;
   if (entry.state === 'committed' || entry.state === 'aborted') return false;
+  const phase = entry.state;
+  const at = Date.now();
   entry.state = 'aborted';
   entry.touchedAt = Math.max(entry.touchedAt, Date.now());
   entry.error = reason;
+  entry.abortEvidence = { source, phase, at };
   endResumeClaim(entry.token);
   cancelPrimeTransfer(entry.from);
   changed();
-  logWarn(`continuation ${entry.token.slice(0, 8)} abandoned — ${reason}`);
+  logWarn(`continuation ${entry.token.slice(0, 8)} abandoned — ${reason} (source=${source}, phase=${phase})`);
   noteAbandoned(entry, reason);
   return true;
 }
@@ -1789,8 +1845,25 @@ function noteAbandoned(entry: Continuation, reason: string): void {
   void recordNote(entry.sessionId, `Compact & Resume abandoned — ${reason}`, entry.token);
 }
 
+function markRecoveredAbort(entry: Continuation, reason: string, at = Date.now()): void {
+  const phase = entry.state;
+  entry.state = 'aborted';
+  entry.error = reason;
+  entry.abortEvidence = { source: 'recovery', phase, at };
+}
+
+function restoredAbortEvidence(value: unknown, now: number): ContinuationAbortEvidence | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.source !== 'string' || !ABORT_SOURCES.has(row.source as ContinuationAbortSource) ||
+      typeof row.phase !== 'string' || !ABORT_PHASES.has(row.phase as ContinuationState) ||
+      typeof row.at !== 'number' || !Number.isFinite(row.at) || row.at < 0 || row.at > now) return null;
+  return { source: row.source as ContinuationAbortSource, phase: row.phase as ContinuationState, at: row.at };
+}
+
 /** Durable abort for user-visible cancellation paths. */
-export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[], onlyWhileAwaitingSummary = false): Promise<boolean> {
+export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[],
+  onlyWhileAwaitingSummary = false, source: ContinuationAbortSource = 'unspecified'): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
@@ -1807,9 +1880,12 @@ export async function abortContinuationNow(token: string, reason: string, onlyWh
         await refuseAutomaticCompactionNow(entry.sessionId, entry.from, source.activeTurnId ?? entry.sourceTurnId);
       }
     }
-    await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }));
+    const phase = entry.state;
+    const at = Date.now();
+    await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason,
+      abortEvidence: { source, phase: current.state, at } }));
     cancelPrimeTransfer(entry.from);
-    logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned — ${reason}`);
+    logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned — ${reason} (source=${source}, phase=${phase})`);
     noteAbandoned(entry, reason);
     return true;
   });
@@ -1835,6 +1911,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
   byToken.clear();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.entries)) return;
   const now = Date.now();
+  const recoveredAborts: Continuation[] = [];
   const validStates = new Set<ContinuationState>([
     'awaiting-summary',
     'awaiting-chat',
@@ -1913,7 +1990,8 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
                   : null
             }
           : { state: 'not-attempted', conversationId: null, messageId: null },
-      error: typeof raw.error === 'string' ? raw.error : null
+      error: typeof raw.error === 'string' ? raw.error : null,
+      abortEvidence: raw.state === 'aborted' ? restoredAbortEvidence(raw.abortEvidence, now) : null
     };
     if (handoffAsked(entry) || (entry.sourceSend.state === 'attempted-unresolved' && typeof raw.askedAt === 'number' && Number.isFinite(raw.askedAt))) {
       // A record from before the automatic deadline existed starts its clock at this
@@ -1984,19 +2062,17 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         }
       } else if (entry.state === 'committing' && session && session.conversationId === entry.from) {
         if (!entry.handoff) {
-          entry.state = 'aborted';
           entry.to = null;
-          entry.error = handoffProvenanceConflict
+          markRecoveredAbort(entry, handoffProvenanceConflict
             ? 'The saved handoff belongs to a different continuation.'
-            : 'The saved handoff could not be recovered.';
+            : 'The saved handoff could not be recovered.');
           cancelPrimeTransfer(entry.from);
         } else if (waitingExpired) {
           // The WAL proves the durable session move never landed. Restart must not turn an
           // already-expired ten-minute transaction into a fresh one merely because its
           // ephemeral transfer lock disappeared with the process.
-          entry.state = 'aborted';
           entry.to = null;
-          entry.error = 'Recovery found the continuation had already expired before the durable session move.';
+          markRecoveredAbort(entry, 'Recovery found the continuation had already expired before the durable session move.');
           cancelPrimeTransfer(entry.from);
         } else {
           thawPrimeTransfer(entry.from);
@@ -2012,8 +2088,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         // finished transaction and cancelling a transfer that had already committed.
         logInfo(`continuation ${entry.token.slice(0, 8)} stays committed although its session moved on again`);
       } else {
-        entry.state = 'aborted';
-        entry.error = 'Recovery found an unexpected session attachment and refused to guess a chat.';
+        markRecoveredAbort(entry, 'Recovery found an unexpected session attachment and refused to guess a chat.');
         cancelPrimeTransfer(entry.from);
       }
     } else if (entry.state !== 'aborted') {
@@ -2021,16 +2096,14 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         // Terminal records are retained up to 2× TTL so duplicate/replayed acknowledgements can
         // still be answered consistently, but a nonterminal wait gets only the actual 10-minute
         // lifetime. In particular, never mint a fresh prime-transfer lease on restart.
-        entry.state = 'aborted';
-        entry.error = 'Recovery found the continuation had already expired.';
+        markRecoveredAbort(entry, 'Recovery found the continuation had already expired.');
         cancelPrimeTransfer(entry.from);
       // A stored brief is required for every post-capture state. Missing/corrupt durable
       // handoff data is not an empty valid brief and must not be typed into a new chat.
       } else if (entry.state !== 'awaiting-summary' && !entry.handoff) {
-        entry.state = 'aborted';
-        entry.error = handoffProvenanceConflict
+        markRecoveredAbort(entry, handoffProvenanceConflict
           ? 'The saved handoff belongs to a different continuation.'
-          : 'The saved handoff could not be recovered.';
+          : 'The saved handoff could not be recovered.');
         cancelPrimeTransfer(entry.from);
       } else {
         beginPrimeTransfer(entry.from);
@@ -2040,7 +2113,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     // not the last progress of the expired transaction. Never renew old terminals.
     if (entry.state === 'aborted' && raw.state !== 'aborted') {
       entry.touchedAt = Math.max(entry.touchedAt, now);
-      noteAbandoned(entry, entry.error ?? 'Recovery abandoned the continuation.');
+      recoveredAborts.push(entry);
     }
     // A continuation recovered still holding its claim is a move that has not landed yet, and
     // the replacement chat may be sitting in a tab about to report in. Nothing re-arms the
@@ -2059,6 +2132,13 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
   }
   try {
     await changedNow();
+    for (const entry of recoveredAborts) {
+      const evidence = entry.abortEvidence;
+      if (evidence) {
+        logWarn(`continuation ${entry.token.slice(0, 8)} durably abandoned during recovery — ${entry.error ?? 'Recovery abandoned the continuation.'} (source=${evidence.source}, phase=${evidence.phase})`);
+      }
+      noteAbandoned(entry, entry.error ?? 'Recovery abandoned the continuation.');
+    }
   } catch (err) {
     // Broken recovery state must not prevent the whole app from opening. New commits still
     // require an immediate durable write and therefore continue to fail closed.

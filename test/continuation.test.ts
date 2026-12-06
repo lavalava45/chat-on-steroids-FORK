@@ -301,6 +301,19 @@ describe('capturing the brief', () => {
     expect((await getSession(sessionId))?.autoCompactionRefusal).toBeUndefined();
   });
 
+  it('persists the cancellation source and pre-abort phase across WAL restore', async () => {
+    const { token } = await readyContinuation();
+    expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+    expect(await abortContinuationNow(token, 'cancelled', undefined, false, 'user-page-cancel')).toBe(true);
+    const before = continuationByToken(token)?.abortEvidence;
+    expect(before).toMatchObject({ source: 'user-page-cancel', phase: 'awaiting-chat', at: expect.any(Number) });
+    const snapshot = snapshotContinuations();
+    expect(snapshot.entries.find(row => row.token === token)?.abortEvidence).toEqual(before);
+    await restoreContinuations(null);
+    await restoreContinuations(snapshot);
+    expect(continuationByToken(token)?.abortEvidence).toEqual(before);
+  });
+
   it('retains the automatic ticket if its cancellation refusal cannot be persisted', async () => {
     const summary = await createSession({ title: 'cancel write failure', conversationId: CHAT_A });
     const ticket = await openContinuationNow(summary.id, CHAT_A, true);
@@ -1242,6 +1255,8 @@ describe('the swarm handover', () => {
     vi.useFakeTimers();
     const openedAt = Date.now();
     const summary = await createSession({ title: 'expired restore', conversationId: CHAT_A });
+    const { getLog } = await import('../src/main/logger.js');
+    const logStart = getLog().length;
     spawn({ workers: [{ task: 'read the tests' }], caller: { conversationId: CHAT_A } });
 
     vi.setSystemTime(openedAt + CONTINUATION_WRITING_TTL_MS + 1);
@@ -1270,11 +1285,42 @@ describe('the swarm handover', () => {
     // continuation, so losing the prime browser view pauses the run rather than destroying it.
     // A recovered terminal is now retained for the UI's failure explanation;
     // it must never become an open transaction or renew its transfer lease.
-    expect(continuationByToken('expired-wait-token')).toMatchObject({ state: 'aborted', error: 'Recovery found the continuation had already expired.' });
+    expect(continuationByToken('expired-wait-token')).toMatchObject({
+      state: 'aborted', error: 'Recovery found the continuation had already expired.',
+      abortEvidence: { source: 'recovery', phase: 'awaiting-summary' }
+    });
+    expect(getLog().slice(logStart).some(entry => entry.message.includes(
+      'durably abandoned during recovery — Recovery found the continuation had already expired. (source=recovery, phase=awaiting-summary)'
+    ))).toBe(true);
     expect(continuationForSession(summary.id)).toBeNull();
     expect(compactingConversation(CHAT_A)).toBeNull();
     expect(primeConversationGone(CHAT_A)).toBe(false);
     expect(swarmRunning()).toBe(true);
+  });
+
+  it('does not log a recovered abort as durable when the repaired WAL write fails', async () => {
+    vi.useFakeTimers();
+    const openedAt = Date.now();
+    const summary = await createSession({ title: 'failed expired restore', conversationId: CHAT_A });
+    const durable = await import('../src/main/durable.js');
+    const { getLog } = await import('../src/main/logger.js');
+    const logStart = getLog().length;
+    vi.setSystemTime(openedAt + CONTINUATION_WRITING_TTL_MS + 1);
+    vi.spyOn(durable, 'writeDurableNow').mockRejectedValueOnce(new Error('disk full'));
+    await restoreContinuations({
+      version: 1,
+      savedAt: openedAt,
+      entries: [{
+        token: 'failed-expired-wait-token', sessionId: summary.id, from: CHAT_A, to: null, openedAt,
+        state: 'awaiting-summary', summary: '', handoffId: null, claimedBy: null, armed: false, error: null
+      }]
+    });
+    expect(continuationByToken('failed-expired-wait-token')).toMatchObject({
+      state: 'aborted', abortEvidence: { source: 'recovery', phase: 'awaiting-summary' }
+    });
+    const messages = getLog().slice(logStart).map(entry => entry.message);
+    expect(messages.some(message => message.includes('continuation recovery could not persist its repaired snapshot'))).toBe(true);
+    expect(messages.some(message => message.includes('durably abandoned during recovery'))).toBe(false);
   });
 
   it('keeps an automatic ticket open past ordinary continuation deadlines and restart', async () => {

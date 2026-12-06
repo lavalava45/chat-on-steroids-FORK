@@ -261,7 +261,8 @@ import {
   repairPrimeFromResumeShadow,
   resetContinuationsForTests,
   sendUnattempted,
-  type ContinuationSendState
+  type ContinuationSendState,
+  type ContinuationAbortSource
 } from './session/continuation.js';
 import type { ContinuationView } from './session/continuation.js';
 import { noteResumeOpening } from './session/resume-gate.js';
@@ -2769,7 +2770,7 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
   try {
     // A ticket whose brief was written and whose new chat never reported back is claimed, not waiting for a summary:
     // it ends here so the saved summary can open the chat it was owed (the new chat's send was never replayed).
-    if (opening && !await cancelResumeNow(entry.sessionId)) return skip('its ticket could not be ended');
+    if (opening && !await cancelResumeNow(entry.sessionId, undefined, 'cancelled', undefined, 'saved-summary')) return skip('its ticket could not be ended');
     await resumeFromSavedSummary(entry.sessionId, session.lastHandoffId);
     logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} ${why}; ` +
       `the ${goalSwitchFor(entry.from).mode} chat continues in a new chat from saved summary ${session.lastHandoffId}`);
@@ -2806,7 +2807,7 @@ async function releaseNormalChatFromSilentTicket(entry: { token: string; session
   // this check and the first read inside cancelResumeNow.
   if (continuationForSession(entry.sessionId)?.token !== entry.token) return refuse('another ticket owns the chat now');
   // The new chat may have reported its message since the sweep read the ticket: the guard reads that under the lock.
-  if (!await cancelResumeNow(entry.sessionId, ['dispatched-unresolved'], SILENT_TICKET_RELEASED_NOTE)) return refuse('its ticket could not be ended, or its new chat reported meanwhile');
+  if (!await cancelResumeNow(entry.sessionId, ['dispatched-unresolved'], SILENT_TICKET_RELEASED_NOTE, undefined, 'maintenance')) return refuse('its ticket could not be ended, or its new chat reported meanwhile');
   logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} opened its new chat but it never reported back; ` +
     'the chat is released and keeps its saved summary');
   return true;
@@ -2987,7 +2988,7 @@ async function endOwnWorkAfterStopImpl(sessionId: string, expectedTurnId: string
   await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${from}`);
   if (armed) ended.push('Goal or Loop');
   if (continuationForSession(sessionId)) {
-    if (await cancelResumeNow(sessionId)) ended.push('a pending Compact & Resume');
+    if (await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-stop')) ended.push('a pending Compact & Resume');
     else { resumeGoesOn = true; logInfo(`bridge: Stop in ${id} came too late for its Compact & Resume, which was already moving the chat; it goes on`); }
   }
   // The named turn's silence recovery ends with it, so no new Continue is filed for that turn; another
@@ -3070,7 +3071,7 @@ async function stopSessionTurnImpl(sessionId: string, expectedTurnId: string,
     }
     await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`);
     await assertCurrent();
-    if (continuationForSession(sessionId)) { await cancelResumeNow(sessionId); await assertCurrent(); }
+    if (continuationForSession(sessionId)) { await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-stop'); await assertCurrent(); }
   }
   const userMessageId = await stopUserAnchor(sessionId, expectedTurnId);
   await assertCurrent();
@@ -3390,7 +3391,7 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   if (waiting && options.refuseIfCompacting) throw new Error('a Compact & Resume is under way');
   if (waiting && waiting.state === 'awaiting-summary' && !waiting.handoffId) {
     logInfo(`bridge: ${sessionId} continues from saved summary ${handoffId}; the Compact & Resume still waiting for ChatGPT's summary is cancelled`);
-    await cancelResumeNow(sessionId);
+    await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'saved-summary');
   }
   const opened = await reopenWithHandoffNow(sessionId, handoffId);
   if (!opened) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
@@ -3401,7 +3402,7 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
 }
 export async function cancelSessionCompaction(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
-  await cancelResumeNow(sessionId);
+  await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-app-cancel');
   notifyBrowserActivity(id);
   changed();
   return sessionControlsFor(sessionId);
@@ -4938,7 +4939,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       sleptWorker.sleptAt !== null && live.activeTurnStartedAt !== null && live.activeTurnStartedAt <= sleptWorker.sleptAt;
     const pendingStop = !superseded && summary?.conversationId === id && summary.activeTurnId === live.activeTurnId && stopRequestedFor(id, live.activeTurnId)
       ? commands.find(command => command.spec.type === 'stop' && command.spec.sessionId === live!.sessionId && command.spec.turnId === live!.activeTurnId) : undefined;
-    if (!automaticCompactionAllowed(summary)) await cancelAutomaticResumesNow(live.sessionId);
+    if (!automaticCompactionAllowed(summary)) await cancelAutomaticResumesNow(live.sessionId, 'automatic-policy');
     // Worker chats and user-blocked chats alike: neither may auto-compact — see goalBlockReason.
     const workerBlocked = goalFencedChat(id);
     const recordedQuestionId = live.activeTurnId && !sleptOverTurn ? summary?.timelineTurns?.[live.activeTurnId]?.questionId ?? null : null;
@@ -5272,7 +5273,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (checkpoint?.automatic &&
         (body['sourceAttempt'] === true || body['sourceDispatch'] === true || body['destinationAttempt'] === true || body['destinationDispatch'] === true) &&
         !automaticCompactionAllowed(await getSession(checkpoint.sessionId))) {
-      await cancelAutomaticResumesNow(checkpoint.sessionId);
+      await cancelAutomaticResumesNow(checkpoint.sessionId, 'automatic-policy');
       return json(res, 409, { error: 'automatic_compaction_disabled' }, origin);
     }
     // ChatGPT has not assigned the replacement conversation yet. Its irreversible Send fence
@@ -5534,7 +5535,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['cancel'] === true) {
       let cancelled = false;
       try {
-        cancelled = await cancelResumeNow(sessionId);
+        cancelled = await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-page-cancel');
       } catch (err) {
         logWarn(`bridge: could not durably cancel Compact & Resume for ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
         return json(res, 503, { error: 'resume_cancel_not_durable', retryable: true, sessionId }, origin);
@@ -5545,7 +5546,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const autoAllowed = automaticCompactionAllowed(await getSession(sessionId));
     if (!autoAllowed) {
       const pending = continuationForSession(sessionId);
-      await cancelAutomaticResumesNow(sessionId);
+      await cancelAutomaticResumesNow(sessionId, 'automatic-policy');
       if (body['automatic'] === true || (pending?.automatic && body['ticket'] !== true)) {
         return json(res, 409, { error: 'automatic_compaction_disabled', sessionId }, origin);
       }
@@ -6088,7 +6089,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       : null;
     if (auto === false) {
       try {
-        await cancelAutomaticResumesNow();
+        await cancelAutomaticResumesNow(undefined, 'user-page-auto-off');
       } catch (err) {
         logWarn(`bridge: Auto Off could not durably cancel its compaction ticket(s) — ${err instanceof Error ? err.message : String(err)}`);
         return json(res, 503, { error: 'auto_compaction_cancel_not_durable', retryable: true }, origin);
@@ -6687,7 +6688,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             return json(res, 503, { error: 'resume_commit_not_abortable', retryable: true }, origin);
           }
           try {
-            const aborted = await abortContinuationNow(command.spec.token, result.reason);
+            const aborted = await abortContinuationNow(command.spec.token, result.reason, undefined, false, 'browser-ack');
             const afterAbort = continuationByToken(command.spec.token);
             if (!aborted && afterAbort?.state !== 'aborted') {
               if (afterAbort?.state === 'committing' || afterAbort?.state === 'committed') {
@@ -6823,7 +6824,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       } else {
         const why = error ? `the browser could not start the chat — ${error}` : 'the browser could not start the chat';
         try {
-          const aborted = await abortContinuationNow(command.spec.token, why);
+          const aborted = await abortContinuationNow(command.spec.token, why, undefined, false, 'browser-start');
           const afterAbort = continuationByToken(command.spec.token);
           if (!aborted && afterAbort?.state !== 'aborted') {
             if (afterAbort?.state === 'committing' || afterAbort?.state === 'committed') {
@@ -8171,10 +8172,10 @@ function contextView(autoAllowed = true): {
  * transaction is what makes a brief still being written land nowhere, and the session stays
  * attached to the chat it is in.
  */
-export function cancelResume(sessionId: string): boolean {
+export function cancelResume(sessionId: string, source: ContinuationAbortSource = 'unspecified'): boolean {
   const token = sessionTokens.get(sessionId);
   const entry = continuationForSession(sessionId) ?? (token ? continuationByToken(token) : null);
-  const aborted = entry ? abortContinuation(entry.token, 'cancelled') : false;
+  const aborted = entry ? abortContinuation(entry.token, 'cancelled', source) : false;
   const queued = resumeCommandFor(sessionId, entry?.token ?? token);
   const afterAbort = entry ? continuationByToken(entry.token) : null;
   if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) {
@@ -8188,7 +8189,7 @@ export function cancelResume(sessionId: string): boolean {
     if (queued.timer) clearTimeout(queued.timer);
     queued.timer = null;
     persistCommands();
-    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId}`);
+    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId} (source=${source}, phase=${afterAbort?.abortEvidence?.phase ?? 'unknown'})`);
   }
   if (!aborted && !queued) return false;
   changed();
@@ -8202,7 +8203,7 @@ export function cancelResume(sessionId: string): boolean {
  */
 export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: readonly ContinuationSendState[],
   /** Why the ticket ended, as the timeline's note says it. */
-  reason = 'cancelled', expectedBriefToken?: string): Promise<boolean> {
+  reason = 'cancelled', expectedBriefToken?: string, source: ContinuationAbortSource = 'unspecified'): Promise<boolean> {
   const token = expectedBriefToken ?? sessionTokens.get(sessionId);
   const entry = expectedBriefToken ? continuationByToken(expectedBriefToken) : continuationForSession(sessionId) ?? (token ? continuationByToken(token) : null);
   if (expectedBriefToken && (entry?.sessionId !== sessionId || entry.state !== 'awaiting-summary')) return false;
@@ -8210,11 +8211,13 @@ export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: 
 
   if (entry?.state === 'committing' || entry?.state === 'committed') return false;
   let aborted = false;
+  let abortPhase = entry?.abortEvidence?.phase ?? 'unknown';
   if (entry && entry.state !== 'aborted') {
-    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination, expectedBriefToken !== undefined);
+    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination, expectedBriefToken !== undefined, source);
     // A guarded cancel that was refused leaves the ticket and its queued command as they are.
     if ((onlyWhileDestination || expectedBriefToken) && !aborted) return false;
     const afterAbort = continuationByToken(entry.token);
+    abortPhase = afterAbort?.abortEvidence?.phase ?? 'unknown';
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;
   }
   const queued = resumeCommandFor(sessionId, targetToken);
@@ -8232,7 +8235,7 @@ export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: 
       // The abort already landed; durable.ts will retry persisting its retirement.
       logWarn(`bridge: resume ${sessionId} was aborted but its command retirement will retry — ${err instanceof Error ? err.message : String(err)}`);
     }
-    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId}`);
+    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId} (source=${source}, phase=${abortPhase})`);
     return true;
   }) : false;
   // The write gate must be clear when delivery looks for the next command.
@@ -8248,12 +8251,12 @@ export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: 
 }
 
 /** Auto Off owns only threshold-created tickets; manual Compact & Resume remains explicit. */
-async function cancelAutomaticResumesNow(sessionId?: string): Promise<number> {
+async function cancelAutomaticResumesNow(sessionId?: string, source: ContinuationAbortSource = 'automatic-policy'): Promise<number> {
   let cancelled = 0;
   for (const entry of pendingContinuations()) {
     if (!entry.automatic) continue;
     if (sessionId && entry.sessionId !== sessionId) continue;
-    if (await cancelResumeNow(entry.sessionId)) cancelled += 1;
+    if (await cancelResumeNow(entry.sessionId, undefined, 'cancelled', undefined, source)) cancelled += 1;
     compactionWatch.delete(entry.from);
     if (repairsInFlight.get(entry.from)?.reason === 'compaction') repairsInFlight.delete(entry.from);
   }
@@ -8480,7 +8483,7 @@ async function abortRejectedResume(token: string, reason: string): Promise<boole
   const state = continuationByToken(token);
   if (!state || state.state === 'committing' || state.state === 'committed' || state.state === 'aborted') return false;
   try {
-    return await abortContinuationNow(token, reason);
+    return await abortContinuationNow(token, reason, undefined, false, 'browser-ack');
   } catch (err) {
     logWarn(`bridge: could not durably abort the refused resume ${state.sessionId} — ${err instanceof Error ? err.message : String(err)}`);
     return false;
@@ -8586,7 +8589,7 @@ async function captureCompactionBrief(
     logWarn(`bridge: refused the compaction brief for ${sessionId} — ${reason}`);
     try {
       // A delayed capture refusal must never cancel a successor ticket for this session.
-      const cancelled = await cancelResumeNow(sessionId, undefined, reason, token);
+      const cancelled = await cancelResumeNow(sessionId, undefined, reason, token, 'handoff-validation');
       if (!cancelled) {
         const current = continuationByToken(token);
         if (current?.handoffId && current.state !== 'aborted') {
@@ -11644,7 +11647,7 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
     const session = await getSession(entry.sessionId);
     if (session?.conversationId !== entry.from || session.browserRecoveryDismissedAt !== undefined) continue;
     if (entry.automatic && !automaticCompactionAllowed(await getSession(entry.sessionId))) {
-      await cancelAutomaticResumesNow(entry.sessionId);
+      await cancelAutomaticResumesNow(entry.sessionId, 'automatic-policy');
       continue;
     }
     const phase = compactionPhaseOf(entry);
@@ -13459,7 +13462,7 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
   // attached to the chat it is already in, which is the safe side of this failure.
   if (command.spec.type === 'resume') {
     const before = continuationByToken(command.spec.token);
-    const aborted = before ? abortContinuation(command.spec.token, why) : false;
+    const aborted = before ? abortContinuation(command.spec.token, why, 'browser-command-retired') : false;
     const after = continuationByToken(command.spec.token);
     if (!aborted && (after?.state === 'committing' || after?.state === 'committed')) {
       logWarn(`bridge: ${specKey(command.spec)} could not be cancelled after its commit boundary — ${why}`);
