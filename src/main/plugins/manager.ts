@@ -33,6 +33,8 @@ export const STDIO_START_TIMEOUT_MS = 60_000;
 
 type MaintenancePhase = 'held' | 'stopping' | 'stopped' | 'starting' | 'started' | 'releasing';
 type MaintenanceAction = 'hold' | 'stop' | 'start' | 'release' | 'status';
+type MaintenanceReply = { id: string; operation: string; phase: MaintenancePhase | 'released'; status: RecordEntry['status']; enabled: boolean };
+type MaintenanceTransaction = { requests: Map<string, { action: MaintenanceAction; result: Promise<MaintenanceReply> }>; released?: MaintenanceReply };
 
 const REMOTE_RETRY_FIRST_MS = 10_000;
 const REMOTE_RETRY_MAX_MS = 300_000;
@@ -153,6 +155,11 @@ export class PluginManager {
   // Local administrative hold on one installation, never on a chat. A crash
   // after stop leaves the existing durable enabled policy off until verified.
   private maintenance = new Map<string, { operation: string; phase: MaintenancePhase }>();
+  private maintenanceTransitions = new Map<string, Promise<unknown>>();
+  // Retain request and release evidence for the host lifetime. Never evict a
+  // completed ID and accidentally admit a delayed hold again. Bound admission,
+  // not recovery of an already admitted transaction.
+  private maintenanceReceipts = new Map<string, MaintenanceTransaction>();
 
   /** Only the committed local-session rebind may move a warm plugin owner. */
   rebindSessionOwners(from: string, to: string): void {
@@ -204,7 +211,49 @@ export class PluginManager {
   /** Reuse the existing connection owner and durable enable policy. Only the
    * authenticated local Control API calls this, with an exact transaction ID.
    * The external installer verifies the native host before stop and after start. */
-  async maintenanceStep(id: string, operation: string, action: MaintenanceAction) {
+  async maintenanceStep(id: string, operation: string, action: MaintenanceAction, requestId: string): Promise<MaintenanceReply> {
+    const key = `${id}:${operation}`;
+    let transaction = this.maintenanceReceipts.get(key);
+    if (action === 'status') {
+      if (transaction?.released) return transaction.released;
+      const hold = this.maintenance.get(id);
+      if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_operation_not_found');
+      const row = this.row(id);
+      return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
+    }
+    const previous = transaction?.requests.get(requestId);
+    if (previous) {
+      if (previous.action !== action) throw new Error('plugin_maintenance_request_conflict');
+      return previous.result;
+    }
+    if (transaction?.released) {
+      if (action === 'release') return transaction.released;
+      throw new Error('plugin_maintenance_already_released');
+    }
+    if (!transaction) {
+      if (action !== 'hold') throw new Error('plugin_maintenance_owner_mismatch');
+      if (this.maintenanceReceipts.size >= 4096) throw new Error('plugin_maintenance_receipt_capacity');
+      transaction = { requests: new Map() };
+      this.maintenanceReceipts.set(key, transaction);
+    }
+    // Leave room for recovery/release rather than letting a flood of new
+    // request IDs exhaust an active transaction's ability to finish.
+    if (transaction.requests.size >= (action === 'release' ? 68 : 64)) throw new Error('plugin_maintenance_request_capacity');
+    const receipt = transaction;
+    const result = (this.maintenanceTransitions.get(id) ?? Promise.resolve()).then(() => {
+      if (receipt.released) {
+        if (action === 'release') return receipt.released;
+        throw new Error('plugin_maintenance_already_released');
+      }
+      return this.executeMaintenanceStep(id, operation, action, receipt);
+    });
+    receipt.requests.set(requestId, { action, result });
+    const settled = result.catch(() => undefined);
+    this.maintenanceTransitions.set(id, settled);
+    void settled.finally(() => { if (this.maintenanceTransitions.get(id) === settled) this.maintenanceTransitions.delete(id); });
+    return result;
+  }
+  private async executeMaintenanceStep(id: string, operation: string, action: Exclude<MaintenanceAction, 'status'>, receipt: MaintenanceTransaction): Promise<MaintenanceReply> {
     const row = this.row(id);
     if (row.source.kind !== 'command') throw new Error('plugin_maintenance_command_required');
     let hold = this.maintenance.get(id);
@@ -220,7 +269,6 @@ export class PluginManager {
       return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
     }
     if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_owner_mismatch');
-    if (action === 'status') return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
     if (action === 'stop') {
       if (hold.phase !== 'stopped') {
         if (!['held', 'started', 'stopping'].includes(hold.phase)) throw new Error('plugin_maintenance_phase');
@@ -253,13 +301,27 @@ export class PluginManager {
       }
     } else if (action === 'release') {
       if (hold.phase === 'started') {
-        if (row.status !== 'ready') throw new Error('plugin_maintenance_start_failed');
+        const live = this.live.get(id);
+        if (row.status !== 'ready' || !row.enabled || !live || this.closing) throw new Error('plugin_maintenance_start_failed');
         hold.phase = 'releasing';
-        try { await this.save(); } catch (error) { hold.phase = 'started'; throw error; }
+        try {
+          await this.save();
+          // A transport may close during the durable enable write. Do not
+          // acknowledge release of a candidate that is no longer the verified
+          // live generation. Restore the fenced disabled policy first.
+          if (this.closing || row.status !== 'ready' || !row.enabled || this.live.get(id) !== live)
+            throw new Error('plugin_maintenance_start_failed');
+        } catch (error) {
+          hold.phase = 'started';
+          await this.save();
+          throw error;
+        }
       } else if (hold.phase !== 'held' && hold.phase !== 'stopped') throw new Error('plugin_maintenance_phase');
+      const released: MaintenanceReply = { id, operation, phase: 'released', status: row.status, enabled: row.enabled };
+      receipt.released = released;
       this.maintenance.delete(id);
       this.changed();
-      return { id, operation, phase: 'released', status: row.status, enabled: row.enabled };
+      return released;
     }
     return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
   }

@@ -77,7 +77,7 @@ const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
 const AUTOMATION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/automation$/;
 const PLUGIN_MAINTENANCE_ROUTE = /^\/v1\/plugins\/([0-9a-f-]{36})\/maintenance$/;
-const maintenanceBody = z.object({ operation: lowerUuid, phase: z.enum(['hold', 'stop', 'start', 'release', 'status']) }).strict();
+const maintenanceBody = z.object({ operation: lowerUuid, phase: z.enum(['hold', 'stop', 'start', 'release', 'status']), requestId: lowerUuid }).strict();
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
@@ -334,7 +334,7 @@ export async function serveAction(method: string, route: string, body: unknown):
     if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
     const request = parse(maintenanceBody, body);
     try {
-      return { status: 200, body: await pluginManager.maintenanceStep(maintenanceMatch[1]!, request.operation, request.phase) };
+      return { status: 200, body: await pluginManager.maintenanceStep(maintenanceMatch[1]!, request.operation, request.phase, request.requestId) };
     } catch (error) {
       const code = error instanceof Error ? error.message : '';
       if (code === 'Plugin not found') throw new RequestError(404, 'plugin_not_found');

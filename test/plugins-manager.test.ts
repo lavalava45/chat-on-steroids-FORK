@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createServer, type ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { Client, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client';
 import { zipSync, strToU8 } from 'fflate';
 import sharp from 'sharp';
@@ -160,27 +161,114 @@ describe('external plugin authority', () => {
       { tool: 'Other.Exact', surface: 'plugins' }, { tool: 'Other.Exact', surface: 'plugins', pluginId: id },
       { tool: 'Echo.Mixed', surface: 'plugins', pluginId: id }, { tool: 'exec', surface: 'plugins' },
       { tool: 42, surface: 'core' }] as Partial<CallContext>[]) {
-      await during(fields, () => expect(manager.maintenanceStep(id, operation, 'hold')).rejects.toThrow('plugin_maintenance_ambiguous_call'));
+      await during(fields, () => expect(manager.maintenanceStep(id, operation, 'hold', randomUUID())).rejects.toThrow('plugin_maintenance_ambiguous_call'));
     }
     await during({ tool: 'Other.Exact', surface: 'plugins', pluginId: other }, async () => {
-      expect(await manager.maintenanceStep(id, operation, 'hold')).toMatchObject({ phase: 'held', enabled: true });
+      expect(await manager.maintenanceStep(id, operation, 'hold', randomUUID())).toMatchObject({ phase: 'held', enabled: true });
     });
     expect((await manager.call('Echo.Mixed', { value: 'must not dispatch' })).isError).toBe(true);
     expect((await manager.call('Other.Exact', { value: 'other works' })).isError).toBe(false);
     expect(() => manager.restart(id)).toThrow('plugin_maintenance_held');
     expect(() => manager.setEnabled(id, true)).toThrow('plugin_maintenance_held');
     expect(() => manager.configure(id, { name: 'racing configuration' })).toThrow('plugin_maintenance_held');
-    await expect(manager.maintenanceStep(id, 'wrong-owner', 'stop')).rejects.toThrow('plugin_maintenance_owner_mismatch');
+    await expect(manager.maintenanceStep(id, 'wrong-owner', 'stop', randomUUID())).rejects.toThrow('plugin_maintenance_owner_mismatch');
     await during({ tool: 'exec_command', surface: 'core' }, async () => {
-      expect(await manager.maintenanceStep(id, operation, 'stop')).toMatchObject({ phase: 'stopped', enabled: false });
+      expect(await manager.maintenanceStep(id, operation, 'stop', randomUUID())).toMatchObject({ phase: 'stopped', enabled: false });
     });
     expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
-    expect(await manager.maintenanceStep(id, operation, 'start')).toMatchObject({ phase: 'started', status: 'ready' });
+    expect(await manager.maintenanceStep(id, operation, 'start', randomUUID())).toMatchObject({ phase: 'started', status: 'ready' });
     expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
     expect((await manager.call('Echo.Mixed', { value: 'still held' })).isError).toBe(true);
-    expect(await manager.maintenanceStep(id, operation, 'release')).toMatchObject({ phase: 'released', status: 'ready', enabled: true });
+    expect(await manager.maintenanceStep(id, operation, 'release', randomUUID())).toMatchObject({ phase: 'released', status: 'ready', enabled: true });
     expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(true);
     expect((await manager.call('Echo.Mixed', { value: 'now admitted' })).isError).toBe(false);
+  });
+  it('serializes concurrent transitions and retains exact results across delayed duplicates and later holds', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id, operation = randomUUID();
+    const step = (action: Parameters<PluginManager['maintenanceStep']>[2], requestId = randomUUID(), op = operation) => manager.maintenanceStep(id, op, action, requestId);
+    const holdId = randomUUID(), stopId = randomUUID(), startId = randomUUID(), releaseId = randomUUID();
+    const held = await step('hold', holdId);
+    expect(await step('hold', holdId)).toEqual(held);
+    const internals = manager as unknown as { disconnect: (...args: any[]) => Promise<void>; connect: (...args: any[]) => Promise<void> };
+    const disconnect = internals.disconnect.bind(manager), connect = internals.connect.bind(manager);
+    let enter!: () => void, unblock!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    const stopSpy = vi.spyOn(internals, 'disconnect').mockImplementationOnce(async (...args) => { enter(); await blocked; return disconnect(...args); });
+    const startSpy = vi.spyOn(internals, 'connect').mockImplementation((...args) => connect(...args));
+    const first = step('stop', stopId);
+    await entered;
+    const duplicate = step('stop', stopId), anotherStop = step('stop'), start = step('start', startId);
+    let settled = false; void duplicate.then(() => { settled = true; });
+    try {
+      expect((await step('status')).phase).toBe('stopping');
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(settled).toBe(false);
+      expect((await manager.call('Echo.Mixed', { value: 'held' })).isError).toBe(true);
+    } finally { unblock(); }
+    const stopped = await first;
+    expect(await duplicate).toEqual(stopped);
+    expect(await anotherStop).toMatchObject({ phase: 'stopped' });
+    expect(await start).toMatchObject({ phase: 'started' });
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    // A delayed stop replay after startup must not stop the candidate.
+    expect(await step('stop', stopId)).toEqual(stopped);
+    expect((await step('status')).phase).toBe('started');
+    await expect(step('start', stopId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    let releaseEnter!: () => void, releaseUnblock!: () => void;
+    const releaseEntered = new Promise<void>(resolve => { releaseEnter = resolve; });
+    const releaseBlocked = new Promise<void>(resolve => { releaseUnblock = resolve; });
+    const saved = durableModule.writeDurableNow;
+    const saveSpy = vi.spyOn(durableModule, 'writeDurableNow').mockImplementationOnce(async (...args) => { releaseEnter(); await releaseBlocked; return saved(...args); });
+    const releasing = step('release', releaseId);
+    await releaseEntered;
+    const releaseDuplicate = step('release', releaseId), releaseOther = step('release');
+    try {
+      expect((await step('status')).phase).toBe('releasing');
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect((await manager.call('Echo.Mixed', { value: 'still held' })).isError).toBe(true);
+    } finally { releaseUnblock(); }
+    const release = await releasing;
+    expect(await releaseDuplicate).toEqual(release);
+    expect(await releaseOther).toEqual(release);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    saveSpy.mockRestore();
+    expect(await step('release', releaseId)).toEqual(release);
+    expect(await step('status')).toEqual(release);
+    expect((await manager.call('Echo.Mixed', { value: 'released' })).isError).toBe(false);
+    const later = randomUUID();
+    await step('hold', randomUUID(), later);
+    expect(await step('status')).toEqual(release);
+    await expect(step('hold')).rejects.toThrow('plugin_maintenance_already_released');
+    expect((await step('status', randomUUID(), later)).phase).toBe('held');
+    await step('release', randomUUID(), later);
+  });
+  it('does not release a candidate whose live transport closes during the durable enable write', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id, op = randomUUID();
+    const step = (action: Parameters<PluginManager['maintenanceStep']>[2]) => manager.maintenanceStep(id, op, action, randomUUID());
+    await step('hold'); await step('stop'); await step('start');
+    const live = (manager as unknown as { live: Map<string, { client: Client }> }).live.get(id)!;
+    let enter!: () => void, unblock!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    const saved = durableModule.writeDurableNow;
+    const spy = vi.spyOn(durableModule, 'writeDurableNow').mockImplementationOnce(async (...args) => { enter(); await blocked; return saved(...args); });
+    const release = step('release');
+    const rejection = expect(release).rejects.toThrow('plugin_maintenance_start_failed');
+    await entered;
+    try { await live.client.close(); }
+    finally { unblock(); }
+    await rejection;
+    spy.mockRestore();
+    expect((await step('status')).phase).toBe('started');
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
+    expect((await manager.call('Echo.Mixed', { value: 'not admitted' })).isError).toBe(true);
+    await step('stop'); await step('start'); await step('release');
+    expect((await manager.call('Echo.Mixed', { value: 'admitted' })).isError).toBe(false);
   });
   it.each([
     ['photoshop_guard_review_image', 'chat-a', { 'paintpilot/review-context': 'chat-a' }],

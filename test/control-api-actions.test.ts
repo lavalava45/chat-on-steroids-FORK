@@ -68,6 +68,7 @@ const goal = await import('../src/main/goal.js');
 const controlActions = await import('../src/main/control-actions.js');
 const chatModels = await import('../src/main/chat-models.js');
 const controlApi = await import('../src/main/control-api.js');
+const { PluginManager, pluginManager } = await import('../src/main/plugins/manager.js');
 const { listInputs, resetInputForTests } = input;
 
 let dir: string;
@@ -277,6 +278,49 @@ describe('with actions switched off', () => {
     const now = await post('/v1/inputs', { nonsense: true });
     expect(now.status).toBe(400);
     expect((await call('GET', '/v1/health')).body.actions.enabled).toBe(true);
+  });
+});
+
+describe('plugin maintenance transport', () => {
+  it('recovers exact hold/stop/start/release after the real operation executes and the HTTP caller loses its reply', async () => {
+    const manager = new PluginManager();
+    const entry = path.join(dir, 'maintenance-mcp.cjs');
+    await fs.writeFile(entry, `const rl=require('node:readline');rl.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;const result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'maintenance',version:'1'}}:m.method==='tools/list'?{tools:[{name:'maintenance_echo',inputSchema:{type:'object'}}]}:m.method==='tools/call'?{content:[{type:'text',text:'ok'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
+    await manager.initialize(path.join(dir, 'maintenance-fixture'));
+    let abortAfter: { requestId: string; controller: AbortController } | undefined;
+    const completed: string[] = [];
+    const spy = vi.spyOn(pluginManager, 'maintenanceStep').mockImplementation(async (...args) => {
+      const result = await manager.maintenanceStep(...args);
+      if (args[3] === abortAfter?.requestId) {
+        completed.push(args[2]);
+        abortAfter.controller.abort();
+      }
+      return result;
+    });
+    try {
+      await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+      const id = manager.snapshot().plugins[0]!.id, operation = randomUUID(), route = `/v1/plugins/${id}/maintenance`;
+      expect((await post(route, { operation, phase: 'hold' })).status).toBe(400);
+      for (const [phase, expected] of [['hold', 'held'], ['stop', 'stopped'], ['start', 'started'], ['release', 'released']] as const) {
+        const requestId = randomUUID(), body = { operation, phase, requestId };
+        const controller = new AbortController();
+        abortAfter = { requestId, controller };
+        await expect(fetch(`http://127.0.0.1:${port}${route}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal })).rejects.toThrow();
+        expect(completed.at(-1)).toBe(phase);
+        abortAfter = undefined;
+        const observed = await post(route, { operation, phase: 'status', requestId: randomUUID() });
+        expect(observed.status).toBe(200);
+        expect(observed.body).toMatchObject({ id, operation, phase: expected });
+        const replay = await post(route, body);
+        expect(replay.status).toBe(200);
+        expect(replay.body).toEqual(observed.body);
+      }
+      expect(completed).toEqual(['hold', 'stop', 'start', 'release']);
+      expect((await manager.call('maintenance_echo', {})).content).toContainEqual({ type: 'text', text: 'ok' });
+    } finally {
+      spy.mockRestore();
+      await manager.close();
+    }
   });
 });
 
