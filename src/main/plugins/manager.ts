@@ -34,7 +34,7 @@ export const STDIO_START_TIMEOUT_MS = 60_000;
 type MaintenancePhase = 'held' | 'stopping' | 'stopped' | 'starting' | 'started' | 'releasing';
 type MaintenanceAction = 'hold' | 'stop' | 'start' | 'release' | 'status';
 type MaintenanceReply = { id: string; operation: string; phase: MaintenancePhase | 'released'; status: RecordEntry['status']; enabled: boolean };
-type MaintenanceTransaction = { requests: Map<string, { action: MaintenanceAction; result: Promise<MaintenanceReply> }>; released?: MaintenanceReply };
+type MaintenanceTransaction = { requests: Map<string, { action: MaintenanceAction; result?: Promise<MaintenanceReply> }>; statusRequests: number; released?: MaintenanceReply };
 
 const REMOTE_RETRY_FIRST_MS = 10_000;
 const REMOTE_RETRY_MAX_MS = 300_000;
@@ -214,31 +214,50 @@ export class PluginManager {
   async maintenanceStep(id: string, operation: string, action: MaintenanceAction, requestId: string): Promise<MaintenanceReply> {
     const key = `${id}:${operation}`;
     let transaction = this.maintenanceReceipts.get(key);
-    if (action === 'status') {
-      if (transaction?.released) return transaction.released;
-      const hold = this.maintenance.get(id);
-      if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_operation_not_found');
-      const row = this.row(id);
-      return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
-    }
     const previous = transaction?.requests.get(requestId);
-    if (previous) {
-      if (previous.action !== action) throw new Error('plugin_maintenance_request_conflict');
-      return previous.result;
+    if (previous && previous.action !== action) throw new Error('plugin_maintenance_request_conflict');
+    if (action === 'status') {
+      const hold = this.maintenance.get(id);
+      if (!transaction || (!transaction.released && hold?.operation !== operation))
+        throw new Error('plugin_maintenance_operation_not_found');
+      // Status is a live observation, not a cached transition result. Bind its
+      // UUID to read-only use and keep a separate bounded observation budget.
+      if (!previous) {
+        if (transaction.statusRequests >= 64) throw new Error('plugin_maintenance_request_capacity');
+        transaction.requests.set(requestId, { action });
+        transaction.statusRequests++;
+      }
+      if (transaction.released) return transaction.released;
+      const row = this.row(id);
+      return { id, operation, phase: hold!.phase, status: row.status, enabled: row.enabled };
     }
-    if (transaction?.released) {
-      if (action === 'release') return transaction.released;
-      throw new Error('plugin_maintenance_already_released');
-    }
+    if (previous) return previous.result!;
     if (!transaction) {
       if (action !== 'hold') throw new Error('plugin_maintenance_owner_mismatch');
+      // Admission is synchronous: validate, acquire and publish the receipt
+      // without an await or queued gap. Rejected, never-admitted IDs consume no
+      // receipt slots, even when many callers try while another hold exists.
+      const row = this.row(id);
+      if (row.source.kind !== 'command') throw new Error('plugin_maintenance_command_required');
+      if (this.maintenance.has(id)) throw new Error('plugin_maintenance_held');
+      this.assertMaintenanceIdle(id);
+      if (row.enabled ? row.status !== 'ready' : row.status !== 'disabled') throw new Error('plugin_maintenance_busy');
       if (this.maintenanceReceipts.size >= 4096) throw new Error('plugin_maintenance_receipt_capacity');
-      transaction = { requests: new Map() };
+      const phase = row.enabled ? 'held' : 'stopped';
+      const reply: MaintenanceReply = { id, operation, phase, status: row.status, enabled: row.enabled };
+      transaction = { requests: new Map([[requestId, { action, result: Promise.resolve(reply) }]]), statusRequests: 0 };
       this.maintenanceReceipts.set(key, transaction);
+      this.maintenance.set(id, { operation, phase });
+      return reply;
     }
     // Leave room for recovery/release rather than letting a flood of new
     // request IDs exhaust an active transaction's ability to finish.
-    if (transaction.requests.size >= (action === 'release' ? 68 : 64)) throw new Error('plugin_maintenance_request_capacity');
+    if (transaction.requests.size - transaction.statusRequests >= (action === 'release' ? 68 : 64)) throw new Error('plugin_maintenance_request_capacity');
+    if (transaction.released) {
+      if (action !== 'release') throw new Error('plugin_maintenance_already_released');
+      transaction.requests.set(requestId, { action, result: Promise.resolve(transaction.released) });
+      return transaction.released;
+    }
     const receipt = transaction;
     const result = (this.maintenanceTransitions.get(id) ?? Promise.resolve()).then(() => {
       if (receipt.released) {
@@ -258,14 +277,9 @@ export class PluginManager {
     if (row.source.kind !== 'command') throw new Error('plugin_maintenance_command_required');
     let hold = this.maintenance.get(id);
     if (action === 'hold') {
-      if (hold) {
-        if (hold.operation !== operation) throw new Error('plugin_maintenance_held');
-      } else {
-        this.assertMaintenanceIdle(id);
-        if (row.enabled ? row.status !== 'ready' : row.status !== 'disabled') throw new Error('plugin_maintenance_busy');
-        hold = { operation, phase: row.enabled ? 'held' : 'stopped' };
-        this.maintenance.set(id, hold);
-      }
+      // Only maintenanceStep can admit a new hold. An already admitted
+      // operation may observe its own hold but can never reacquire it here.
+      if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_owner_mismatch');
       return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
     }
     if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_owner_mismatch');

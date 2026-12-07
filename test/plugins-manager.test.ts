@@ -238,6 +238,14 @@ describe('external plugin authority', () => {
     saveSpy.mockRestore();
     expect(await step('release', releaseId)).toEqual(release);
     expect(await step('status')).toEqual(release);
+    const lateReleaseId = randomUUID(), statusId = randomUUID();
+    expect(await step('release', lateReleaseId)).toEqual(release);
+    await expect(step('status', lateReleaseId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    await expect(step('start', lateReleaseId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    await expect(step('status', stopId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    expect(await step('status', statusId)).toEqual(release);
+    expect(await step('status', statusId)).toEqual(release);
+    await expect(step('release', statusId)).rejects.toThrow('plugin_maintenance_request_conflict');
     expect((await manager.call('Echo.Mixed', { value: 'released' })).isError).toBe(false);
     const later = randomUUID();
     await step('hold', randomUUID(), later);
@@ -245,6 +253,38 @@ describe('external plugin authority', () => {
     await expect(step('hold')).rejects.toThrow('plugin_maintenance_already_released');
     expect((await step('status', randomUUID(), later)).phase).toBe('held');
     await step('release', randomUUID(), later);
+  });
+  it('never allocates receipt slots for thousands of rejected holds and keeps live status IDs separate from transition capacity', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id;
+    const op = randomUUID(), holdId = randomUUID(), statusId = randomUUID();
+    const step = (action: Parameters<PluginManager['maintenanceStep']>[2], requestId = randomUUID(), operation = op) => manager.maintenanceStep(id, operation, action, requestId);
+    const internals = manager as unknown as { maintenanceReceipts: Map<string, unknown> };
+    const initial = internals.maintenanceReceipts.size;
+    for (let i = 0; i < 4100; i++) {
+      await expect(manager.maintenanceStep(randomUUID(), randomUUID(), 'hold', randomUUID())).rejects.toThrow();
+    }
+    expect(internals.maintenanceReceipts.size).toBe(initial);
+    await step('hold', holdId);
+    for (let i = 0; i < 4100; i++) {
+      await expect(step('hold', randomUUID(), randomUUID())).rejects.toThrow('plugin_maintenance_held');
+    }
+    expect(internals.maintenanceReceipts.size).toBe(initial + 1);
+    expect((await step('status', statusId)).phase).toBe('held');
+    await expect(step('stop', statusId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    await expect(step('status', holdId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    for (let i = 0; i < 63; i++) await step('status');
+    await expect(step('status')).rejects.toThrow('plugin_maintenance_request_capacity');
+    await step('stop');
+    expect((await step('status', statusId)).phase).toBe('stopped');
+    await step('start');
+    expect((await step('status', statusId)).phase).toBe('started');
+    const released = await step('release');
+    expect(await step('status', statusId)).toEqual(released);
+    const next = randomUUID();
+    await step('hold', randomUUID(), next);
+    await step('release', randomUUID(), next);
+    expect(internals.maintenanceReceipts.size).toBe(initial + 2);
   });
   it('does not release a candidate whose live transport closes during the durable enable write', async () => {
     await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });

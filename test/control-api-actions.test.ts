@@ -317,6 +317,41 @@ describe('plugin maintenance transport', () => {
       }
       expect(completed).toEqual(['hold', 'stop', 'start', 'release']);
       expect((await manager.call('maintenance_echo', {})).content).toContainEqual({ type: 'text', text: 'ok' });
+      const lateRelease = randomUUID();
+      expect((await post(route, { operation, phase: 'release', requestId: lateRelease })).body.phase).toBe('released');
+      expect((await post(route, { operation, phase: 'status', requestId: lateRelease })).body.error).toBe('plugin_maintenance_request_conflict');
+
+      // The real Control API deadline may expire while a stop/start continues.
+      // Exhaust three HTTP attempts with one request identity while the actual
+      // MCP transition is paused. No queued timeout may repeat its effect.
+      const nextOperation = randomUUID(), statusId = randomUUID();
+      expect((await post(route, { operation: nextOperation, phase: 'hold', requestId: randomUUID() })).body.phase).toBe('held');
+      const internals = manager as unknown as { disconnect: (...args: any[]) => Promise<void>; connect: (...args: any[]) => Promise<void> };
+      for (const [phase, method, intermediate, expected] of [['stop', 'disconnect', 'stopping', 'stopped'], ['start', 'connect', 'starting', 'started']] as const) {
+        const pause = faultGate(), original = internals[method].bind(manager);
+        const transitionSpy = vi.spyOn(internals, method).mockImplementationOnce(async (...args) => { await pause.hold(); return original(...args); });
+        const body = { operation: nextOperation, phase, requestId: randomUUID() };
+        controlApi.setActionLimitsForTests({ deadlineMs: 100 });
+        const first = post(route, body);
+        try {
+          await pause.entered;
+          expect((await first).status).toBe(504);
+          expect((await post(route, body)).status).toBe(504);
+          expect((await post(route, body)).status).toBe(504);
+          expect((await manager.maintenanceStep(id, nextOperation, 'status', statusId)).phase).toBe(intermediate);
+          expect(transitionSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          controlApi.setActionLimitsForTests({});
+          pause.release();
+        }
+        const observed = await post(route, { operation: nextOperation, phase: 'status', requestId: statusId });
+        expect(observed.body).toMatchObject({ operation: nextOperation, phase: expected });
+        expect((await post(route, body)).body).toEqual(observed.body);
+        expect(transitionSpy).toHaveBeenCalledTimes(1);
+        transitionSpy.mockRestore();
+      }
+      expect((await post(route, { operation: nextOperation, phase: 'release', requestId: randomUUID() })).body.phase).toBe('released');
+      expect((await manager.call('maintenance_echo', {})).content).toContainEqual({ type: 'text', text: 'ok' });
     } finally {
       spy.mockRestore();
       await manager.close();
