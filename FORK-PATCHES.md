@@ -1,5 +1,7 @@
 # COS FORK — актуальные патчи
 
+**Обратный аудит (08.12.2026):** [upstream-alignment-audit.md](docs/upstream-alignment-audit.md). Новые локальные исправления не являются основанием для автоматического повторного переноса; оценка от свежего upstream, по доказанному пользовательскому сценарию. Экспериментальная ветка не является работающим пакетом.
+
 База выбранного пакета: upstream `54b46df72b65179d5fb40c4e0bf01e0d2ee5cac0` (04.12.2026, #2374/#2388 поверх #2385/#2386). Интеграция `7504a3a1` сохраняет согласованный локальный стек с двумя исключениями Stop, большие схемы `305f480e`, rearm `0bb5b32f`, Goal/After Goal `a0fcfcae` exact refresh confirmation `8adc149a`, `ec601d73`, `e44c85dd` и refresh observation compatibility `9676c449`. База текущих исходников — upstream `eefe930bbc61ce2a13b703d7de6aeb3e14e2c512` с локальной интеграцией `b472a44b` и последующими изменениями до `8522c0a85` (journal recovery ещё не упакован). По проверке процесса 07.12 фактически запущен бывший staged package `d8a8e741` с `b807605a2`, artifact proof PASS, full verify FAIL, manifest selection не изменён; он не содержит `8522c0a85`. Точные пути — в `docs/BUILD-MAP.md`; selection/rollback не изменены. WIP сохранён `f9e2dfaa`; PaintPilot/Fiber включены. Состав текущего FORK проверяется через `git diff eefe930b HEAD -- src extension test`; ancestry не заменяет приёмку.
 
 | Семейство действующих отличий | Основные владельцы | Регрессии / границы |

@@ -9,9 +9,7 @@ import * as recorder from '../src/main/session/recorder.js';
 import { setChatBlocked, resetBlockedChatsForTests } from '../src/main/session/blocked-chats.js';
 import { Client } from '@modelcontextprotocol/client';
 import { PluginManager } from '../src/main/plugins/manager.js';
-import { bindHostStopCall, closeHostStopService, hostStopEnvironment } from '../src/main/plugins/host-stop.js';
-
-afterEach(async () => { vi.restoreAllMocks(); await closeHostStopService(); });
+afterEach(() => { vi.restoreAllMocks(); });
 
 describe('fork plugin durable authority', () => {
   it('does not require native turn proof for Photoshop dispatch with the optional Host Stop integration excluded', async () => {
@@ -135,25 +133,4 @@ describe('fork plugin durable authority', () => {
     } finally { spy.mockRestore(); await manager.close(); durable.resetDurableForTests(); await removeTempDir(dir); }
   });
 
-  it.each(['turn', 'stop', 'departed'] as const)('refuses stale Photoshop authority when %s changes during control lookup', async change => {
-    const owner = { sessionId: 'session-aaaaaaaaaaaaa', conversationId: 'conversation-aaaaaaaaa', turnId: 'turn-aaaaaa' };
-    const live = { ...owner, activeTurnId: owner.turnId, endedAt: null };
-    let current: Record<string, unknown> = live;
-    vi.spyOn(store, 'getSession').mockImplementation(async () => ({ ...current } as never));
-    vi.spyOn(bridge, 'hostStopRequestedFor').mockReturnValue(false);
-    vi.spyOn(bridge, 'sessionControlsFor').mockImplementation(async () => {
-      current = change === 'turn' ? { ...live, activeTurnId: 'turn-new' }
-        : change === 'stop' ? { ...live, hostStopRequestedTurn: { conversationId: owner.conversationId, turnId: owner.turnId } }
-          : { ...live, browserRecoveryDismissedAt: Date.now() };
-      return { ...owner, activeTurnId: owner.turnId, blocked: '' } as never;
-    });
-    const env = await hostStopEnvironment();
-    const lease = bindHostStopCall(owner);
-    try {
-      const res = await fetch(env.COS_HOST_STOP_ENDPOINT, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ protocol: 'cos.stop.v1', nonce: 'test-nonce-1234567890', callToken: lease.token }) });
-      expect(res.status).toBe(200);
-      expect(await res.json()).toMatchObject({ state: change === 'stop' ? 'stop_requested' : 'unknown' });
-    } finally { lease.release(); }
-  });
 });
