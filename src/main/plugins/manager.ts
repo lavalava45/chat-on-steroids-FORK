@@ -21,7 +21,7 @@ import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
 import { withRetainedResultGuidance } from './retained-results.js';
 import { BLOCKED_CHAT_REFUSAL, isChatBlocked } from '../session/blocked-chats.js';
 import { liveRequestTurn } from '../session/recorder.js';
-import { currentCall, publishedReviewImageHashes } from '../mcp/call-context.js';
+import { currentCall, publishedReviewImageHashes, runningToolSnapshot } from '../mcp/call-context.js';
 
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
@@ -30,6 +30,9 @@ import { currentCall, publishedReviewImageHashes } from '../mcp/call-context.js'
  * leaves the plugin in an error state until the user restarts it. Starts run in the background.
  */
 export const STDIO_START_TIMEOUT_MS = 60_000;
+
+type MaintenancePhase = 'held' | 'stopping' | 'stopped' | 'starting' | 'started' | 'releasing';
+type MaintenanceAction = 'hold' | 'stop' | 'start' | 'release' | 'status';
 
 const REMOTE_RETRY_FIRST_MS = 10_000;
 const REMOTE_RETRY_MAX_MS = 300_000;
@@ -147,6 +150,9 @@ export class PluginManager {
   private closing = false;
   private connecting = new Map<Client, StdioClientTransport | undefined>();
   private sessionOwners = new Map<string, string>();
+  // Local administrative hold on one installation, never on a chat. A crash
+  // after stop leaves the existing durable enabled policy off until verified.
+  private maintenance = new Map<string, { operation: string; phase: MaintenancePhase }>();
 
   /** Only the committed local-session rebind may move a warm plugin owner. */
   rebindSessionOwners(from: string, to: string): void {
@@ -173,7 +179,89 @@ export class PluginManager {
   private async save(): Promise<void> {
     // Catalog/configuration mutations are observable while their durable write awaits.
     this.exposureCache = null;
-    await writeDurableNow('plugins', this.records);
+    await writeDurableNow('plugins', this.records.map(row => {
+      const phase = this.maintenance.get(row.id)?.phase;
+      return phase && phase !== 'held' && phase !== 'releasing' ? { ...row, enabled: false } : row;
+    }));
+  }
+  private assertNotMaintained(id: string): void {
+    if (this.maintenance.has(id)) throw new Error('plugin_maintenance_held');
+  }
+  private assertMaintenanceIdle(id: string): void {
+    const row = this.row(id);
+    if (this.closing || this.starting.has(id) || this.authenticating.has(id) || this.queues.has(id)
+      || (this.live.get(id)?.users ?? 0) !== 0 || [...(this.retired.get(id) ?? [])].some(live => live.users !== 0))
+      throw new Error('plugin_maintenance_busy');
+    for (const call of runningToolSnapshot()) {
+      const name = call.name;
+      if (typeof name !== 'string' || !name || row.catalog.some(tool => tool.name === name)) throw new Error('plugin_maintenance_ambiguous_call');
+      if ((call.surface === 'core' || call.surface === 'desktop') && !call.pluginId && SURFACES[call.surface].tools.includes(name)) continue;
+      if (call.surface === 'plugins' && call.pluginId && call.pluginId !== id
+        && this.records.some(other => other.id === call.pluginId && other.catalog.some(tool => tool.name === name))) continue;
+      throw new Error('plugin_maintenance_ambiguous_call');
+    }
+  }
+  /** Reuse the existing connection owner and durable enable policy. Only the
+   * authenticated local Control API calls this, with an exact transaction ID.
+   * The external installer verifies the native host before stop and after start. */
+  async maintenanceStep(id: string, operation: string, action: MaintenanceAction) {
+    const row = this.row(id);
+    if (row.source.kind !== 'command') throw new Error('plugin_maintenance_command_required');
+    let hold = this.maintenance.get(id);
+    if (action === 'hold') {
+      if (hold) {
+        if (hold.operation !== operation) throw new Error('plugin_maintenance_held');
+      } else {
+        this.assertMaintenanceIdle(id);
+        if (row.enabled ? row.status !== 'ready' : row.status !== 'disabled') throw new Error('plugin_maintenance_busy');
+        hold = { operation, phase: row.enabled ? 'held' : 'stopped' };
+        this.maintenance.set(id, hold);
+      }
+      return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
+    }
+    if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_owner_mismatch');
+    if (action === 'status') return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
+    if (action === 'stop') {
+      if (hold.phase !== 'stopped') {
+        if (!['held', 'started', 'stopping'].includes(hold.phase)) throw new Error('plugin_maintenance_phase');
+        this.assertMaintenanceIdle(id);
+        hold.phase = 'stopping';
+        row.enabled = false;
+        this.changed();
+        // No reconnect can be admitted while this exact hold is present.
+        await this.save();
+        await this.disconnect(row);
+        hold.phase = 'stopped';
+        this.changed();
+      }
+    } else if (action === 'start') {
+      if (hold.phase !== 'started') {
+        if (hold.phase !== 'stopped') throw new Error('plugin_maintenance_phase');
+        this.assertMaintenanceIdle(id);
+        hold.phase = 'starting';
+        row.enabled = true;
+        await this.connect(row);
+        if (row.status !== 'ready') {
+          row.enabled = false;
+          await this.disconnect(row);
+          await this.save();
+          hold.phase = 'stopped';
+          this.changed();
+          throw new Error('plugin_maintenance_start_failed');
+        }
+        hold.phase = 'started';
+      }
+    } else if (action === 'release') {
+      if (hold.phase === 'started') {
+        if (row.status !== 'ready') throw new Error('plugin_maintenance_start_failed');
+        hold.phase = 'releasing';
+        try { await this.save(); } catch (error) { hold.phase = 'started'; throw error; }
+      } else if (hold.phase !== 'held' && hold.phase !== 'stopped') throw new Error('plugin_maintenance_phase');
+      this.maintenance.delete(id);
+      this.changed();
+      return { id, operation, phase: 'released', status: row.status, enabled: row.enabled };
+    }
+    return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
   }
   private cancelReconnect(id: string, reason?: string): void {
     const pending = this.reconnects.get(id);
@@ -477,6 +565,7 @@ export class PluginManager {
     });
   }
   configure(id: string, patch: PluginConfigPatch): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const limitOnly = (patch.longestCallSeconds !== undefined || patch.sessionScope !== undefined)
       && patch.source === undefined && patch.config === undefined && patch.credentials === undefined && patch.name === undefined;
     if (!limitOnly) this.authenticating.get(id)?.controller.abort();
@@ -539,6 +628,7 @@ export class PluginManager {
     });
   }
   restart(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     this.authenticating.get(id)?.controller.abort();
     this.cancelReconnect(id, 'manual restart');
     this.starting.get(id)?.controller.abort();
@@ -551,6 +641,7 @@ export class PluginManager {
     });
   }
   update(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     this.authenticating.get(id)?.controller.abort();
     return this.serial(id, async () => {
       const row = this.row(id);
@@ -600,6 +691,7 @@ export class PluginManager {
     await removePluginFolder(old.directory).catch(() => undefined);
   }
   setEnabled(id: string, enabled: boolean): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     // The record is the live policy authority, including while lifecycle work is queued.
     row.enabled = enabled;
@@ -618,6 +710,7 @@ export class PluginManager {
     });
   }
   setToolEnabled(id: string, name: string, enabled: boolean): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     if (!row.catalog.some((t) => t.name === name)) throw new Error('Tool not found');
     row.disabledTools = row.disabledTools.filter((n) => n !== name);
@@ -630,6 +723,7 @@ export class PluginManager {
     });
   }
   uninstall(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     this.cancelReconnect(id, 'uninstalled');
     row.enabled = false;
@@ -674,6 +768,7 @@ export class PluginManager {
   }
   /** Explicit UI action, returning immediately; no other lifecycle path opens a browser. */
   async authenticate(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     if (this.closing || !row.enabled || row.source.kind !== 'remote' || row.source.auth !== 'oauth') throw new Error('Enable an OAuth remote plugin before signing in.');
     if (this.authenticating.has(id)) return this.snapshot();
@@ -710,6 +805,7 @@ export class PluginManager {
     return this.snapshot();
   }
   async cancelAuthentication(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     this.authenticating.get(id)?.controller.abort();
     this.authenticating.delete(id);
@@ -1043,6 +1139,8 @@ export class PluginManager {
     };
     const refused = (reason: string) => errorResult(`${reason} This call was not dispatched.`, 'tool_rejected');
     if (isChatBlocked(conversationId)) return refused(BLOCKED_CHAT_REFUSAL);
+    if (this.records.some(row => this.maintenance.has(row.id) && row.catalog.some(tool => tool.name === name)))
+      return refused('PLUGIN_MAINTENANCE: this plugin is being updated.');
     let startupFailed = false;
     let acquired: { row: RecordEntry; live: Live; tool: Tool } | undefined;
     try {
@@ -1050,7 +1148,7 @@ export class PluginManager {
         if (this.closing) return;
         const owner = this.exposure().owners.get(name);
         const row = this.records.find(row => row.id === owner && row.enabled);
-        if (!row) return;
+        if (!row || this.maintenance.has(row.id)) return;
         let live = this.live.get(row.id);
         if (!live) { await this.connect(row); live = this.live.get(row.id); startupFailed = !live && row.enabled && row.status === 'error'; }
         // Discovery/configuration may have changed the exact declaration during startup.
@@ -1100,13 +1198,15 @@ export class PluginManager {
       return refused(reason);
     }
     const { row, live, tool } = acquired;
+    const admittedCall = currentCall();
+    if (admittedCall?.surface === 'plugins' && admittedCall.tool === name) admittedCall.pluginId = row.id;
     let reviewTurnId: string | null = null;
     let reviewSessionId: string | null = null;
     try {
       // Host Stop integration is intentionally excluded from this FORK build.
       // Preserve ordinary exact-chat Block and plugin ownership at dispatch.
       if (isChatBlocked(conversationId)) return refused(BLOCKED_CHAT_REFUSAL);
-      if (this.closing || !row.enabled || this.live.get(row.id) !== live || this.exposure().owners.get(name) !== row.id)
+      if (this.closing || this.maintenance.has(row.id) || !row.enabled || this.live.get(row.id) !== live || this.exposure().owners.get(name) !== row.id)
         return refused('PLUGIN_UNAVAILABLE: plugin ownership or publication changed before dispatch.');
       if (row.sessionScope === 'conversation') {
         // Binding is to the proven caller supplied by the bridge, never a

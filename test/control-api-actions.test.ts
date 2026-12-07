@@ -234,6 +234,7 @@ describe('with actions switched off', () => {
         await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' }),
         await post('/v1/sessions/' + chatSession + '/automation', { mode: 'goal', conversationId: CHAT }),
         await post('/v1/sessions/not-even-an-id/automation', { nonsense: true }),
+        await post('/v1/plugins/not-even-an-id/maintenance', { nonsense: true }),
         await call('POST', '/v1/inputs', { body: 'not json', headers: { 'content-type': 'text/plain' } })
       ];
       for (const reply of replies) {
@@ -266,7 +267,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation', 'POST /v1/plugins/{id}/maintenance'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {

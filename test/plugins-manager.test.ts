@@ -27,7 +27,7 @@ import * as exposureModule from '../src/main/plugins/exposure.js';
 import * as durableModule from '../src/main/durable.js';
 import * as sessionStore from '../src/main/session/store.js';
 import * as recorder from '../src/main/session/recorder.js';
-import { emptyEvidence, runInCallContext } from '../src/main/mcp/call-context.js';
+import { emptyEvidence, runInCallContext, trackInFlight, type CallContext } from '../src/main/mcp/call-context.js';
 
 const fixture = `const readline=require('node:readline');
 const tools=[{name:'Echo.Mixed',description:'Echo fixture',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},outputSchema:{type:'object',properties:{value:{type:'string'}},required:['value']}}];
@@ -141,6 +141,47 @@ afterEach(async () => {
   await removeTempDir(dir);
 });
 describe('external plugin authority', () => {
+  it('holds exactly one command plugin, rejects ambiguous active calls, and only republishes admission after verified release', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id;
+    const otherEntry = path.join(dir, 'other.cjs');
+    await fs.writeFile(otherEntry, fixture.replaceAll('Echo.Mixed', 'Other.Exact'));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [otherEntry] } });
+    const other = manager.snapshot().plugins.find(p => p.id !== id)!.id;
+    const operation = '00000000-0000-4000-8000-000000000001';
+    const context = (fields: Partial<CallContext>): CallContext => ({ startedAt: Date.now(), transportKey: null, agent: null,
+      caller: { transportKey: null, requestId: null, conversationId: 'other-chat' }, outcome: null, evidence: emptyEvidence(), ...fields });
+    const during = async (fields: Partial<CallContext>, check: () => Promise<unknown>) => {
+      let release!: () => void;
+      const pending = trackInFlight(context(fields), () => new Promise<void>(resolve => { release = resolve; }));
+      try { await check(); } finally { release(); await pending; }
+    };
+    for (const fields of [{ tool: 'unknown-nonempty' }, { tool: 'unknown', surface: 'core' },
+      { tool: 'Other.Exact', surface: 'plugins' }, { tool: 'Other.Exact', surface: 'plugins', pluginId: id },
+      { tool: 'Echo.Mixed', surface: 'plugins', pluginId: id }, { tool: 'exec', surface: 'plugins' },
+      { tool: 42, surface: 'core' }] as Partial<CallContext>[]) {
+      await during(fields, () => expect(manager.maintenanceStep(id, operation, 'hold')).rejects.toThrow('plugin_maintenance_ambiguous_call'));
+    }
+    await during({ tool: 'Other.Exact', surface: 'plugins', pluginId: other }, async () => {
+      expect(await manager.maintenanceStep(id, operation, 'hold')).toMatchObject({ phase: 'held', enabled: true });
+    });
+    expect((await manager.call('Echo.Mixed', { value: 'must not dispatch' })).isError).toBe(true);
+    expect((await manager.call('Other.Exact', { value: 'other works' })).isError).toBe(false);
+    expect(() => manager.restart(id)).toThrow('plugin_maintenance_held');
+    expect(() => manager.setEnabled(id, true)).toThrow('plugin_maintenance_held');
+    expect(() => manager.configure(id, { name: 'racing configuration' })).toThrow('plugin_maintenance_held');
+    await expect(manager.maintenanceStep(id, 'wrong-owner', 'stop')).rejects.toThrow('plugin_maintenance_owner_mismatch');
+    await during({ tool: 'exec_command', surface: 'core' }, async () => {
+      expect(await manager.maintenanceStep(id, operation, 'stop')).toMatchObject({ phase: 'stopped', enabled: false });
+    });
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
+    expect(await manager.maintenanceStep(id, operation, 'start')).toMatchObject({ phase: 'started', status: 'ready' });
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
+    expect((await manager.call('Echo.Mixed', { value: 'still held' })).isError).toBe(true);
+    expect(await manager.maintenanceStep(id, operation, 'release')).toMatchObject({ phase: 'released', status: 'ready', enabled: true });
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(true);
+    expect((await manager.call('Echo.Mixed', { value: 'now admitted' })).isError).toBe(false);
+  });
   it.each([
     ['photoshop_guard_review_image', 'chat-a', { 'paintpilot/review-context': 'chat-a' }],
     ['photoshop_guard_review_image', 'chat-b', { 'paintpilot/review-context': 'chat-b' }],

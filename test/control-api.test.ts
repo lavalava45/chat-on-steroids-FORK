@@ -324,6 +324,22 @@ describe('status projection', () => {
     });
   });
 
+  it('proves owners only for exact known tools on their admitted surface', () => {
+    const base = { startedAt: 123, conversationId: null };
+    const active = [
+      { ...base, name: 'read', surface: 'core' },
+      { ...base, name: 'unknown_core', surface: 'core' },
+      { ...base, name: 'a', surface: 'plugins', pluginId: 'p1' },
+      { ...base, name: 'a', surface: 'plugins', pluginId: 'missing' },
+      { ...base, name: 'a', surface: 'plugins' },
+      { ...base, name: 42, surface: 'core' },
+    ] as unknown as Parameters<typeof controlApi.projectStatus>[0]['toolCalls']['active'];
+    const result = controlApi.projectStatus({ connection, bridge, plugins, update,
+      toolCalls: { running: active.length, settling: 0, inFlight: active.length, inFlightMcpRequests: active.length, active } });
+    expect(result.toolCalls.active.map(call => call.ownerVerified)).toEqual([true, undefined, true, undefined, undefined, undefined]);
+    expect(result.toolCalls.active[5]?.name).toBeNull();
+  });
+
   it('bounds the active snapshot and masks credentials before truncating tool names', () => {
     const active = [
       { name: `read ${'x'.repeat(193)} sk-${'a'.repeat(24)}`, startedAt: 0, conversationId: null, requestId: secretPath },

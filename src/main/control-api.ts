@@ -21,6 +21,7 @@ import { logInfo, logWarn, redact } from './logger.js';
 import { inFlightMcpRequests, inFlightToolCalls, runningToolCalls, runningToolSnapshot, settlingToolCalls } from './mcp/call-context.js';
 import { redactSecretText } from './redaction.js';
 import { pluginManager } from './plugins/manager.js';
+import { SURFACES } from './mcp/surfaces.js';
 import { updateStatus } from './update.js';
 import { APP_VERSION } from './version.js';
 import { closeEventStreams, eventStreamSession, serveEventStream } from './control-stream.js';
@@ -636,9 +637,15 @@ export function projectStatus(sources: StatusSources): ControlApiStatus {
       inFlight: sources.toolCalls.inFlight,
       inFlightMcpRequests: sources.toolCalls.inFlightMcpRequests,
       active: sources.toolCalls.active.slice(0, 100).map(call => ({
-        name: call.name === null ? null : redactSecretText(call.name).slice(0, 200),
+        name: typeof call.name === 'string' ? redactSecretText(call.name).slice(0, 200) : null,
         startedAt: call.startedAt,
-        conversationId: call.conversationId
+        conversationId: call.conversationId,
+        ...(call.surface ? { surface: call.surface } : {}),
+        ...(call.pluginId ? { pluginId: call.pluginId } : {}),
+        ...(typeof call.name === 'string' && call.name && call.name.length <= 200 && redactSecretText(call.name) === call.name &&
+          ((call.surface === 'core' || call.surface === 'desktop') && !call.pluginId && SURFACES[call.surface].tools.includes(call.name)
+           || call.surface === 'plugins' && plugins.plugins.some(plugin => plugin.id === call.pluginId && plugin.tools.some(tool => tool.name === call.name)))
+          ? { ownerVerified: true } : {})
       }))
     }
   };

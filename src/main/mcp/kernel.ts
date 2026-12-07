@@ -732,6 +732,7 @@ export async function dispatch(
     publication: parent?.publication ?? inboundPublication() ?? { completedAt: null, failed: false },
     startedAt: Date.now(),
     tool: name,
+    surface,
     activity: summarizeRunningCall(name, args, emptyEvidence()),
     transportKey,
     agent: null,

@@ -89,6 +89,9 @@ export interface CallContext {
   startedAt: number;
   /** Name of the dispatched tool, for local monitoring (never derived from its arguments). */
   tool?: string;
+  /** Proven connector at dispatch; external owner is filled only after acquisition. */
+  surface?: 'core' | 'desktop' | 'plugins';
+  pluginId?: string;
   /** Present-tense caption for the chat while this call runs, with the kind of its finished row. */
   activity?: Omit<RunningToolActivity, 'since'>;
   /** Stable per-conversation key when the transport offers one, else null. */
@@ -232,10 +235,11 @@ export function runningToolActivity(conversationIds: readonly string[]): Running
 }
 
 /** Global running-call snapshot for the trusted local control API, including unproven owners. */
-export function runningToolSnapshot(): Array<{ name: string | null; startedAt: number; conversationId: string | null }> {
+export function runningToolSnapshot(): Array<{ name: string | null; startedAt: number; conversationId: string | null; surface?: 'core' | 'desktop' | 'plugins'; pluginId?: string }> {
   return [...running]
     .sort((a, b) => a.startedAt - b.startedAt)
-    .map(call => ({ name: call.tool ?? null, startedAt: call.startedAt, conversationId: exactOwner(call) }));
+    .map(call => ({ name: call.tool ?? null, startedAt: call.startedAt, conversationId: exactOwner(call),
+      ...(call.surface ? { surface: call.surface } : {}), ...(call.pluginId ? { pluginId: call.pluginId } : {}) }));
 }
 
 /** Finished tool work whose unattributed durable record is still landing. */

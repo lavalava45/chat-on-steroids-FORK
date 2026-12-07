@@ -30,7 +30,7 @@ export const CONTROL_API_ROUTES = [
  */
 export const CONTROL_API_ACTION_ROUTES = ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel',
   'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack',
-  'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation'] as const;
+  'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation', 'POST /v1/plugins/{id}/maintenance'] as const;
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
 export interface ControlApiEndpoint {
@@ -104,6 +104,11 @@ export interface ControlApiStatus {
       startedAt: number;
       /** Exact proven chat owner; null while no owner is proven. */
       conversationId: string | null;
+      /** Exact dispatch connector and acquired external plugin owner, when proven. */
+      surface?: 'core' | 'desktop' | 'plugins';
+      pluginId?: string;
+      /** Host-verified exact tool ownership; absence is not proof of another owner. */
+      ownerVerified?: boolean;
     }>;
   };
 }
