@@ -65,37 +65,12 @@ import { foldProgress } from '../shared/session.js';
 import { modelFacingText } from '../shared/content-reference.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, rotationMessage } from '../shared/recovery.js';
-import { paintingGuardContinuity, paintingGuardDecisionConstraint, paintingGuardStopIsUnsupported, type PaintingGuardContinuity } from './painting-guard-continuation.js';
-import { goalCompletionEvidence, nativeGoalCompletionEvidence, goalCompletionConstraint, goalCompletionContradictsStop, type GoalCompletionState } from './goal-completion-evidence.js';
-import { trustedGoalCompletionAdapters } from './goal-completion-adapters.js';
+import { evaluateGoalEvidence, completionConstraint, completionContradictsStop, completionFailure } from './goal-completion-adapters.js';
 
-type GoalEvidence = { painting: PaintingGuardContinuity; overall: GoalCompletionState };
 /** Evidence belongs to the exact Goal source turn, not to the last open document. */
 async function guardStateForGoalTurn(sessionId: string, conversationId: string, turnId: string) {
   const recent = await readRecentEvents(sessionId, MAX_TOOL_CALLS_COUNTED, { kinds: ['tool_call'] });
-  const events = recent.filter(row => row.kind === 'tool_call');
-  return {
-    painting: paintingGuardContinuity(events, conversationId, turnId),
-    // Native command/patch outcomes are first-party receipts, not plugin
-    // adapters. Keep one Goal STOP gate; blocked dominates unfinished work.
-    overall: (() => {
-      const native = nativeGoalCompletionEvidence(events, conversationId, turnId);
-      const plugin = goalCompletionEvidence(events, conversationId, turnId, trustedGoalCompletionAdapters);
-      return native === 'blocked' || plugin === 'blocked' ? 'blocked' : native ?? plugin;
-    })()
-  } satisfies GoalEvidence;
-}
-function completionConstraint(evidence: GoalEvidence | null): string | null {
-  return (paintingGuardStopIsUnsupported(evidence?.painting ?? null, 'stop')
-    ? paintingGuardDecisionConstraint(evidence?.painting ?? null) : null) ?? goalCompletionConstraint(evidence?.overall ?? null);
-}
-function completionContradictsStop(evidence: GoalEvidence | null, action: string): boolean {
-  return paintingGuardStopIsUnsupported(evidence?.painting ?? null, action) ||
-    goalCompletionContradictsStop(evidence?.overall ?? null, action);
-}
-function completionFailure(evidence: GoalEvidence | null): string {
-  return paintingGuardStopIsUnsupported(evidence?.painting ?? null, 'stop')
-    ? 'painting_guard_unresolved_no_action' : 'goal_completion_evidence_unresolved';
+  return evaluateGoalEvidence(recent.filter(row => row.kind === 'tool_call'), conversationId, turnId);
 }
 
 /** A finish-only preference has authority only while the finish tool is available. */
@@ -2584,7 +2559,7 @@ async function run(draft: GoalDraft): Promise<void> {
       // Never fabricate a prompt, override the user's Off/Stop or enter a new loop.
       decision = await requestDrivingDecision({
         ...request,
-        system: [...request.system, paintingGuardStopIsUnsupported(guardState?.painting ?? null, 'stop')
+        system: [...request.system, completionFailure(guardState) === 'painting_guard_unresolved_no_action'
           ? 'The preceding STOP contradicts exact, unfinished Guard execution evidence. Produce a concrete next PaintPilot correction or an actionable blocker. A PSD checkpoint is not final artwork completion.'
           : 'The previous STOP conflicts with verified incomplete or uncertain tool work. Produce one safe specific next step or a blocker; do not replay an uncertain operation.']
       });
@@ -2753,7 +2728,7 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
   if (completionContradictsStop(guardState, decision.action) && backend !== 'templates') {
     decision = await requestDrivingDecision({
       sourceSessionId: sessionId, backend, endpoint, reasoning: settings.reasoning, key: key ?? '', model: settings.model, mode,
-      system: [...system, paintingGuardStopIsUnsupported(guardState?.painting ?? null, 'stop')
+      system: [...system, completionFailure(guardState) === 'painting_guard_unresolved_no_action'
         ? 'The previous STOP contradicts verified unfinished Guard evidence; provide one concrete safe correction or blocker.'
         : 'The previous STOP conflicts with verified incomplete or uncertain tool work; provide one safe next step or blocker.'],
       messages, trailer: mode === 'loop' ? GOAL_LOOP_TRAILER : objective ? GOAL_OBJECTIVE_TRAILER : GOAL_SYSTEM_TRAILER,

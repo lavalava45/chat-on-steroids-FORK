@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '../src/shared/session.js';
 import { goalCompletionEvidence, goalCompletionConstraint, goalCompletionContradictsStop,
   type GoalCompletionEvidenceAdapter } from '../src/main/goal-completion-evidence.js';
+import { evaluateGoalEvidence, completionConstraint, completionContradictsStop, completionFailure } from '../src/main/goal-completion-adapters.js';
 
 type ToolEvent = Extract<SessionEvent, { kind: 'tool_call' }>;
 const CHAT = 'trusted-chat';
@@ -37,6 +38,16 @@ function record(value: unknown, overrides: {
     } } as ToolEvent;
 }
 describe('trusted Goal completion evidence gate', () => {
+  it('does not downgrade a blocked native patch to a pending PaintPilot correction', () => {
+    const evidence = evaluateGoalEvidence([
+      record({ next_state: 'continue_required' }, { tool: 'photoshop_guard_status' }),
+      record('patch rejected', { tool: 'apply_patch', outcome: 'tool_rejected', seq: 2 })
+    ], CHAT, TURN);
+    expect(evidence).toEqual({ painting: 'unresolved', overall: 'blocked' });
+    expect(completionConstraint(evidence)).toContain('Do not replay mutations');
+    expect(completionContradictsStop(evidence, 'stop')).toBe(true);
+    expect(completionFailure(evidence)).toBe('goal_completion_evidence_unresolved');
+  });
   it('vetoes unsupported STOP with exact evidence but does not block CONTINUE or user Stop', () => {
     const state = goalCompletionEvidence([record({ status: 'tests_failed' })], CHAT, TURN, [build]);
     expect(state).toBe('work_remaining');
