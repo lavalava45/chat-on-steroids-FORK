@@ -66,3 +66,21 @@
 - Три конфликта: лицензии приведены к точному upstream при совпадающем lockfile; объединены независимые handlers native rename и локальной очереди; `moveGoalObjective` использует авторский ранний no-op, сохранены локальные revision и защита interrupted save при действительном переносе. Оставшийся revision очищенной цели не считается задачей, которую надо переносить, и не должен отменять B save.
 - `npm ci --offline` в отдельном физическом каталоге зависимостей: PASS; npm сообщил о семи заблокированных install scripts. TypeScript PASS; verify:notices PASS (102 production packages, 7 catalog entries, 730 native archives/patches); 12 suites: 2023 PASS, 1 SKIP. Это целевая проверка слияния, не полный verify и не живая приёмка.
 - Дополнительный regression test на локальный tombstone revision очищенной source-цели: весь `goal-control-race.test.ts` 53 PASS, typecheck PASS. Старые тесты сохранены.
+
+## Порция 3 — одинаковые проверки Compact & Resume на двух версиях
+
+Контроль: чистый upstream `4ff1398f0` и кандидат `8121bee8a`, одинаковый lockfile, Vitest 5.1.2. Во временных копиях `test/bridge.test.ts` использованы одинаковые три AUDIT-сценария и два неизменённых теста автора. Production-код upstream не менялся.
+
+| Сценарий | Upstream | Кандидат |
+|---|---|---|
+| Захват завершённого handoff после remount, разные streaming/final ID | PASS | PASS |
+| Не передавать B странице невыбранного браузера | PASS | PASS |
+| Late receipt после отказа replacement draft | FAIL: 200 вместо 409 | PASS |
+| Terminal journal без следующего page checkpoint | FAIL: awaiting-summary вместо awaiting-chat | PASS |
+| Два последовательных handoff token не должны использовать одну generation | FAIL: complete вместо неполного ответа | PASS |
+
+Итого: upstream 2 PASS/3 FAIL, кандидат 5 PASS. Близкие регрессии уже находятся в постоянном `test/bridge.test.ts` (late receipt, capture после terminal journal, successive handoff tokens). Не добавлять повторно копии всего тестового файла.
+
+Решение: обычный capture и выбор браузера не требуют самостоятельной замены авторских механизмов. Нельзя удалить защиту late receipt и разделение поколений целиком: конкретные контрпримеры воспроизводятся в актуальном upstream. Независимый terminal trigger демонстрирует отличие поведения, но сам по себе тест не доказывает, что немедленный автоматический запуск без page checkpoint необходим для пользователя. Его отделение от capture/placement остаётся предметом проверки. Ни один из этих синтетических тестов не воспроизводит живой сбой открытия Project; его причинность остаётся открытой.
+
+Следующий участок адресного аудита: выделить минимальные контракты позднего receipt, generation identity и запуска destination, сравнить с native checkpoint/recovery. Не переносить или удалять весь `8522c0a85` как единый блок. Остальные семейства перечислены выше, их окончательная проверка ещё не выполнена.
