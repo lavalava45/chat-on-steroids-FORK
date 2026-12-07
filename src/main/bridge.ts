@@ -2927,11 +2927,6 @@ async function duringStopAdmission<T>(sessionId: string, work: () => Promise<T>)
     else stopAdmissions.delete(sessionId);
   }
 }
-const hostStopListeners = new Set<(sessionId: string, turnId: string) => void>();
-export function onHostStopRequested(listener: (sessionId: string, turnId: string) => void): () => void {
-  hostStopListeners.add(listener);
-  return () => { hostStopListeners.delete(listener); };
-}
 /** One absolute budget includes opening an absent tab and native hydration. */
 export const STOP_COMMAND_TIMEOUT_MS = 120_000;
 async function stopUserAnchor(sessionId: string, turnId: string): Promise<string | undefined> {
@@ -3100,9 +3095,6 @@ async function stopSessionTurnImpl(sessionId: string, expectedTurnId: string,
     await assertCurrent();
   } catch (error) { retire(command, 'stop request could not be saved or its turn changed'); throw error; }
   armDeadline(command);
-  for (const listener of hostStopListeners) {
-    try { listener(sessionId, expectedTurnId); } catch { /* Observers cannot change Stop ownership. */ }
-  }
   await revokeSilenceInputs(sessionId);
   endActivity(id);
   repairsInFlight.delete(id);
