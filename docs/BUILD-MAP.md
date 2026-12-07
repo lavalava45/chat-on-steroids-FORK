@@ -1,5 +1,7 @@
 # COS — current source and retained packages (2026-12-06 local)
 
+**07.12.2026 maintenance local-test selection:** exact code `3720bf4f312b538a78387df84ff2898a24347c25`, package `releases/testing/2.1.58-paintpilot-maintenance-3720bf4f3`, selected for the next start, NOT live accepted or production-verified. Targeted tests, typecheck, native packaged smoke, 358/33 exact byte proof and 35 post-move SHA-256 checks PASS. `LAUNCH-COS.ps1 -Describe` confirms EXE/ASAR/extension hashes and offline backup gate. Original selected/candidate manifests preserved under `migration/paintpilot-maintenance-pre-3720bf4f3-*.json`; rollback unchanged. The older running `_cos-build-2.1.58-20261206-goal-resume` process and Chrome companion remain untouched; one-time deliberate offline exit/start is still necessary. Full verify remains open. See FORK-CHANGELOG for exact receipts. Older selection rows below are historical.
+
 **07.12.2026 update:** source code `8522c0a85` adds recorded-source Compact & Resume reconciliation (1277 full adjacent + 132 filtered extension/content-script tests PASS; typecheck PASS). Not packaged; full verify and live acceptance remain open. Read-only process check now confirms the former staged `d8a8e741` path is running (`_cos-build-2.1.58-20261206-goal-resume/release/win-unpacked`); the previous running-path row below is historical. No launcher, selected or rollback changes in this task.
 
 | Role | Path relative to COS | Source |
