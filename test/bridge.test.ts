@@ -5888,6 +5888,21 @@ describe('capturing a sent handoff from the recorder', () => {
     expect(opened).toEqual([]);
   });
 
+  it('does not hand the same journal placement to a later checkpoint after maintenance collected it', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const browser = 'a'.repeat(32);
+    const { token, anchor } = await sentHandoff(conversationId);
+    await request('POST', '/status', { browser, body: { openConversations: [conversationId] } });
+    expect((await request('POST', '/events', { browser, body: { conversationId,
+      events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } })).status).toBe(200);
+    const maintenance = await request('POST', '/status', { browser, body: { openConversations: [conversationId] } });
+    expect(maintenance.body.placement).toMatchObject({ homeConversationId: conversationId });
+    const receipt = await request('POST', '/compact', { browser, body: { conversationId, token, sourceMessageId: anchor } });
+    expect(receipt.body).toMatchObject({ stored: true, placement: null });
+    expect(opened).toEqual([]);
+  });
+
   it('does not publish a journal brief when a newer question arrives during its preparation', async () => {
     await pair();
     const conversationId = randomUUID();
