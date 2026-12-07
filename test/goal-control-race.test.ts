@@ -240,6 +240,7 @@ it('moves a pending objective save even when the source has no accepted row yet'
   expect(goal.goalObjectiveFor(SOURCE)).toBe('');
   expect(goal.moveGoalObjective(SOURCE, TARGET)).toBe(true);
   expect(goal.goalObjectiveFor(TARGET)).toBe('');
+  expect(goal.moveGoalObjective(SOURCE, TARGET)).toBe(false);
   gate.release();
   expect((await save).value).toBe('First accepted objective');
   expect(goal.goalObjectiveFor(SOURCE)).toBe('');
@@ -264,6 +265,20 @@ it('retargets a queued objective save before its first durable write starts', as
     { conversationId: 'unrelated-control', objective: 'Unrelated objective' },
     { conversationId: TARGET, objective: 'Queued source objective' }
   ]));
+});
+
+it('does not let a cleared source objective revision invalidate a destination save on Resume repair', async () => {
+  await goal.setGoalObjectiveNow(SOURCE, 'Old objective');
+  goal.clearGoalObjective(SOURCE);
+  await flushDurable();
+  expect(goal.snapshotGoalObjectives().revisions).toContainEqual(expect.objectContaining({ conversationId: SOURCE }));
+  const gate = delayedWrite(goal.GOAL_OBJECTIVES_STATE);
+  const save = observe(goal.setGoalObjectiveNow(TARGET, 'New destination objective'));
+  await gate.entered;
+  expect(goal.moveGoalObjective(SOURCE, TARGET)).toBe(false);
+  gate.release();
+  expect((await save).value).toBe('New destination objective');
+  expect((await storedControls()).objectives).toEqual([{ conversationId: TARGET, objective: 'New destination objective' }]);
 });
 
 it.each(['set', 'clear'] as const)('a newer synchronous %s supersedes an in-flight objective save', async mutation => {

@@ -39,7 +39,7 @@ let browserWake: ReturnType<typeof attachBrowserWake> | null = null;
 import { browserWindowBounds, currentBrowserWorkArea } from './browser-window-layout.js';
 export { setBrowserWorkArea } from './browser-window-layout.js';
 import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from './browser-preferences.js';
-import { acceptWebChatTitle, offerWebChatTitleCheck } from './web-chat-title.js';
+import { acceptWebChatTitle, authorizeWebChatRename, offerWebChatTitleCheck } from './web-chat-title.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage } from './session/usage.js';
 import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, completeBrowserDecision, listInputs, enqueueInput, editQueuedInput, cancelInput, reorderQueuedInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, lostBrowserOpening, queuedInputOfferBlocker, continueAsOrdinaryMessage, ownUnsentTexts, retireMismatchedRecoveryInput, withdrawOwnContinuesAfterStop, ownSentResidue, noteInputHeld } from './session/input.js';
@@ -1180,6 +1180,7 @@ function diagnosticEnvironment(value: unknown): CompanionEnvironment | null {
       inBackgroundWindow: count('inBackgroundWindow') },
     page: page ? {
       composer: page.composer === true, sendArea: page.sendArea === true, modelMenu: page.modelMenu === true, plusMenu: page.plusMenu === true,
+      ...(typeof page.renameControl === 'boolean' ? { renameControl: page.renameControl } : {}),
       language: typeof page.language === 'string' && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(page.language) ? page.language : null
     } : null
   };
@@ -3793,7 +3794,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (route === '/browser/web-chat-title' && req.method === 'POST') {
     const body = await readBody(req, 2048);
     const browser = webTitleBrowser(req);
-    const accepted = browser !== null && acceptWebChatTitle(browser, body);
+    const commit = body && typeof body === 'object' && 'commit' in body && body.commit === true;
+    if (commit && browser === null) logInfo('web chat title: native rename authorization skipped (browser unavailable)');
+    const accepted = browser !== null && (commit
+      ? await authorizeWebChatRename(browser, body)
+      : acceptWebChatTitle(browser, body));
     return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
   }
 
@@ -4515,11 +4520,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // checkpoint request was lost, the service worker's independently durable journal
       // may still carry the exact bootstrap. Prove it against the continuation's saved
       // handoff and dispatched send BEFORE recorder admission could invent B's owner.
+      let recoveredToken: string | null = null;
       for (const observation of observations) {
         if (observation.kind !== 'user_message' || !observation.messageId || !observation.text) continue;
         const marker = continuationMarkerOf(observation.text);
         if (marker?.kind !== 'RESUME') continue;
-        const outcome = await recoverContinuationFromRecordedBootstrap(id, observation.messageId, observation.text);
+        if (recoveredToken && marker.token !== recoveredToken) {
+          logInfo('bridge: journal resume recovery skipped — a different Resume token already recovered in this batch');
+          continue;
+        }
+        const canAliasRoot = observation.parentId === 'root' && observation.parentExact !== true &&
+          observation.authoredNow !== true && !observation.attachments?.length;
+        const outcome = await recoverContinuationFromRecordedBootstrap(id, observation.messageId, observation.text, canAliasRoot);
         if (!outcome) continue; // An unverified marker must never select a session.
         if (outcome.status === 'retryable' || outcome.status === 'rejected') {
           // Do not ACK an observation with a proven continuation whose owner is still
@@ -4527,12 +4539,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           logWarn(`bridge: journal resume recovery for ${id} is ${outcome.status} — ${outcome.reason}`);
           return json(res, 503, { error: 'resume_recovery_pending', retryable: true }, origin);
         }
+        recoveredToken = marker.token;
+        if (outcome.canonicalMessageId) observation.messageId = outcome.canonicalMessageId;
         const entry = continuationByToken(marker.token);
         const resume = commands.find(command => command.spec.type === 'resume' && command.spec.token === marker.token);
         if (outcome.status === 'committed' && entry) armResumedChat(entry.sessionId, outcome.conversationId);
         if (resume) await finalizeCommittedResumeCommand(resume, outcome.conversationId);
         noticeMarkedReplacement(id, marker.token, 'committed from the durable journal');
-        break;
       }
       const agent = agentForOwnedConversation(id);
       // The command acknowledgement normally supplies this origin before the worker's first
