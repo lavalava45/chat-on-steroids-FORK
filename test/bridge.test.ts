@@ -5876,6 +5876,18 @@ describe('capturing a sent handoff from the recorder', () => {
     expect(pendingCommands().filter(entry => entry.what === `resume:${sessionId}`)).toHaveLength(1);
   });
 
+  it('keeps the native placement for a source checkpoint after a terminal journal arrives first', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, anchor } = await sentHandoff(conversationId);
+    expect((await request('POST', '/events', { body: { conversationId,
+      events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } })).status).toBe(200);
+    expect(opened).toEqual([]);
+    const receipt = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    expect(receipt.body).toMatchObject({ stored: true, placement: { homeConversationId: conversationId } });
+    expect(opened).toEqual([]);
+  });
+
   it('does not publish a journal brief when a newer question arrives during its preparation', async () => {
     await pair();
     const conversationId = randomUUID();

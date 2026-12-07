@@ -4618,7 +4618,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!superseded && result.sessionId && observations.some(item => item.kind === 'turn_end' ||
           (item.kind === 'assistant_message' && item.final === true) ||
           (item.kind === 'user_message' && continuationMarkerOf(item.text ?? '')?.kind === 'HANDOFF'))) {
-        const captured = await recoverRecordedSourceBrief(id, result.sessionId);
+        const captured = await recoverRecordedSourceBrief(id, result.sessionId, opensNewWork(req, '/events', id));
         if (captured?.status === 503) return json(res, 503, captured.body, origin);
       }
       // How full this chat is, measured by the app's own session record rather than by
@@ -8597,8 +8597,8 @@ async function captureCompactionBrief(
   entry: ContinuationView,
   text: string,
   known: SessionSummary | null,
-  /** False for a page in a browser that may not open new work: chat B stays for the chosen one. */
-  collectPlacement = true, proof?: RecordedBriefProof
+  /** A journal can reserve the native placement, but only a page reply may collect it. */
+  collectPlacement: boolean | 'journal' = true, proof?: RecordedBriefProof
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const { sessionId, token } = entry;
   // The handoff owner freezes and budgets the brief with its saved plan and
@@ -8687,9 +8687,10 @@ async function captureCompactionBrief(
   // reply below can hand it the successor to open. Delivery may hold the OS opener back for
   // exactly as long as that is true — see offerPlacement.
   if (command) {
-    // A recorder-only capture has no requesting page to collect a placement.
-    // Pass the collector to this delivery, not a process-wide mutable variable.
+    // A journal can arrive before A's page checkpoint. Retain the author's native
+    // placement for that checkpoint or the existing maintenance/fallback path.
     await deliver(collectPlacement ? conversationId : null);
+    if (collectPlacement === 'journal') wakeBrowserWork();
     logInfo(`bridge: captured the compaction brief for ${sessionId}; opening the replacement chat`);
   }
   return {
@@ -8701,7 +8702,7 @@ async function captureCompactionBrief(
       commandId: command?.id ?? null,
       // Chat B, for A's own browser to open in A's own window. Null whenever delivery
       // already opened it through the OS, which is every path that has no page to tell.
-      placement: command && collectPlacement ? pendingBrowserPlacement(conversationId, null, command.id) : null,
+      placement: command && collectPlacement === true ? pendingBrowserPlacement(conversationId, null, command.id) : null,
       job: resumeJobFor(sessionId)
     }
   };
@@ -8719,7 +8720,7 @@ async function captureRecordedBrief(
   token: string,
   anchor: string,
   /** As for captureCompactionBrief: false for a page in a browser that may not open new work. */
-  collectPlacement = true, currentOnly = false
+  collectPlacement: boolean | 'journal' = true, currentOnly = false
 ): Promise<{ status: number; body: Record<string, unknown> } | null> {
   const entry = continuationByToken(token);
   if (!entry || entry.from !== conversationId || entry.state !== 'awaiting-summary' ||
@@ -8746,7 +8747,7 @@ async function captureRecordedBrief(
 }
 
 /** The journal is a second capture trigger, not a new source of send authority. */
-async function recoverRecordedSourceBrief(conversationId: string, sessionId: string) {
+async function recoverRecordedSourceBrief(conversationId: string, sessionId: string, sourcePlacement = false) {
   const entry = continuationForSession(sessionId);
   if (!entry || entry.from !== conversationId || entry.state !== 'awaiting-summary' || entry.askedAt === null ||
       isChatBlocked(conversationId) || stopAdmissions.has(sessionId) || stopRequestedFor(conversationId) ||
@@ -8764,7 +8765,7 @@ async function recoverRecordedSourceBrief(conversationId: string, sessionId: str
     }
     if (isChatBlocked(conversationId) || stopAdmissions.has(sessionId) || stopRequestedFor(conversationId) ||
         runningToolCalls(conversationId) > 0) return null;
-    return await captureRecordedBrief(conversationId, entry.token, anchor, false, true);
+    return await captureRecordedBrief(conversationId, entry.token, anchor, sourcePlacement ? 'journal' : false, true);
   } catch (err) {
     logWarn(`bridge: could not reconcile recorded compaction ${entry.token.slice(0, 8)} — ${err instanceof Error ? err.message : String(err)}`);
     return { status: 503, body: { error: 'recorded_handoff_not_durable', retryable: true } };
