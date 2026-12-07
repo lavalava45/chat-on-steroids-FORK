@@ -80,12 +80,13 @@ async function check(conversationId: string, entry: Owed): Promise<void> {
 }
 
 /** The first Continue of a stopped turn was just filed: it stays owed until it is sent. */
-export function noteOwedContinue(conversationId: string, sessionId: string, turnId: string, deps: OwedDeps): void {
+export function noteOwedContinue(conversationId: string, sessionId: string, turnId: string, deps: OwedDeps): () => boolean {
   const previous = owed.get(conversationId);
   if (previous) drop(conversationId, previous);
   const entry: Owed = { sessionId, turnId, since: deps.now(), attempts: 1, timer: null, deps };
   owed.set(conversationId, entry);
   arm(conversationId, entry);
+  return () => owed.get(conversationId) === entry;
 }
 
 /** The chat did something (a page report, a tool call): the quiet wait starts over. */

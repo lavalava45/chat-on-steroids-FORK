@@ -945,16 +945,24 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
-type InputCommitOptions = { notify?: boolean };
+type InputCommitOptions = { notify?: boolean; stillCurrent?: () => boolean };
 /** The native ChatGPT Queue button promises After turn, not the desktop's
  * optional Astra Session-finish transport. It also may be clicked just after
  * a turn settles, before the user notices that the answer has finished. */
 type InputEnqueueOptions = InputCommitOptions & { nativeBrowserQueue?: string };
-async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
+async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<boolean> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
     ? { ...row, text: '[Temporary planner]', deliveryText: undefined, response: undefined } : row);
-  try { await writeDurableNow(STATE, durableRows(next)); }
+  try {
+    await writeDurableNow(STATE, durableRows(next));
+    // A withdrawn rotation may have crossed the disk boundary while its owner
+    // revoked it. Restore the old ledger before publishing any claimable row.
+    if (options.stillCurrent && !options.stillCurrent()) {
+      await writeDurableNow(STATE, durableRows(entries ?? []));
+      return false;
+    }
+  }
   catch (error) {
     // durable.ts retries failed generations. Never let a rejected send claim or
     // enqueue become live later behind the caller's back.
@@ -967,6 +975,7 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
   if (options.notify !== false) {
     try { deliveryHooks?.changed(); } catch { /* a detached renderer does not undo a durable commit */ }
   }
+  return true;
 }
 /** Reserve the attempt durably before crossing into Goal's control ledger. The failed
  * row is the crash tombstone: an ambiguous settings write is never replayed after a
@@ -1197,8 +1206,7 @@ export function fileRotationContinueAfterStop(sessionId: string, turnId: string,
         authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
         queuedTurn: { conversationId: expectedConversationId, turnId }, state: 'queued', owner: null, createdAt: now,
         conversationId: expectedConversationId };
-      if (!stillOwed()) return null;
-      await commit(append(current, entry));
+      if (!await commit(append(current, entry), { stillCurrent: () => stillOwed() && !isChatBlocked(expectedConversationId) })) return null;
       // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
       // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
       noteAutomaticReply(expectedConversationId, entry.text);

@@ -10600,8 +10600,8 @@ async function noteRecoveryObservations(
     void clearRotationFence(conversationId);
     // Owed from here until it is sent: a page that refuses it before Send, or a stopped request that keeps
     // working, no longer leaves the chat idle (#2131).
-    noteOwedContinue(conversationId, sessionId, fencedTurn, owedContinueDeps);
-    void fileRotationContinueAfterStop(sessionId, fencedTurn, conversationId).then(row => {
+    const stillOwed = noteOwedContinue(conversationId, sessionId, fencedTurn, owedContinueDeps);
+    void fileRotationContinueAfterStop(sessionId, fencedTurn, conversationId, stillOwed).then(row => {
       logInfo(row ? `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; continuing in a fresh turn`
         : `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; a message was already waiting, so it goes instead of the continue`);
       changed();

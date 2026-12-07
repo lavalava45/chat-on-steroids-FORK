@@ -1,6 +1,7 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createSession, initSessionStore, rebindSession, flushSessions } from '../src/main/session/store.js';
 import { initDurableStore, flushDurable } from '../src/main/durable.js';
+import * as durable from '../src/main/durable.js';
 import { clearOwedContinue, noteOwedContinue, setOwedQuietForTests, resetOwedContinuesForTests } from '../src/main/owed-continue.js';
 import { fileRotationContinueAfterStop, listInputs, resetInputForTests } from '../src/main/session/input.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
@@ -68,4 +69,26 @@ it('manual Stop cancels an owed Continue while its retry awaits filing', async (
     release(); await filed;
     expect((await listInputs()).filter(row => row.sessionId === session.id)).toEqual([]);
   } finally { release(); await close(); }
+});
+
+it('withdraws an owed Continue revoked during its durable filing, before it can be claimed', async () => {
+  const { session, close } = await fixture();
+  let release!: () => void, entered!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const inWrite = new Promise<void>(resolve => { entered = resolve; });
+  let current = true;
+  const write = durable.writeDurableNow;
+  const spy = vi.spyOn(durable, 'writeDurableNow').mockImplementationOnce(async (...args) => {
+    expect(args[0]).toBe('session-input');
+    entered(); await hold;
+    return write(...args);
+  });
+  const filing = fileRotationContinueAfterStop(session.id, 'turn-A', 'chat-A', () => current);
+  try {
+    await inWrite;
+    current = false;
+    release();
+    expect(await filing).toBeNull();
+    expect((await listInputs()).filter(row => row.sessionId === session.id && row.state === 'queued')).toEqual([]);
+  } finally { release(); await filing; spy.mockRestore(); await close(); }
 });
