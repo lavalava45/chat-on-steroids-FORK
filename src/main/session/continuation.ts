@@ -906,7 +906,6 @@ export async function openContinuationNow(
       changed();
       throw err;
     }
-    byToken.set(entry.token, entry);
     beginPrimeTransfer(fromConversationId);
     logInfo(`continuation ${entry.token.slice(0, 8)} durably opened for session ${sessionId} in chat ${fromConversationId}`);
     return view(entry);

@@ -591,6 +591,18 @@ export async function withSessionMutationFence<T>(
   return enqueueSessionOperation(entry, 'external policy fence', () => operation(entry.summary));
 }
 
+/** The same exact marker predicate owns both receipt admission and recovery. */
+function handoffSourceMessageIds(entry: OpenSession, conversationId: string, token: string): Array<string | undefined> {
+  const matches: Array<string | undefined> = [];
+  for (const message of entry.messages.values()) {
+    if (message.kind !== 'user_message' || (message.conversationId && message.conversationId !== conversationId)) continue;
+    const marker = continuationMarkerOf(message.message.text);
+    if (marker?.kind === 'HANDOFF' && marker.token === token) matches.push(message.messageId);
+    if (matches.length === 2) break;
+  }
+  return matches;
+}
+
 /**
  * A reloaded page is not allowed to contradict a source handoff already observed in
  * the independent message journal. Serialize the negative-evidence decision with
@@ -602,11 +614,7 @@ export async function withUnrecordedHandoffSource<T>(
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'source handoff receipt fence', async () => {
     if (entry.summary.conversationId !== conversationId) return null;
-    for (const message of entry.messages.values()) {
-      if (message.kind !== 'user_message' || (message.conversationId && message.conversationId !== conversationId)) continue;
-      const marker = continuationMarkerOf(message.message.text);
-      if (marker?.kind === 'HANDOFF' && marker.token === token) return null;
-    }
+    if (handoffSourceMessageIds(entry, conversationId, token).length) return null;
     return operation();
   });
 }
@@ -618,11 +626,7 @@ export async function withRecordedHandoffSource<T>(
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'late source handoff receipt fence', async () => {
     if (entry.summary.conversationId !== conversationId) return null;
-    const matches = [...entry.messages.values()].flatMap(message => {
-      if (message.kind !== 'user_message' || (message.conversationId && message.conversationId !== conversationId)) return [];
-      const marker = continuationMarkerOf(message.message.text);
-      return marker?.kind === 'HANDOFF' && marker.token === token ? [message.messageId] : [];
-    });
+    const matches = handoffSourceMessageIds(entry, conversationId, token);
     if (matches.length !== 1 || matches[0] !== messageId) return null;
     return operation();
   });
@@ -633,11 +637,7 @@ export async function recordedHandoffSourceMessageId(id: string, conversationId:
   const entry = await ensureOpen(id);
   await settleSessionWrites(id);
   if (entry.summary.conversationId !== conversationId) return null;
-  const matches = [...entry.messages.values()].flatMap(message => {
-    if (message.kind !== 'user_message' || (message.conversationId && message.conversationId !== conversationId)) return [];
-    const marker = continuationMarkerOf(message.message.text);
-    return marker?.kind === 'HANDOFF' && marker.token === token ? [message.messageId] : [];
-  });
+  const matches = handoffSourceMessageIds(entry, conversationId, token);
   return matches.length === 1 ? matches[0] ?? null : null;
 }
 
@@ -2578,7 +2578,8 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   const anchor = entry.messages.get(`user_message\u0000${anchorMessageId}`);
   const marker = anchor?.kind === 'user_message' ? continuationMarkerOf(anchor.message.text) : null;
   if (anchor?.kind !== 'user_message' || (anchor.conversationId && anchor.conversationId !== conversationId) || marker?.kind !== 'HANDOFF' || marker.token !== token) return pending;
-  if (await recordedHandoffSourceMessageId(sessionId, conversationId, token) !== anchorMessageId) return ambiguous;
+  const matches = handoffSourceMessageIds(entry, conversationId, token);
+  if (matches.length !== 1 || matches[0] !== anchorMessageId) return ambiguous;
   const events = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, {
     kinds: ['turn_start', 'turn_end', 'user_message', 'assistant_message'], after: positionOf(anchor), orderByOrigin: true
   });
