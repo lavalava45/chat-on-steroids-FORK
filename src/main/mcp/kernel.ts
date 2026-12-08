@@ -4,7 +4,7 @@ import { noteConnectorUse } from '../connector-proof.js';
 import { beginPluginToolCall } from '../plugin-refresh.js';
 import { pluginManager } from '../plugins/manager.js';
 import { WINDOWS_COMPUTER_STATE_INPUT_METHODS } from '../../shared/windows-computer.js';
-import { projectPolicyNeedsIdentity, projectAdmission } from './project-admission.js';
+import { projectToolMayMutate, projectRestrictionsPresent, projectAdmission } from './project-admission.js';
 /**
  * The machinery every model-facing tool sits on, independent of which surface it lives on.
  *
@@ -807,7 +807,7 @@ async function dispatchTracked(
   const identityWindow = (requested: number): number => deadline === null
     ? requested : Math.min(requested, Math.max(0, deadline - Date.now()));
   // Restricted project permissions must never lose attribution to the ordinary first-call race.
-  const projectPolicySensitive = await projectPolicyNeedsIdentity(surface, name, args);
+  const projectPolicySensitive = projectToolMayMutate(surface, name, args) && await projectRestrictionsPresent();
   // Windows observation/input gets one short grace even under the opt-in. Exact proof can then
   // alias the observation directly to the durable session, while a genuinely headless caller
   // falls back to its request principal instead of waiting the old full identity window.
@@ -1067,7 +1067,8 @@ async function dispatchTracked(
     if (!admissionRefusal) clearUntrustedRefusalEpisode(context);
   }
   if (admissionRefusal === STRICT_CHAT_REFUSAL) await recordUntrustedRefusalNotice(context);
-  const { projectIdentityRefusal, projectPolicyRefusal } = await projectAdmission(surface, name, args, context.caller);
+  const { projectIdentityRefusal, projectPolicyRefusal } = projectToolMayMutate(surface, name, args)
+    ? await projectAdmission(name, context.caller) : { projectIdentityRefusal: null, projectPolicyRefusal: null };
   let handlerRan = false;
   markTiming('identity');
   const invokeHandler = (): Promise<ToolResult> => {

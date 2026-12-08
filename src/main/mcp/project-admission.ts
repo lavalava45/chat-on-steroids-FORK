@@ -28,7 +28,7 @@ const PROJECT_SAFE_DESKTOP_TOOLS = new Set([
   'observe'
 ]);
 
-function projectToolMayMutate(surface: SurfaceId, name: string, args: unknown): boolean {
+export function projectToolMayMutate(surface: SurfaceId, name: string, args: unknown): boolean {
   if (surface === 'plugins') return false;
   if (surface === 'core') return !PROJECT_SAFE_CORE_TOOLS.has(name);
   if (name === 'browser_tabs') {
@@ -38,27 +38,25 @@ function projectToolMayMutate(surface: SurfaceId, name: string, args: unknown): 
   return !PROJECT_SAFE_DESKTOP_TOOLS.has(name);
 }
 
-export async function projectPolicyNeedsIdentity(surface: SurfaceId, name: string, args: unknown): Promise<boolean> {
-  return projectToolMayMutate(surface, name, args) && await hasRestrictedProjectPermissions().catch(() => true);
+export function projectRestrictionsPresent(): Promise<boolean> {
+  return hasRestrictedProjectPermissions().catch(() => true);
 }
 
-export async function projectAdmission(surface: SurfaceId, name: string, args: unknown, caller: CallCaller): Promise<{ projectIdentityRefusal: string | null; projectPolicyRefusal: string | null }> {
+/** Called only for potentially mutating local tools. Safe tools add no new await to upstream admission. */
+export async function projectAdmission(name: string, caller: CallCaller): Promise<{ projectIdentityRefusal: string | null; projectPolicyRefusal: string | null }> {
   // Recheck project policy at the final admission fence. The user may have changed a
   // project's mode while this call was waiting on browser/session evidence.
-  const projectMutation = projectToolMayMutate(surface, name, args);
-  const projectRestrictionsLive = projectMutation
-    ? await hasRestrictedProjectPermissions().catch(() => true)
-    : false;
-  const projectSession = projectMutation && caller.sessionId
+  const projectRestrictionsLive = await projectRestrictionsPresent();
+  const projectSession = caller.sessionId
     ? await getSession(caller.sessionId).catch(() => null)
     : null;
-  const projectMode = projectMutation && projectSession?.projectId
+  const projectMode = projectSession?.projectId
     ? await projectPermissionMode(projectSession.projectId).catch(() => 'read-plus-plugins' as const)
     : 'inherit' as const;
   // This layer only restricts the upstream admission policy. Missing session
   // metadata fails closed when a restriction exists or the catalog is unreadable.
   // A positively conflicting conversation is never a valid project identity.
-  const projectIdentityRefusal = projectMutation && (
+  const projectIdentityRefusal = (
     (projectRestrictionsLive && (!caller.sessionId || !projectSession || !caller.conversationId)) ||
     (!!projectSession && !!caller.conversationId && projectSession.conversationId !== caller.conversationId))
     ? 'PROJECT_IDENTITY_REQUIRED: a local project has restricted permissions, so this potentially mutating tool requires exact chat/project identity. No local mutation ran. Restore the browser companion connection and retry.'
