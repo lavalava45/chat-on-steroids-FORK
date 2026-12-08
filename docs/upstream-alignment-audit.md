@@ -84,3 +84,80 @@
 Решение: обычный capture и выбор браузера не требуют самостоятельной замены авторских механизмов. Нельзя удалить защиту late receipt и разделение поколений целиком: конкретные контрпримеры воспроизводятся в актуальном upstream. Независимый terminal trigger демонстрирует отличие поведения, но сам по себе тест не доказывает, что немедленный автоматический запуск без page checkpoint необходим для пользователя. Его отделение от capture/placement остаётся предметом проверки. Ни один из этих синтетических тестов не воспроизводит живой сбой открытия Project; его причинность остаётся открытой.
 
 Следующий участок адресного аудита: выделить минимальные контракты позднего receipt, generation identity и запуска destination, сравнить с native checkpoint/recovery. Не переносить или удалять весь `8522c0a85` как единый блок. Остальные семейства перечислены выше, их окончательная проверка ещё не выполнена.
+
+## Порции 4–6 — результат до упаковки d02c9fae0
+
+Контрольная база прежняя: `4ff1398f0`. Изменения в отдельных коммитах: `d51310296` общий exact source receipt, `eeac064c1` штатный native placement при раннем journal capture, `59d5c1bae` single handout, `0e5622079` Goal evidence adapter и приоритет native Block, `9432a3a77` удаление отключённого Host Stop observer, `f1636fa5b` owed Continue fence при revoke во время durable save, `a2856c4e8` PaintPilot review adapter, `14b91f301` единый After Goal admission predicate, `1ec60000c` авторское MCP request logging, `ae3c7828d` оригинальный feature parity test, `f4cdd59cd` проектные разрешения вне kernel, `594b28496` сохранение синхронного пути обычного tool admission, `d02c9fae0` native Project button при отсутствии home link.
+
+### Сравнительные прогоны
+
+Одинаковые локальные наборы/фильтры на текущем оригинале и FORK; исходные JSON сохранены в отдельной рабочей копии `COS-UPSTREAM-audit-20261208/.audit-matrix`. PASS/FAIL ниже не являются количеством доказанных дефектов: часть тестов импортирует отсутствующие в оригинале FORK API, часть проверяет самостоятельные функции FORK. Для queue имеется дополнительный адаптированный upstream harness.
+
+| Группа | Upstream PASS/FAIL | FORK PASS/FAIL |
+|---|---:|---:|
+| Browser/misc | 75/9 | 84/0 |
+| Fiber | 249/24 | 273/0 |
+| Goal (filtered) | 0/30 | 46/0 |
+| Pairing/Resume (filtered) | 69/12 | 81/0 |
+| Permission/API | 129/20 | 149/0 |
+| Plugins (filtered) | 33/12 | 46/0 |
+| Queue/Rotation (adapted harness) | 75/15 | 95/0 |
+| Refresh | 287/31 | 318/0 |
+
+### Решения по оставшимся семействам
+
+| Семейство | Фактическое решение / ограничение |
+|---|---|
+| Compact & Resume capture/placement | Общий receipt predicate, устранён локальный обход author placement ранним journal capture. Один handout, точный command ID. Три контрпримера порции 3 не позволяют отменить весь патч. |
+| WAL/dispatch/budget | Сохранить: общий durable snapshot разных token, поздний ACK и полный brief без silent truncation. Независимая проверка handoff подтверждает различие с upstream; окончательное сокращение continuation.ts не доказано. |
+| Destination replay / Goal | Принят #2415, включая native B ownership; pending Goal fence сохраняется для локального состояния. |
+| Abort provenance | Сохранить до отдельного доказательства: bridge использует terminal evidence для повторяемого ответа 409, не только для логов. |
+| Goal durable Off / save | Авторская ветвь no-op сохранена; локальные revision/tombstone нужны для проверенного контракта Off. |
+| Goal completion evidence / PaintPilot | Изолировать: producer-specific adapter и общий порядок Block > pending correction. |
+| Goal saved-plan scope | Сохранить точечное различие; независимый PR ниже. |
+| Goal human-only / After Goal | WAIT_FOR_USER не означает completion; сохранить локальный контракт разблокировки очереди. |
+| Queue / Finish / Inspector | Общая проверка delivery admission вместо двух; native queue/inspector остаются самостоятельными функциями. |
+| Rotation / Continue / Repair | Устранена гонка revoke после проверки до durable save; сохранить exact conversation fence. |
+| Chat Resync | Оставить read-only local action; полное live сравнение не выполнено. |
+| Pairing / security | Не откатывать локальные deny/approval fences к silent provisioning; новый provider principal принят, не заменяет разрешение пользователя. |
+| Recorder / Fiber / Stop | Сохранить ordinary Stop/Block и exact turn evidence; provider-session ownership не доказывает native turn. Сравнительный набор 24 FAIL оригинала, но необходимости каждого локального hunk не доказано. |
+| Optional Stop integrations | Удалены оба мёртвых модуля (172 строки) и 8 строк observer hook. Core tool order и parity test восстановлены точно по автору. Core session_stop_status намеренно отсутствует по FORK policy. |
+| Project permissions | Изолированы в project-admission.ts. Изменение author kernel сократилось с +75/-11 на базе слияния до +16/-2, без дополнительного await для безопасных инструментов. 293 PASS, 7 SKIP, затем 59 PASS после последней корректировки и тестов Project. |
+| Routing / manual Plugins | Сохранить нужную ручную функцию и проверку exact editor; живые provider действия не выполнялись. |
+| Plugin exposure / ownership | Сохранить конфигурируемый бюджет, fairness, owner transfer; upstream default 250 KB недостаточен для измеренного каталога. |
+| Large schema refresh | Отдельный PR, без переноса всего Refresh. |
+| Refresh retry | Отдельный PR для preclaim recovery и consumed receipt; дальнейшее сокращение не доказано. |
+| Exact refresh confirmation | Отдельный PR для schema/confirmation; не считать tools/list доказательством native confirmation. |
+| Retained results | Не удалять без подтверждения контракта producer; открытый вопрос. |
+| PaintPilot provenance | Вынесен отдельный adapter; exact outer response binding сохранён. |
+| Maintenance | Сохранить пользовательскую функцию и транзакционные receipts; upstream MCPB restore не заменяет maintenance. |
+| Control API | Сохранить управление и ограничения; отдельная сравнительная permission/API проверка. |
+| Developer Trace | Сохранить явно запрошенную opt-in диагностику с bounds; не удалять тестированные identity observations вместе с optional Stop. |
+| Quiet Chrome / legacy catalog | Сохранить opt-in и одноразовую совместимость, нет доказательства безопасного удаления migration. |
+| MCP transport / verify / notices | Восстановлено штатное request logging, отдельный actual-schema log сохранён; feature parity test точный upstream; native shutdown/computer 33 PASS. Packaging автоматически перегенерировал notice-файл. |
+
+### Project entry — новая фактическая находка
+
+В уже открытых вкладках PaintPilot (без attach, click, navigate или Send) прочитаны native DOM и URL. Источник и replacement с `clf_project=1` показывают один source conversation. Exact `a[href*="g-p-…"][href*="/project"]` отсутствует (BROWSER_SELECTOR_NOT_FOUND). Есть provider row с `data-sidebar-project-mode="chatgpt"`, точным `data-app-action-sidebar-project-id`, label PaintPilot и отдельным `button[aria-label="New chat in PaintPilot"]`. `enterProject` до `d02c9fae0` одинаков в upstream и FORK. Это конкретное объяснение `candidate-count-0`, не только предположение о placement. Ранее выявленный FORK placement defect независим.
+
+`d02c9fae0` предпочитает штатный exact anchor; только при его отсутствии допускает одну видимую точную строку проекта и единственную соответствующую кнопку. Не меняет существующие source/editor guards, проверку целевого маршрута и отсутствия видимых source turns. Нет прямой навигации/повторного Send. На чистом upstream наблюдаемый DOM fixture FAIL до патча, 47 PASS (199 filtered) после, включая wrong project, duplicate, disabled и user draft. Ограничение: кнопка распознаётся по наблюдаемому английскому label; реальный переход и автокомпактация новым EXE не проверены. Не считать live acceptance пройденной.
+
+### Локальные PR-кандидаты (не отправлены)
+
+Все имеют общий merge-base `4ff1398f0`; размер включает тесты. Goal plan scope `5751bd6d6`: 72 строки, large schema `2726fa61c`: 192, exact confirmation `ab5fd6b3d`: 219, retry `ee4478dc5`: 534, Project entry `a6f6007e7`: 56. Ветки `audit/pr-*-20261208`. Каждый ниже 600; retry ещё не доведён до минимального желаемого размера. Независимость означает чистую авторскую базу, а не гарантию совместного merge без конфликтов.
+
+### Измерение и оставшиеся границы
+
+На одной базе `4ff1398f0`, только изменённые существующие файлы src/extension: `8121bee8a` +5457/-804, `d02c9fae0` +5373/-805 (84 добавленные строки убраны из авторских файлов, 1 дополнительная удалённая). Без локализаций: +4432/-754 -> +4348/-755. Новые файлы: +292 -> +406; полный production diff +5749/-804 -> +5779/-805. Изоляция уменьшает вмешательство в общие файлы, но общий diff вырос на 31 строку; это не полная минимизация. Удаление 172 строк optional Stop предшествует этому измерению. Сравнивать исходные +5923/-806 напрямую с новой базой некорректно.
+
+Предыдущий verify на a2856c4e8: 13559 PASS, 2 FAIL, 195 SKIP. Feature parity исправлен возвратом авторского теста; renderer race прошёл отдельный повтор, не считать исправленным только по повтору. Дополнительные 385 PASS Queue/Finish/Plugins, 33 PASS native. Сборка и полный verify нового исходника `d02c9fae0` начаты. Независимое ревью запрошено повторно; прежние исполнители Resume/Plugins завершили лишь анализ, Fiber не предоставил результат. Это кандидат для тестирования, а не утверждение о доказанном минимуме всех патчей.
+
+Разбор самих failureMessages (не только числа): для Browser/misc resync отсутствует как API, quiet Chrome и архив старого mirror — отдельные функции; два теста socket retirement воспроизводят loss/truncation в upstream. Для Fiber чистые доказательства — exact snapshots в крупных row/table и отказ при конфликте; остальные failures частично связаны с отсутствующими diagnostic fields / exact request-turn API. Для Goal реальные отличия — восстановление malformed Off rows, WAIT_FOR_USER и отказ записывать completion для невыполненного Guard; named save и evidence modules отсутствуют. Для pairing — выдача токена без app-side consent, concurrent consent, отказ при invalid origin; WAL — потеря одного из двух acknowledged dispatches; source receipt и brief identity — отдельные регрессии. Для Permission/API значительная часть 405/undefined — отсутствие функций (не дефект оригинала); ошибки permission denial подтверждают, что требуется локальная restrict-only политика. Для Queue adapted — 404 означает отсутствие native queue endpoint, а не сломанную авторскую очередь; в исходном rotation наборе два конкретных upstream counterexamples: stale A→B и manual Stop между retry check и filing. Для Refresh воспроизводятся large numeric / JSON byte bounds, повторное использование устаревшего card mark и click после смены card/schema, восстановление consumed/parked debt. Нельзя из этих результатов заключать, что каждый локальный hunk необходим.
+
+## Упаковка и независимое ревью
+
+Production source `d02c9fae0e7ce92b4c643e4488818ff5db8c3ecc`. `npm run dist:dir:x64` exit 0: 2.1.58, Electron 45.5.0, native runtime smoke PASS (MCP, sharp 0.35.4/vips 8.18.6, PNG, PTY, tree-sitter, petFocus). Не подписано сертификатом; стандартный локальный unpacked package. Штамп расширения `ceaffa0c91d5`.
+
+Копия: `E:\Downloads\devspace-test\COS\releases\testing\2.1.58-upstream-alignment-d02c9fae0\Chat On Steroids.exe`. 316 файлов сверены SHA-256 source package vs destination; `BUILD-RECEIPT.json` содержит полный список. 358 файлов out извлечены из app.asar и побайтово совпали с build output; 33 файла extension и перегенерированный notice-файл совпали с packaged resources. EXE SHA256 `609BF51DA916BA821992593D1BF34383422ABC74442FC2EE7A015F6A6C8ABEB9`; ASAR `F4C4BA5154B03C24E27540985BDF8D5B938557C9F65504315FE3BD675F4731AE`. Отдельная запись о сборке не меняет launcher/selection.
+
+Независимый worker-1 проверил `8121bee8a..d02c9fae0`, diff-check и 350 целевых тестов PASS (336 в шести наборах + 14 filtered bridge). Новых блокирующих регрессий не выявил. Ограничения ревью: английский Project label, настоящий provider transition не проверен; owed Continue исправляет in-process revoke, но между первой durable записью и compensating write остаётся ранее существовавшее crash window. Не обещать crash-atomic cancellation. Worker-2 не удалось разбудить из-за отсутствующего пригодного composer; отдельное итоговое Plugins review не получено. Действующий COS остаётся в `2.1.58-paintpilot-maintenance-bb1c9bef2`; исходный main `4bbadc86e`, только прежний чужой WIP ROADMAP.md. Live candidate launch, реальное авто сжатие и Resume не выполнены: нельзя безопасно менять running browser profile/companion без отдельной приёмки.
