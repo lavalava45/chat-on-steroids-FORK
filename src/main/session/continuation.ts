@@ -77,7 +77,7 @@ import {
   readHandoff,
   refuseAutomaticCompactionNow,
   rebindSession,
-  withUnrecordedHandoffSource, withRecordedHandoffSource, withHandoffResponseRevision
+  withHandoffSource, withHandoffResponseRevision
 } from './store.js';
 
 /**
@@ -977,7 +977,7 @@ export async function dispatchContinuationSourceSendNow(token: string, before?: 
     if (entry.sourceSend.state !== 'attempted-unresolved') return false;
     // A receipt can arrive after a release but before the replacement click. Check
     // the independent journal again at the irreversible dispatch boundary.
-    return (await withUnrecordedHandoffSource(entry.sessionId, entry.from, token, async () => {
+    return (await withHandoffSource(entry.sessionId, entry.from, token, null, async () => {
       if (!isOpen(entry)) return false;
       const dispatchedAt = Date.now();
       await transitionNow(entry, (current) => ({
@@ -1015,7 +1015,7 @@ export async function releaseUndeliveredSourceDispatchNow(
     if (send.state !== 'dispatched-unresolved' || typeof send.before !== 'string' || !send.before ||
         typeof send.dispatchedAt !== 'number' || newestUserMessage !== send.before ||
         !(documentSince > send.dispatchedAt) || Date.now() - send.dispatchedAt < SOURCE_UNDELIVERED_AFTER_MS) return null;
-    return withUnrecordedHandoffSource(entry.sessionId, entry.from, token, async () => {
+    return withHandoffSource(entry.sessionId, entry.from, token, null, async () => {
       if (!isOpen(entry)) return null;
       await transitionNow(entry, (current) => ({
         ...current,
@@ -1086,7 +1086,7 @@ export async function bindContinuationSourceMessageNow(token: string, messageId:
       return true;
     };
     return recordedOnly || entry.sourceSend.state === 'attempted-unresolved'
-      ? (await withRecordedHandoffSource(entry.sessionId, entry.from, token, messageId, bind)) ?? false
+      ? (await withHandoffSource(entry.sessionId, entry.from, token, messageId, bind)) ?? false
       : bind();
   });
 }

@@ -604,30 +604,17 @@ function handoffSourceMessageIds(entry: OpenSession, conversationId: string, tok
 }
 
 /**
- * A reloaded page is not allowed to contradict a source handoff already observed in
- * the independent message journal. Serialize the negative-evidence decision with
- * canonical message writes and rebind, not just the continuation's own checkpoint.
+ * Serialize source receipt admission with canonical message writes and rebind.
+ * Null requires no observed marker; an exact message ID requires one unique marker.
  */
-export async function withUnrecordedHandoffSource<T>(
-  id: string, conversationId: string, token: string, operation: () => Promise<T>
+export async function withHandoffSource<T>(
+  id: string, conversationId: string, token: string, messageId: string | null, operation: () => Promise<T>
 ): Promise<T | null> {
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'source handoff receipt fence', async () => {
     if (entry.summary.conversationId !== conversationId) return null;
-    if (handoffSourceMessageIds(entry, conversationId, token).length) return null;
-    return operation();
-  });
-}
-
-/** A late receipt after a released dispatch must name the independently recorded marker. */
-export async function withRecordedHandoffSource<T>(
-  id: string, conversationId: string, token: string, messageId: string, operation: () => Promise<T>
-): Promise<T | null> {
-  const entry = await ensureOpen(id);
-  return enqueueSessionOperation(entry, 'late source handoff receipt fence', async () => {
-    if (entry.summary.conversationId !== conversationId) return null;
     const matches = handoffSourceMessageIds(entry, conversationId, token);
-    if (matches.length !== 1 || matches[0] !== messageId) return null;
+    if (messageId === null ? matches.length !== 0 : matches.length !== 1 || matches[0] !== messageId) return null;
     return operation();
   });
 }
