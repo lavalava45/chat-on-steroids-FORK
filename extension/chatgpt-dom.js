@@ -4425,7 +4425,8 @@ var CLF_DOM = (() => {
   const PROJECT_RECLICKS = 2;
 
   /**
-   * Enter a Project through its source chat's native link. Cold /project loads can error.
+   * Enter a Project through its source chat's native link or exact sidebar new-chat control.
+   * Cold /project loads can error.
    * The failure callback reports only which existing fail-closed boundary ended the attempt; it
    * does not change navigation, retry, ownership or Send behavior.
    */
@@ -4440,10 +4441,22 @@ var CLF_DOM = (() => {
     // link itself moved outside both <header> and [role="banner"]. Do not bind navigation to
     // either wrapper. Instead reject quoted/transcript links and hidden kept pages, then require
     // one visible provider link to this exact Project. Ambiguity still fails closed.
-    const projectLinks = () => [...document.querySelectorAll('a[href]')].filter(link =>
-      !link.closest(`${OWN_SURFACES}, ${TURN}`) && composerCssVisible(link) &&
-      new URL(link.href, location.href).origin === location.origin &&
-      projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
+    const projectLinks = () => {
+      const links = [...document.querySelectorAll('a[href]')].filter(link =>
+        !link.closest(`${OWN_SURFACES}, ${TURN}`) && composerCssVisible(link) &&
+        new URL(link.href, location.href).origin === location.origin &&
+        projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
+      if (links.length) return links;
+      // December 2026: the native sidebar may expose only a Project row and its
+      // new-chat button, not a home anchor. Never click the expand/menu control.
+      const rows = [...document.querySelectorAll(`[data-sidebar-project-mode="chatgpt"][data-app-action-sidebar-project-row][data-app-action-sidebar-project-id="${entry.id}"]`)]
+        .filter(row => !row.closest(`${OWN_SURFACES}, ${TURN}, [hidden], [aria-hidden="true"], [inert]`) && composerCssVisible(row));
+      if (rows.length !== 1) return [];
+      const label = rows[0].getAttribute('data-app-action-sidebar-project-label');
+      return label ? [...rows[0].querySelectorAll('button[type="button"]')].filter(button =>
+        button.getAttribute('aria-label') === `New chat in ${label}` && !button.disabled &&
+        !button.closest('[hidden], [aria-hidden="true"], [inert], [aria-disabled="true"]') && composerCssVisible(button)) : [];
+    };
     return new Promise(resolve => {
       let clicked = false, done = false, lastObservation = 'source-not-ready', residueClears = 0, sourceResidueClears = 0;
       // Where the source chat was when the link was clicked, and how many times its own route
