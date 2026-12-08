@@ -595,8 +595,13 @@ it.each(['immediate', 'deferred'] as const)('keeps the prior transcript inert un
 
   // Begin an A refresh, then change ownership twice. A stale response cannot become current
   // merely because the selected id later returns to A.
+  const originalList = api.listSessions;
+  api.listSessions = vi.fn((...args: unknown[]) => originalList(...args));
   app.notifySession();
   await waitFor(() => expect(details.map(entry => entry.id)).toEqual([first.id]));
+  // Let the catalog refresh reach its await of the original A detail before navigation.
+  await waitFor(() => expect(api.listSessions).toHaveBeenCalled());
+  await settle();
   (w.document.querySelector(`#sessionList [data-id="${second.id}"]`) as HTMLButtonElement).click();
   expect(w.document.getElementById('chatTitle')!.textContent).toBe('Session B');
   expect(timeline.textContent).toContain('A QUESTION');

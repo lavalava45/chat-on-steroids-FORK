@@ -11648,6 +11648,7 @@ describe('a worker whose chat starts after the app gave up on it', () => {
   });
 
   it('fences the exact late start of a cancelled worker without rejoining its run', async () => {
+    const cancelledChat = randomUUID();
     const { clearAgent, onRetiredWorkersPersistNow } = await import('../src/main/agents.js');
     const { cancelWorkerCommands } = await import('../src/main/bridge.js');
     onRetiredWorkersPersistNow(snapshot => writeDurableNow('retired-workers', snapshot));
@@ -11663,17 +11664,17 @@ describe('a worker whose chat starts after the app gave up on it', () => {
         id: bootstrap.id, client: 'tab-1', step: 'sending'
       } })).body.ok).toBe(false);
       expect(cancelWorkerCommands(cleared.reason, 'worker-1', runId)).toBe(1);
-      expect((await ack(bootstrap.id, LATE_CHAT, 'foreign-tab')).status).toBe(404);
-      expect(retiredWorkerForConversation(LATE_CHAT)).toBeNull();
-      const late = await ack(bootstrap.id, LATE_CHAT);
+      expect((await ack(bootstrap.id, cancelledChat, 'foreign-tab')).status).toBe(404);
+      expect(retiredWorkerForConversation(cancelledChat)).toBeNull();
+      const late = await ack(bootstrap.id, cancelledChat);
       expect(late.status).toBe(200);
-      expect(late.body).toMatchObject({ final: true, committed: false, conversationId: LATE_CHAT });
-      expect(retiredWorkerForConversation(LATE_CHAT)).toMatchObject({ id: 'worker-1' });
+      expect(late.body).toMatchObject({ final: true, committed: false, conversationId: cancelledChat });
+      expect(retiredWorkerForConversation(cancelledChat)).toMatchObject({ id: 'worker-1' });
       expect(await readDurable<{ workers: Array<{ conversationId: string }> }>('retired-workers')).toMatchObject({
-        workers: expect.arrayContaining([expect.objectContaining({ conversationId: LATE_CHAT })])
+        workers: expect.arrayContaining([expect.objectContaining({ conversationId: cancelledChat })])
       });
-      expect(swarmState().agents.some(agent => agent.conversationId === LATE_CHAT)).toBe(false);
-      expect((await ack(bootstrap.id, LATE_CHAT)).body).toEqual(late.body);
+      expect(swarmState().agents.some(agent => agent.conversationId === cancelledChat)).toBe(false);
+      expect((await ack(bootstrap.id, cancelledChat)).body).toEqual(late.body);
       expect((await ack(bootstrap.id, 'abababab-6666-4444-3333-222222222222')).status).toBe(409);
     } finally { onRetiredWorkersPersistNow(null); }
   });

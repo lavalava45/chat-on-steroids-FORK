@@ -1847,8 +1847,11 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   if (selectedId && (changed.all || changed.ids.has(selectedId))) void reviewPanel?.refreshChatEdits();
   selectedTabFollow?.observe(row);
   if (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId) {
+    const selectionAtWait = selectionGeneration;
     await activeDetailInFlight.promise;
-    if (generation !== sessionsLoadGeneration || (detail === 'changed' && !visible)) return;
+    // A selection read already covers the consumed push after navigation. An older
+    // catalog refresh must not invalidate that read, even on a return to the same chat.
+    if (generation !== sessionsLoadGeneration || selectionAtWait !== selectionGeneration || !visible) return;
   }
   const latestRow = selectedId === null ? undefined : sessions.find(entry => entry.id === selectedId);
   const targetChanged = changed.all || (selectedId !== null && changed.ids.has(selectedId));
