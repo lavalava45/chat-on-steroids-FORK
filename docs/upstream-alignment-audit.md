@@ -194,3 +194,20 @@ Production source `d02c9fae0e7ce92b4c643e4488818ff5db8c3ecc`. `npm run dist:dir:
 Полный `npm run verify` точного production commit `2a32e5dfd`, сессия 77914: завершён с exit 0. Privacy, notices/native archive validation, typecheck PASS. Основной Vitest: 533 файла PASS, 16 SKIP; 13567 тестов PASS, 195 SKIP, 0 FAIL (1019.63 s). Последовательный native stage: computer.test.ts 24/24 и mcp-shutdown.test.ts 9/9 PASS (14.84 s). Всего 535 файлов PASS, 13600 тестов PASS, 195 SKIP, 0 FAIL. Повторный полный запуск не нужен без изменения кода. Это автоматическая верификация кандидата, а не замена отсутствующего заключения независимого reviewer по последней дельте.
 
 Реальное открытие Project/автосжатие/Resume этим EXE не запускалось: действующий COS удерживает single-instance lock; отдельного подтверждённого безопасного provider profile нет. Нативный DOM fixture и интеграционные сценарии не являются живой приёмкой. Пакет готов для отдельной контролируемой пользовательской проверки, не утверждён для замены live COS. Полная минимальность оставшихся патчей не доказана.
+
+### Четыре локальных PR: уточнение готовности, 2026-12-08
+
+Новая общая база upstream `ddf582a6d` (автор принял #2347). Независимые локальные ветки `review/pr-<name>-20261208`:
+
+| Name | HEAD | Production / total changed lines | Focused PASS |
+|---|---|---:|---:|
+| fiber-sightings | `b18769ca4` | 5 / 24 | 182 |
+| handoff-generation | `05f107987` | 8 / 36 | 914 |
+| continuation-wal | `e9d358886` | 73 / 130 | 1034 |
+| rotation-continue | `4b6c1acd5` | 91 / 222 | 297 |
+
+У всех четырёх подтверждён fail-first на новой авторской базе и исходниках стабильного v2.1.58 (peeled `d78860a61`), с отдельными stable-зависимостями. AGENTS.md описывает уточнённые контракты. WAL: missing/damaged legacy askedAt. Rotation: отдельная регрессия уже записанного unsent after-Stop Continue при A→B и restart, сохранение прежней границы авторизованной отправки; окно аварии до compensating durable write не закрыто.
+
+Все четыре: git diff --check, focused tests, rg/privacy/notices/native archive/typecheck/Electron require PASS. Полный verify Fiber прерван вручную после примерно 12 минут на активном ПК с периодическим снижением свободной RAM до ~2 GB; пять завершённых файлов, 513 PASS, полного результата нет. Другие три полных verify не запускались. Ранее успешный полный verify 2a32e5dfd не переносится на новые независимые HEAD. Локальный maintainer checker у всех четырёх выявил только отсутствие Live proof; это не CI и не готовность к публикации. Windows x64, Node 26.14.0, без Linux/macOS/Node22 matrix.
+
+Отчёт, черновики описаний PR и логи: `E:\Downloads\devspace-test\COS\source\COS-PR-ready-20261208\results\PR-ready-report.md` (и соседние файлы). Исходные десять веток сохранены. Никаких push/PR, пересборки пакетов или переключения живого COS; main и его незакоммиченный ROADMAP.md не изменены. Полная готовность заблокирована отсутствием настоящего Live proof; полный verify также остаётся обязательным.
