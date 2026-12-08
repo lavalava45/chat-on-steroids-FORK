@@ -8,8 +8,8 @@ import { TaskRequestError } from '../src/main/task-request.js';
 // the asynchronous follow-up; the conditions themselves are unchanged.
 const WAIT = { timeout: 10_000 };
 const hooks = vi.hoisted(() => ({ caller: { sessionId: '', conversationId: '' }, startedAt: 2000, followup: vi.fn(), enqueue: vi.fn(), hasInput: true, delivered: [] as Array<{ id: string; sessionId: string; text: string; state: string }>, inputListeners: new Set<() => void>(), suppressSessionChanges: false }));
-vi.mock('../src/main/session/input.js', () => ({
-  afterGoalReleased: (entry: { afterGoal?: boolean }) => !entry.afterGoal,
+vi.mock('../src/main/session/input.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/main/session/input.js')>(),
   hasEligibleToolInput: async () => hooks.hasInput,
   finishNeedsBrowserInput: async () => false,
   listInputs: async () => hooks.delivered,
