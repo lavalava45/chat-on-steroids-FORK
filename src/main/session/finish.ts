@@ -29,10 +29,9 @@ export function sessionFinishDeadline(startedAt: number): number {
   return startedAt + 25_000;
 }
 export async function sessionFinishWaiting(sessionId: string, turnId: string | null | undefined, conversationId: string | null): Promise<boolean> {
-  const awaitSession = await getSession(sessionId);
-  return !!turnId && finishCalls.has(`${sessionId}:${turnId}`) &&
-    await sessionFinishHeld(sessionId, turnId, conversationId) &&
-    !(await listInputs()).some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, awaitSession) && ['queued', 'browser', 'tool'].includes(entry.state));
+  if (!turnId || !finishCalls.has(`${sessionId}:${turnId}`) || !await sessionFinishHeld(sessionId, turnId, conversationId)) return false;
+  const session = await getSession(sessionId);
+  return !(await listInputs()).some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, session) && ['queued', 'browser', 'tool'].includes(entry.state));
 }
 const REMAINING = 'Process any user input attached to this result.';
 
