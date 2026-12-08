@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { ToolSchema } from '@modelcontextprotocol/core';
 import { Client, ProtocolError, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport, UnauthorizedError, type Tool, type CallToolResult } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -20,8 +20,8 @@ import { logInfo, logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
 import { withRetainedResultGuidance } from './retained-results.js';
 import { BLOCKED_CHAT_REFUSAL, isChatBlocked } from '../session/blocked-chats.js';
-import { liveRequestTurn } from '../session/recorder.js';
-import { currentCall, publishedReviewImageHashes, runningToolSnapshot } from '../mcp/call-context.js';
+import { paintPilotReviewMetadata } from './paintpilot-review.js';
+import { currentCall, runningToolSnapshot } from '../mcp/call-context.js';
 
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
@@ -1282,8 +1282,6 @@ export class PluginManager {
     const { row, live, tool } = acquired;
     const admittedCall = currentCall();
     if (admittedCall?.surface === 'plugins' && admittedCall.tool === name) admittedCall.pluginId = row.id;
-    let reviewTurnId: string | null = null;
-    let reviewSessionId: string | null = null;
     try {
       // Host Stop integration is intentionally excluded from this FORK build.
       // Preserve ordinary exact-chat Block and plugin ownership at dispatch.
@@ -1302,31 +1300,10 @@ export class PluginManager {
       }
       // Supply our bounded discovery result: SDK validates output against it without
       // rediscovery or the modern header-mismatch retry path for ambiguous mutations.
-      if (tool.name.startsWith('photoshop_guard_') && conversationId && requestId) {
-        // Optional review witness, independent of the excluded Stop protocol.
-        // Missing native proof neither blocks the call nor guesses a generation.
-        const caller = currentCall()?.caller;
-        if (caller?.conversationId === conversationId && caller.requestId === requestId && caller.sessionId) {
-          reviewTurnId = liveRequestTurn(caller.sessionId, conversationId, requestId);
-          if (reviewTurnId) reviewSessionId = caller.sessionId;
-        }
-      }
       const callTimeout = row.longestCallSeconds * 1000;
-      // Preserve the caller's verified conversation for PaintPilot image reuse, independently
-      // of Host Stop. Never accept a model-authored review identity in tool arguments.
-      const reviewContext: Record<string, unknown> = tool.name.startsWith('photoshop_guard_') && conversationId
-        ? { 'paintpilot/review-context': conversationId } : {};
-      if (tool.name.startsWith('photoshop_guard_') && conversationId && reviewSessionId && reviewTurnId) {
-        const generation = createHash('sha256').update(JSON.stringify([reviewSessionId, conversationId, reviewTurnId])).digest('hex');
-        reviewContext['paintpilot/review-generation'] = generation;
-        const published = publishedReviewImageHashes(conversationId, generation);
-        if (published.length) reviewContext['paintpilot/host-published-image-sha256'] = published;
-        const call = currentCall();
-        if (call?.caller.conversationId === conversationId) call.paintpilotReviewGeneration = generation;
-      }
-      const metadata = reviewContext;
+      const metadata = paintPilotReviewMetadata(tool.name, conversationId, requestId);
       const result = await live.client.callTool({ name: tool.name, arguments: args,
-        ...(Object.keys(metadata).length ? { _meta: metadata } : {}) }, {
+        ...(metadata ? { _meta: metadata } : {}) }, {
         timeout: callTimeout, maxTotalTimeout: callTimeout, resetTimeoutOnProgress: true,
         // SDK 2.1.0 resets its sole timer on progress; maxTotalTimeout is checked
         // only on progress. An independent signal enforces the absolute deadline.
