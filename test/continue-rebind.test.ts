@@ -3,7 +3,7 @@ import { createSession, initSessionStore, rebindSession, flushSessions } from '.
 import { initDurableStore, flushDurable } from '../src/main/durable.js';
 import * as durable from '../src/main/durable.js';
 import { clearOwedContinue, noteOwedContinue, setOwedQuietForTests, resetOwedContinuesForTests } from '../src/main/owed-continue.js';
-import { fileRotationContinueAfterStop, listInputs, resetInputForTests } from '../src/main/session/input.js';
+import { claimBrowserInput, fileRotationContinueAfterStop, listInputs, pendingBrowserInputs, resetInputForTests } from '../src/main/session/input.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
 afterEach(() => { resetOwedContinuesForTests(); resetInputForTests(); });
@@ -22,6 +22,27 @@ it('files a valid after-Stop Continue in its original chat', async () => {
   try {
     const row = await fileRotationContinueAfterStop(session.id, 'turn-A', 'chat-A');
     expect(row).toMatchObject({ state: 'queued', conversationId: 'chat-A', queuedTurn: { conversationId: 'chat-A', turnId: 'turn-A' } });
+    resetInputForTests();
+    expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({
+      state: 'queued', conversationId: 'chat-A', queuedTurn: { conversationId: 'chat-A', turnId: 'turn-A' }
+    });
+  } finally { await close(); }
+});
+
+it('retires an already filed after-Stop Continue on rebind, including after restart', async () => {
+  const { session, close } = await fixture();
+  try {
+    const row = await fileRotationContinueAfterStop(session.id, 'turn-A', 'chat-A');
+    expect(row).not.toBeNull();
+    expect(await rebindSession(session.id, 'chat-A', 'chat-B')).toBe(true);
+    resetInputForTests();
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row!.id)).toBe(false);
+    expect(await claimBrowserInput(row!.id, 'page-B', 'chat-B', true)).toBeNull();
+    expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({
+      state: 'cancelled', conversationId: 'chat-A'
+    });
+    resetInputForTests();
+    expect((await listInputs()).find(entry => entry.id === row!.id)?.state).toBe('cancelled');
   } finally { await close(); }
 });
 
@@ -89,6 +110,8 @@ it('withdraws an owed Continue revoked during its durable filing, before it can 
     current = false;
     release();
     expect(await filing).toBeNull();
+    expect((await listInputs()).filter(row => row.sessionId === session.id && row.state === 'queued')).toEqual([]);
+    resetInputForTests();
     expect((await listInputs()).filter(row => row.sessionId === session.id && row.state === 'queued')).toEqual([]);
   } finally { release(); await filing; spy.mockRestore(); await close(); }
 });

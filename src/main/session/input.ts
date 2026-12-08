@@ -401,6 +401,9 @@ async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   }
   if (!entry.sessionId) return entry.transportIntent !== 'tool';
   const session = await getSession(entry.sessionId);
+  // Unlike authored messages, an after-Stop rotation belongs to the chat it stopped.
+  if (entry.purpose === 'rotation' && entry.afterStop &&
+      (!entry.conversationId || session?.conversationId !== entry.conversationId || isChatBlocked(entry.conversationId))) return false;
   // Departure suspends already accepted delivery through the final Send check.
   // A new explicit immediate message remains a user action that may open the chat. The page
   // reports a close a moment after it happens, so a message typed within that moment counts as new
@@ -753,12 +756,21 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
   // Slot admission is ordered and stateful, so inspect scheduled rows serially in the
   // same queue order as pendingBrowserInputs before calculating their eligible time.
   const releasedScheduledClaims: string[] = [];
+  const retiredRotations: string[] = [];
   const scheduledEligibility = new Map<string, boolean>();
   for (const row of ordered(current)) if (row.scheduled && row.state === 'queued')
     scheduledEligibility.set(row.id, await scheduledPickupEligible(row, current));
   const next = await Promise.all(current.map(async (storedRow): Promise<InputEntry> => {
     let row = storedRow;
     if (companionOf(current, row)) return row;
+    if (row.purpose === 'rotation' && row.afterStop && row.sessionId &&
+        (row.state === 'queued' || (row.state === 'browser' && row.requiresAuthorization === true && row.sendAuthorizedAt === undefined))) {
+      const session = await getSession(row.sessionId);
+      if (session?.conversationId && session.conversationId !== row.conversationId) {
+        retiredRotations.push(row.id);
+        return { ...row, state: 'cancelled' };
+      }
+    }
     if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined)
       row = { ...row, scheduledPickupSince: undefined };
     if (row.recovery && row.state === 'browser' && row.sendAuthorizedAt !== undefined &&
@@ -899,6 +911,7 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     await commit(next, { notify });
     // After the write: a failed save leaves the claim where it was, and the log must not say it was released.
     for (const id of releasedScheduledClaims) logInfo(`input ${id}: scheduled claim released: its browser never authorized Send before the timeout; it queues again`);
+    for (const id of retiredRotations) logInfo(`input ${id}: after-Stop Continue retired: its session moved to another conversation`);
     for (const [index, row] of next.entries()) if (row.pickupFailedAt !== undefined && current[index]?.pickupFailedAt === undefined) {
       const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
       let context = '';
@@ -1074,6 +1087,12 @@ async function target(entry: InputEntry): Promise<string | null> {
   if (entry.opening && session?.origin?.kind === 'desktop' && !session.conversationId) return null;
   if (!session?.conversationId) throw new Error('This recording has no ChatGPT conversation');
   if (isChatBlocked(session.conversationId)) throw new Error('Unblock this conversation before sending');
+  // An after-Stop Continue must never be retargeted to a successor conversation.
+  // The eligibility gate separately requires the original chat still to own the session.
+  if (entry.purpose === 'rotation' && entry.afterStop) {
+    if (entry.conversationId && isChatBlocked(entry.conversationId)) throw new Error('Unblock this conversation before sending');
+    return entry.conversationId;
+  }
   return session.conversationId;
 }
 /**
@@ -1200,13 +1219,22 @@ export function fileRotationContinueAfterStop(sessionId: string, turnId: string,
     const current = await load();
     return withSessionMutationFence(sessionId, async session => {
       if (current.some(row => row.sessionId === sessionId && !terminal(row) && competesForDelivery(row, session))) return null;
-      if (session.conversationId !== expectedConversationId || session.activeTurnId || isChatBlocked(expectedConversationId) || !stillOwed()) return null;
+      const refusal = session.conversationId !== expectedConversationId ? 'conversation changed'
+        : session.activeTurnId ? 'a turn is running' : isChatBlocked(expectedConversationId) ? 'chat blocked'
+        : !stillOwed() ? 'obligation withdrawn' : null;
+      if (refusal) {
+        logInfo(`turn rotation: after-Stop Continue not filed: ${refusal}`);
+        return null;
+      }
       const now = Date.now();
       const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
         authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
         queuedTurn: { conversationId: expectedConversationId, turnId }, state: 'queued', owner: null, createdAt: now,
         conversationId: expectedConversationId };
-      if (!await commit(append(current, entry), { stillCurrent: () => stillOwed() && !isChatBlocked(expectedConversationId) })) return null;
+      if (!await commit(append(current, entry), { stillCurrent: () => stillOwed() && !isChatBlocked(expectedConversationId) })) {
+        logInfo('turn rotation: after-Stop Continue withdrawn during outbox save: obligation or permission changed');
+        return null;
+      }
       // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
       // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
       noteAutomaticReply(expectedConversationId, entry.text);
@@ -2801,9 +2829,9 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
         ? { ...entry, state: 'failed', error: (error as Error).message.slice(0, 200) } : row));
       throw error;
     }
-    // Preparation may await project and prompt reads. Recheck scheduled custody
-    // immediately before the durable browser claim so a newly active turn holds it.
-    if (entry.scheduled && !(await browserInputAllowed(entry))) return null;
+    // Preparation may await project and prompt reads. Recheck scheduled and
+    // after-Stop rotation custody immediately before the durable browser claim.
+    if ((entry.scheduled || (entry.purpose === 'rotation' && entry.afterStop)) && !(await browserInputAllowed(entry))) return null;
     await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
       state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization, completedTurnId: claimed.completedTurnId } : row),
       entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');

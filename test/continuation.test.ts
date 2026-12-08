@@ -1417,6 +1417,26 @@ describe('the swarm handover', () => {
 });
 
 describe('restart lifetime recovery', () => {
+  it.each([undefined, 'damaged'])('restores a dispatched legacy ticket without a usable askedAt (%s)', async askedAt => {
+    vi.useFakeTimers();
+    const summary = await createSession({ title: 'legacy automatic handover', conversationId: CHAT_A });
+    const opened = await openContinuationNow(summary.id, CHAT_A, true);
+    expect((await beginContinuationSourceSendNow(opened.token))?.allowed).toBe(true);
+    expect(await dispatchContinuationSourceSendNow(opened.token)).toBe(true);
+    const saved = snapshotContinuations();
+    const record = saved.entries.find(entry => entry.token === opened.token)!;
+    record.askedAt = askedAt as unknown as number | undefined;
+    vi.setSystemTime(Date.now() + 1_000);
+    const restoredAt = Date.now();
+    resetContinuationsForTests();
+    await restoreContinuations(saved);
+    expect(continuationByToken(opened.token)).toMatchObject({
+      state: 'awaiting-summary', askedAt: restoredAt,
+      sourceSend: { state: 'dispatched-unresolved' }
+    });
+    expect(await dispatchContinuationSourceSendNow(opened.token)).toBe(false);
+  });
+
   it('retains the original automatic deadline after a released Send and repeated restart', async () => {
     vi.useFakeTimers();
     const session = await createSession({ title: 'released automatic Send', conversationId: CHAT_A });

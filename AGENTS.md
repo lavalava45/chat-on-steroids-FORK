@@ -1979,6 +1979,8 @@ ended as `UNCONFIRMED_SEND` with no receipt (#2391), no images or attachments, n
 claimed message itself). The page re-reads it after model selection, where ChatGPT may restore it. The page compares with whitespace removed, also
 Markdown-unescaped, and replaces that text as a whole; edited or unlisted text stays the person's
 draft (#1922: a rotation continue left in the box refused every later message).
+An unsent after-Stop rotation Continue retains its original conversation identity. A session rebind retires its queued or not-yet-authorized browser claim; recheck that identity before claiming, and never retarget it to the replacement conversation.
+
 If a fresh-turn rotation cannot confirm its native Send receipt, it may withdraw only its exact
 untouched text in the same chat, even after one React composer remount. A trusted edit in a
 replacement form, changed text, attachment, navigation or ambiguous Send preserves the draft;
