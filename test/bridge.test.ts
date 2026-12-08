@@ -5538,8 +5538,18 @@ describe('automatic compaction', () => {
         await request('GET', `/status?repaired=${handout!.token}&repairAction=reloaded`);
       }
 
-      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
-      expect(await takeRepair()).toBeNull();
+      // Automatic writing tickets now retry hourly (#2184). The quick budget
+      // is exhausted, but the ticket remains eligible for that slower recovery.
+      for (let sweep = 0; sweep < 6; sweep += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(await takeRepair()).toBeNull();
+      }
+      let hourly: Awaited<ReturnType<typeof takeRepair>> = null;
+      for (let sweep = 0; sweep < 14 && !hourly; sweep += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        hourly = await takeRepair();
+      }
+      expect(hourly).toMatchObject({ conversationId, reason: 'compaction' });
       expect(continuationByToken(token)).toMatchObject({ automatic: true, state: 'awaiting-summary' });
     } finally {
       vi.useRealTimers();
@@ -11635,6 +11645,37 @@ describe('a worker whose chat starts after the app gave up on it', () => {
       expect(swarmState().agents.filter(agent => agent.conversationId === LATE_CHAT)).toEqual([]);
       expect(primeReports().at(-1)).toMatch(/^\[worker-1 started late, outside the run\] .*tool calls are refused/);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('fences the exact late start of a cancelled worker without rejoining its run', async () => {
+    const { clearAgent, onRetiredWorkersPersistNow } = await import('../src/main/agents.js');
+    const { cancelWorkerCommands } = await import('../src/main/bridge.js');
+    onRetiredWorkersPersistNow(snapshot => writeDurableNow('retired-workers', snapshot));
+    try {
+      await pair();
+      spawn({ workers: [{ task: 'cancelled review' }], caller: { conversationId: PRIME_CHAT } });
+      const runId = currentRunId()!;
+      const bootstrap = await redeem();
+      const cleared = clearAgent('worker-1', runId);
+      expect(cleared.cleared).toBe('worker');
+      // The broker has retired the worker even before the IPC cancellation removes the command.
+      expect((await request('POST', '/commands/step', { body: {
+        id: bootstrap.id, client: 'tab-1', step: 'sending'
+      } })).body.ok).toBe(false);
+      expect(cancelWorkerCommands(cleared.reason, 'worker-1', runId)).toBe(1);
+      expect((await ack(bootstrap.id, LATE_CHAT, 'foreign-tab')).status).toBe(404);
+      expect(retiredWorkerForConversation(LATE_CHAT)).toBeNull();
+      const late = await ack(bootstrap.id, LATE_CHAT);
+      expect(late.status).toBe(200);
+      expect(late.body).toMatchObject({ final: true, committed: false, conversationId: LATE_CHAT });
+      expect(retiredWorkerForConversation(LATE_CHAT)).toMatchObject({ id: 'worker-1' });
+      expect(await readDurable<{ workers: Array<{ conversationId: string }> }>('retired-workers')).toMatchObject({
+        workers: expect.arrayContaining([expect.objectContaining({ conversationId: LATE_CHAT })])
+      });
+      expect(swarmState().agents.some(agent => agent.conversationId === LATE_CHAT)).toBe(false);
+      expect((await ack(bootstrap.id, LATE_CHAT)).body).toEqual(late.body);
+      expect((await ack(bootstrap.id, 'abababab-6666-4444-3333-222222222222')).status).toBe(409);
+    } finally { onRetiredWorkersPersistNow(null); }
   });
 
   it('takes no late ACK from a page other than the one that claimed it', async () => {

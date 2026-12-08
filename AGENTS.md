@@ -4673,7 +4673,7 @@ The page reports how far it got with `/commands/step` (`{ id, client, step }`), 
 answering, a non-empty editor, or no usable editor yet; re-reported when the reason changes;
 older pages send `revival-waiting`), then
 `composer`, `model`, `composer-after-model`, `inserting`, `sending` from the redeeming page.
-Reports are fire-and-forget and advisory: they change no lease or outcome, a report from a page
+Reports other than a fresh worker's final `sending` step are advisory: a report from a page
 that does not own the command is ignored, and they never carry text, titles or addresses. Two
 change a worker's deadline. A later stage than the last reported one gives the ordinary
 `COMMAND_DEADLINE_MS` from that report, capped at `WORKER_BOOTSTRAP_LIMIT_MS`
@@ -4681,6 +4681,12 @@ change a worker's deadline. A later stage than the last reported one gives the o
 `sending` gives its receipt `WORKER_SENDING_GRACE_MS` from that report, which is not capped at that
 limit, because a page that pressed Send may already have delivered the task (#1086). The reply to a
 report that moved the deadline carries `expiresAt`, which the page keeps if later than its own (#2270).
+Before clicking Send for a fresh worker, the page must await a positive `sending` reply for
+the exact owned command and still-invited worker, then recheck its editor and route. A cancelled
+claimed bootstrap may have already reached ChatGPT; retain its bounded late-receipt identity.
+An exact late ACK of a cancelled launch retires that new chat durably, never rejoins the worker
+or grants report authority. Timeout-only late adoption is unchanged. Missing receipts and
+restart beyond the existing in-memory late-receipt window remain unproven.
 Expiry names the last one, or whether the browser or the OS opened the chat and no
 page picked it up, so "did not report back in time" says where a start stopped (#882 worker-11).
 ChatGPT announcements over a page (2026-10-30: "Premium seats just got better" over a fresh chat

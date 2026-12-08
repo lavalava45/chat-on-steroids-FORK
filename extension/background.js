@@ -5637,7 +5637,7 @@ const HANDLERS = {
     const result = await call('/commands/step', { method: 'POST', body: JSON.stringify(body) });
     // A worker's later stage can move its deadline; the page needs the new one (older apps send none).
     const expiresAt = result.data?.expiresAt;
-    return { ok: result.ok === true, ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };
+    return { ok: result.ok === true && result.data?.ok === true, ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };
   },
   /** The marked page asking for the one command it was opened for. */
   async redeem(message) {

@@ -271,6 +271,7 @@ async function harness(
   reply.set('closed', () => ({ ok: true }));
   reply.set('defer_revival', () => ({ ok: true, deferred: true }));
   reply.set('forget_revival', () => ({ ok: true }));
+  reply.set('command_step', () => ({ ok: true }));
   for (const [type, answer] of Object.entries(replies)) reply.set(type, answer);
   before(window.document, dom);
 
@@ -19773,6 +19774,21 @@ describe('the fresh chat the app opened', () => {
       expect(seen.picks).toBe(1);
       expect(seen.steps).not.toContain('sending');
     });
+  });
+
+  it('does not send a fresh worker task when its sending step is refused', async () => {
+    let clicks = 0;
+    live = await harness('https://chatgpt.com/?clf=cmd-cancelled-worker', {
+      redeem: () => ({ ok: true, command: { id: 'cmd-cancelled-worker', type: 'worker', text: 'Cancelled task', agent: 'worker-1' } }),
+      command_step: message => ({ ok: message.step !== 'sending' }),
+      ack: () => ({ ok: true })
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => { clicks++; });
+    });
+    await vi.waitFor(() => expect(live!.sent.some(message => message.type === 'command_step' && message.step === 'sending')).toBe(true));
+    await settle(300);
+    expect(clicks).toBe(0);
+    expect(live.sent.some(message => message.type === 'ack' && message.status === 'sent')).toBe(false);
   });
 
   // #1086 (2.1.41, VM at 255 MB free): three worker pages pressed Send 38–48 s into their 90 s, saw

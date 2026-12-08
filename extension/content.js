@@ -1320,7 +1320,6 @@
   /** Set while a specific goal is being saved or its opening message written. */
   let objectiveBusy = false;
   let objectiveStopTask = null;
-  let objectiveSaveOwner = null;
   /** The last specific-goal failure, in the app's words, until the next attempt replaces it. */
   let objectiveError = '';
   /**
@@ -2130,7 +2129,6 @@
     pendingObjectiveSend = null;
     objectiveBusy = false;
     objectiveStopTask = null;
-    objectiveSaveOwner = null;
     objectiveError = '';
     removeStagePanel();
     generating = false;
@@ -9378,8 +9376,6 @@
     const saveEpoch = epoch;
     const which = mode === 'loop' ? 'loop' : 'goal';
     const goal = String(text || '').trim();
-    const owner = {};
-    objectiveSaveOwner = owner;
     objectiveBusy = true;
     objectiveStopTask = null;
     objectiveError = '';
@@ -9405,8 +9401,7 @@
         await openWithObjective(goal, which);
         return;
       }
-      const current = () => alive && objectiveSaveOwner === owner && epoch === saveEpoch &&
-        conversationId === where.id && CLF_DOM.conversationId() === where.id;
+      const current = () => alive && epoch === saveEpoch && conversationId === where.id && CLF_DOM.conversationId() === where.id;
       const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which }, current);
       if (!current()) return;
       if (!reply || reply.ok !== true) {
@@ -9463,14 +9458,11 @@
         }
       }
     } finally {
-      if (objectiveSaveOwner === owner) {
-        objectiveSaveOwner = null;
+      if (alive && epoch === saveEpoch) {
         objectiveBusy = false;
-        if (alive && epoch === saveEpoch) {
-          renderMenu();
-          renderControl();
-          injectStage();
-        }
+        renderMenu();
+        renderControl();
+        injectStage();
       }
     }
   }
@@ -13219,8 +13211,8 @@
         ...(typeof detail === 'string' && detail ? { detail } : {})
       });
     };
-    // Where this page is, so a command that runs out of time can say where it stopped. Never
-    // awaited: a report must not slow or block the bootstrap, and older apps ignore it.
+    // Where this page is, so a command that runs out of time can say where it stopped.
+    // Progress is advisory except for the worker's final pre-Send authorization.
     let modelDiagnostic = null, modelAttempt = 0;
     let lastStepReply = Promise.resolve();
     const step = (name, modelSelection) => { lastStepReply = ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: name,
@@ -13228,7 +13220,8 @@
       // The app moves a worker's deadline when it reports a later stage. Take only a later one, so a
       // delayed older reply can never shorten what a newer one granted.
       if (reply && Number.isFinite(reply.expiresAt) && (commandExpiresAt === null || reply.expiresAt > commandExpiresAt)) commandExpiresAt = reply.expiresAt;
-    }).catch(() => undefined); };
+      return reply;
+    }).catch(() => undefined); return lastStepReply; };
     // What this command is for, as the app states it. A revival names the conversation and
     // will not be typed anywhere else; the two chat-opening commands name none, and their
     // precondition is the opposite one — that this page still has no conversation at all.
@@ -13594,8 +13587,12 @@
     rememberUserSend();
     // The bootstrap's own receipt, which allows for the composer's Markdown escaping — see
     // matchesSubmittedBootstrap. Every other caller keeps the exact comparison.
-    const authorizeBootstrapSend = () => {
-      if (attempt && boot.type === 'worker') attempt.phase = 'dispatching';
+    const authorizeBootstrapSend = async current => {
+      if (boot.type === 'worker') {
+        const authorized = await step('sending');
+        if (authorized?.ok !== true || !current()) return false;
+        if (attempt) attempt.phase = 'dispatching';
+      }
       return true;
     };
     // Why Send ended without acceptance (#882): one short code from CLF_DOM.send, so a failed worker
@@ -13622,7 +13619,7 @@
       acceptedBootstrap ||= { conversationId: route, epoch, messageId: message.id };
       return true;
     };
-    step('sending');
+    if (boot.type !== 'worker') step('sending');
     if (!(await sendSubmittedText(bootstrapReadyToSend, false, authorizeBootstrapSend,
                                   boot.type === 'resume' ? acceptResumeReceipt : null,
                                   matchesSubmittedBootstrap, boot.type === 'resume' ? 30_000 : null,

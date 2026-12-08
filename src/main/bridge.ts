@@ -225,6 +225,7 @@ import { ownCoreHint,
   noteAgentContextTokens,
   reactivateSilentCeilingRunForTerminal,
   persistCriticalSwarmNow,
+  persistAgentAuthorityNow,
   stageWorkerConversationFinish,
   workerConversationGone,
   workerRevivalDeliveredSince,
@@ -6509,6 +6510,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // A wake reports its wait before it redeems, so it has no owner yet; every later step needs one.
     const allowed = step && REVIVAL_WAIT_STEPS.has(step) ? command?.owner === null : command?.owner != null && command.owner === body['client'];
     if ((!step && !diagnosticOnly) || !command || !allowed) return json(res, 200, { ok: false }, origin);
+    const spec = command.spec;
+    if (step === 'sending' && spec.type === 'worker' &&
+        !pendingWorkerSpawns().some(worker => worker.id === spec.agent && worker.runId === spec.runId)) {
+      return json(res, 200, { ok: false }, origin);
+    }
     if (diagnosticOnly && (!command.progress?.step || REVIVAL_WAIT_STEPS.has(command.progress.step))) return json(res, 200, { ok: false }, origin);
     // Telemetry returns before execution progress can renew any deadline.
     if (diagnosticOnly) return json(res, 200, { ok: observeModelSelection(command, body.modelSelection) }, origin);
@@ -13665,12 +13671,12 @@ type AckStatus = 'sent' | 'failed';
  * receipt counts. In memory and bounded: after a restart a late receipt is refused as before.
  */
 type WorkerCommandSpec = Extract<CommandSpec, { type: 'worker' }>;
-interface LateStartCandidate { client: string; spec: WorkerCommandSpec; droppedAt: number; settling: Promise<[number, Record<string, unknown>]> | null }
+interface LateStartCandidate { client: string; spec: WorkerCommandSpec; droppedAt: number; settling: Promise<[number, Record<string, unknown>]> | null; cancelled: boolean; conversation?: string; cancelledResult?: ReturnType<typeof adoptLateWorker> }
 const lateStarts = new Map<string, LateStartCandidate>();
 const MAX_LATE_STARTS = 32;
 
-function noteLateStartCandidate(id: string, client: string, spec: WorkerCommandSpec): void {
-  lateStarts.set(id, { client, spec, droppedAt: Date.now(), settling: null });
+function noteLateStartCandidate(id: string, client: string, spec: WorkerCommandSpec, cancelled = false): void {
+  lateStarts.set(id, { client, spec, droppedAt: Date.now(), settling: null, cancelled });
   while (lateStarts.size > MAX_LATE_STARTS) lateStarts.delete(lateStarts.keys().next().value!);
 }
 
@@ -13682,8 +13688,12 @@ function lateStartFor(id: string): LateStartCandidate | null {
 
 /** One final answer per late receipt, durable before it is given, shared by a concurrent retry. */
 function settleLateStart(id: string, late: LateStartCandidate, conversation: string): Promise<[number, Record<string, unknown>]> {
+  if (late.conversation && late.conversation !== conversation) return Promise.resolve([409, { error: 'late_start_conversation_changed' }]);
+  late.conversation = conversation;
   late.settling ??= (async (): Promise<[number, Record<string, unknown>]> => {
-    const result = adoptLateWorker(late.spec.agent, conversation, late.spec.runId);
+    const result = late.cancelled
+      ? (late.cancelledResult ??= adoptLateWorker(late.spec.agent, conversation, late.spec.runId, true))
+      : adoptLateWorker(late.spec.agent, conversation, late.spec.runId);
     const adopted = result.outcome === 'adopted';
     if (adopted) {
       const opened = await specOrigin(late.spec);
@@ -13700,6 +13710,7 @@ function settleLateStart(id: string, late: LateStartCandidate, conversation: str
       completedAt: Date.now()
     };
     try {
+      if (late.cancelled && !(await persistAgentAuthorityNow())) throw new Error('worker retirement is not durable');
       await writeDurableNow(COMMANDS_STATE, commandSnapshot({ addReceipt: receipt }));
     } catch (err) {
       late.settling = null;
@@ -13761,6 +13772,13 @@ export function cancelWorkerCommands(reason: string, agent?: string, runId?: str
       (runId === undefined || command.spec.runId === runId)
   );
   if (doomed.length === 0) return 0;
+  // A claimed page may already have clicked Send. Recognize its late receipt without
+  // restoring an invitation that the user or its owner explicitly cancelled.
+  for (const command of doomed) {
+    if (command.spec.type === 'worker' && command.owner !== null && command.claimedAt !== null) {
+      noteLateStartCandidate(command.id, command.owner, command.spec, true);
+    }
+  }
   const dead = new Set(doomed.map((command) => command.id));
   commands = commands.filter((command) => !dead.has(command.id));
   const what = agent === undefined ? 'worker chat(s)' : `worker chat(s) for ${agent}`;

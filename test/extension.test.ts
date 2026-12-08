@@ -2919,6 +2919,23 @@ describe('active agent tab discard protection', () => {
       .toEqual({ ok: true, expiresAt: 1_900_000_000_000 });
   });
 
+  it('does not turn an HTTP 200 refusal into worker Send authorization', async () => {
+    const worker = loadWorker({
+      local: new FakeStorageArea(paired),
+      session: new FakeStorageArea(),
+      fetch: vi.fn(async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/commands/step') return response(200, { ok: false });
+        return response(200, { ok: true, repairs: [] });
+      })
+    });
+    await worker.createTab({ id: 41, url: 'https://chatgpt.com/?clf=cmd-steps' });
+    await worker.registerTab(41);
+    expect(await worker.send({ type: 'command_step', id: 'cmd-steps', client: 'doc-1', step: 'sending' }, 41))
+      .toEqual({ ok: false });
+  });
+
   it('forwards no deadline when the app sends none or an invalid one', async () => {
     for (const expiresAt of [undefined, 'soon', null, -5]) {
       const worker = loadWorker({
