@@ -8,7 +8,7 @@ import { isChatBlocked } from './blocked-chats.js';
 // over HTTP for `/goal/draft`, and the two must not be able to disagree about it.
 import { waitingForSubAgents } from '../agents.js';
 import { draftFastFollowup, conversationMessages, automaticFinishEnabled, goalDrivingMode, goalObjectiveFor, goalProgressFor, onGoalChange, goalCompletionRevisionFor, goalCompletionCurrent } from '../goal.js';
-import { hasEligibleToolInput, finishNeedsBrowserInput, onInputChange, listInputs, enqueueInput, afterGoalReleased } from './input.js';
+import { hasEligibleToolInput, finishNeedsBrowserInput, onInputChange, listInputs, enqueueInput, competesForDelivery as dueUserInstruction } from './input.js';
 
 import { logInfo, logWarn } from '../logger.js';
 import { checkAutomaticSend } from '../send-check.js';
@@ -24,8 +24,6 @@ export function getSessionFinishDraft(sessionId: string, turnId: string | null |
   return draft ? { ...draft } : null;
 }
 const finishCalls = new Map<string, number>();
-/** Pending after-Goal messages must not preempt the Goal decision that releases them. */
-const dueUserInstruction: typeof afterGoalReleased = (entry, session) => entry.state !== 'queued' || afterGoalReleased(entry, session);
 const releaseListeners = new Set<() => void>();
 export function sessionFinishDeadline(startedAt: number): number {
   return startedAt + 25_000;

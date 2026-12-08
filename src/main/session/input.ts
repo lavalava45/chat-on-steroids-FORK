@@ -370,7 +370,7 @@ export function afterGoalReleased(entry: InputEntry, session: SessionSummary | n
 
 /** A conditional task is not yet competing for delivery. A claim that already
  * crossed into browser/tool custody is never skipped, even if Goal changes. */
-function competesForDelivery(entry: InputEntry, session: SessionSummary | null): boolean {
+export function competesForDelivery(entry: InputEntry, session: SessionSummary | null): boolean {
   return entry.state !== 'queued' || afterGoalReleased(entry, session);
 }
 
