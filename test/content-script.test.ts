@@ -941,6 +941,71 @@ describe('native ChatGPT Queue composer', () => {
     expect(box.textContent).toBe('');
   });
 
+  it.each(['shell selection still present', 'shell selection collapsed before Ask'])(
+    'queues the quotation from the current ChatGPT assistant response (%s)', async scenario => {
+      live = await harness(`https://chatgpt.com/c/${chat}`, {
+        queue_input: message => ({ ok: true, data: { ok: true, id: message.id, state: 'queued' } })
+      });
+      await settle();
+      // Native shell attributes observed on the signed-in ChatGPT page, 2026-12-10.
+      const reply = live.document.createElement('div');
+      reply.setAttribute('data-turn-key', 'shell-turn');
+      reply.innerHTML = '<div data-content-search-unit-key="shell-turn:2:assistant" data-chatgpt-assistant-response><div data-response-body="answer"><div data-chatgpt-selection-message-id="answer"><div data-markdown-text-style="assistant-message" data-selected-text-overlay-target="target"><p>Preserve this exact passage.</p></div></div></div></div>';
+      live.document.querySelector('main')!.append(reply);
+      const selection = live.window.getSelection()!;
+      const range = live.document.createRange();
+      range.selectNodeContents(reply.querySelector('p')!);
+      selection.removeAllRanges(); selection.addRange(range);
+      live.document.dispatchEvent(new live.window.Event('selectionchange'));
+      if (scenario.includes('collapsed')) {
+        selection.removeAllRanges();
+        live.document.dispatchEvent(new live.window.Event('selectionchange'));
+      }
+      const ask = live.document.createElement('button');
+      ask.type = 'button'; ask.textContent = 'Ask ChatGPT';
+      live.document.body.append(ask); ask.click(); ask.remove();
+      selection.removeAllRanges();
+      const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+      box.textContent = 'Please explain.';
+      live.hook.injectControl();
+      live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+      await settle(150);
+      expect(live.sent.filter(message => message.type === 'queue_input')).toEqual([
+        expect.objectContaining({ text: '> Preserve this exact passage.\n\nPlease explain.', conversationId: chat })
+      ]);
+      expect(box.textContent).toBe('');
+    });
+
+  it('does not substitute a previous assistant selection for an unproven new quotation', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      queue_input: message => ({ ok: true, data: { ok: true, id: message.id, state: 'queued' } })
+    });
+    await settle();
+    const turn = live.document.createElement('div');
+    turn.setAttribute('data-turn-key', 'shared-turn');
+    turn.innerHTML = '<div data-message-author-role="assistant"><p>Old selection.</p></div><div data-content-search-unit-key="shared-turn:1:user"><div data-user-message-bubble><p>Other text.</p></div></div>';
+    live.document.querySelector('main')!.append(turn);
+    const selection = live.window.getSelection()!;
+    const select = (node: Element) => {
+      const range = live!.document.createRange();
+      range.selectNodeContents(node);
+      selection.removeAllRanges(); selection.addRange(range);
+      live!.document.dispatchEvent(new live!.window.Event('selectionchange'));
+    };
+    select(turn.querySelector('[data-message-author-role="assistant"] p')!);
+    select(turn.querySelector('[data-user-message-bubble] p')!);
+    const ask = live.document.createElement('button');
+    ask.type = 'button'; ask.textContent = 'Ask ChatGPT';
+    live.document.body.append(ask); ask.click(); ask.remove(); selection.removeAllRanges();
+    const box = live.document.querySelector<HTMLElement>('#prompt-textarea')!;
+    box.textContent = 'Please clarify.';
+    live.hook.injectControl();
+    live.document.querySelector<HTMLButtonElement>('.clf-queue-button')!.click();
+    await settle(100);
+    expect(live.sent.some(message => message.type === 'queue_input')).toBe(false);
+    expect(box.textContent).toBe('Please clarify.');
+  });
+
   it.each(['app-reference', 'reference-controls', 'hidden-quote-control'])('queues an ordinary draft despite unrelated composer chrome (%s)', async kind => {
     live = await harness(`https://chatgpt.com/c/${chat}`, {
       queue_input: message => ({ ok: true, data: { ok: true, state: 'queued', id: message.id } })

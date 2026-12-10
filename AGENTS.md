@@ -1962,6 +1962,12 @@ plain names. ChatGPT records a connector's calls under the exact name typed (cal
 and renderer. A native upload converted from `auto` to `after-turn` retains `requestedMode=auto`:
 show its pending delivery and Cancel control, never a task editor that main would reject.
 
+Web Queue preserves native Ask ChatGPT quotations as text with the follow-up. In the shell,
+both selection endpoints must belong to the same native assistant response slot and
+assistant-markdown body; legacy assistant message boundaries remain supported. The
+selection evidence belongs to the current conversation visit. An unproven new selection
+cannot reuse an earlier excerpt, and an unreadable quote leaves the draft unqueued.
+
 Browser delivery elects one exact tab/document/epoch and checks the right existing conversation
 or fresh-chat ownership. New-chat reuse requires a visible composer before election and after
 native preparation; unavailable surfaces are skipped so the first send can open one clean chat.

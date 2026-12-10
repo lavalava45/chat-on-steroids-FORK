@@ -8531,19 +8531,30 @@
     if (!text || text.length > 16000) return null;
     const element = node => node?.nodeType === 1 ? node : node?.parentElement;
     const anchor = element(selection.anchorNode), focus = element(selection.focusNode);
-    const sourceSelector = '[data-message-author-role="assistant"], [data-testid^="conversation-turn-"], [data-turn-key]';
+    // The native shell has no legacy .markdown wrapper. Its assistant response
+    // slot and assistant-markdown marker delimit the selected public message.
+    const shellAssistant = '[data-content-search-unit-key$=":assistant"][data-chatgpt-assistant-response]';
+    const sourceSelector = '[data-message-author-role="assistant"], ' + shellAssistant +
+      ', [data-testid^="conversation-turn-"], [data-turn-key]';
+    const userSelector = '[data-message-author-role="user"], [data-content-search-unit-key$=":user"], [data-user-message-bubble]';
     const source = anchor?.closest(sourceSelector);
     if (!source || source !== focus?.closest(sourceSelector) ||
         source.closest('form') || source.closest('[data-clf-composer]') ||
-        source.getAttribute('data-message-author-role') === 'user' ||
+        anchor?.closest(userSelector) || focus?.closest(userSelector) ||
         (!source.matches('[data-message-author-role="assistant"]') &&
-          (!anchor?.closest('.markdown') || !focus?.closest('.markdown')))) return null;
+          (source.matches(shellAssistant)
+            ? !anchor?.closest('[data-markdown-text-style="assistant-message"]') ||
+              anchor.closest('[data-markdown-text-style="assistant-message"]') !== focus?.closest('[data-markdown-text-style="assistant-message"]')
+            : !anchor?.closest('.markdown') || !focus?.closest('.markdown')))) return null;
     const chat = managedQueueChat();
-    return chat ? { chat, text, time: Date.now() } : null;
+    return chat ? { chat, epoch, text, time: Date.now() } : null;
   }
   listen(document, 'selectionchange', () => {
     const selected = selectedAssistantExcerpt();
-    if (selected) recentAssistantSelection = selected;
+    // A collapsed selection can be the provider's Ask button taking focus.
+    // A different, noncollapsed selection must retire the old evidence.
+    if (selected || document.getSelection()?.isCollapsed === false)
+      recentAssistantSelection = selected;
   }, true);
   listen(document, 'click', event => {
     if (!event.isTrusted && !TEST_MODE) return;
@@ -8551,12 +8562,18 @@
     if (!node || node.closest('[data-clf-composer]')) return;
     const label = String(node.getAttribute('aria-label') || node.textContent || '').replace(/\s+/g, ' ').trim();
     if (/^(?:Ask ChatGPT|Спросить ChatGPT)(?:\b|$)/i.test(label)) {
-      const selection = selectedAssistantExcerpt() || recentAssistantSelection;
+      const selection = selectedAssistantExcerpt() ||
+        (document.getSelection()?.isCollapsed !== false ? recentAssistantSelection : null);
+      recentAssistantSelection = null;
       if (selection && selection.chat === managedQueueChat() &&
+          selection.epoch === epoch &&
           Date.now() - selection.time < QUOTE_SELECTION_MAX_AGE_MS) {
         askChatGptQuote = { ...selection, time: Date.now() };
         unreadableAskQuoteChat = '';
-      } else unreadableAskQuoteChat = managedQueueChat();
+      } else {
+        askChatGptQuote = null;
+        unreadableAskQuoteChat = managedQueueChat();
+      }
     } else if (/^(?:remove|dismiss|clear|отменить|убрать|удалить).*(?:quote|quotation|selection|citation|цитат|выделен)/i.test(label)) {
       askChatGptQuote = null;
       unreadableAskQuoteChat = '';
@@ -8594,7 +8611,7 @@
     const authored = (CLF_DOM.composer()?.textContent || '').trim();
     const chat = managedQueueChat();
     const native = composerNativeQuote();
-    const captured = askChatGptQuote?.chat === chat ? askChatGptQuote.text : '';
+    const captured = askChatGptQuote?.chat === chat && askChatGptQuote.epoch === epoch ? askChatGptQuote.text : '';
     // If the provider renders a quote that we cannot identify unambiguously,
     // refuse to queue rather than secretly omitting its context.
     const quote = captured || native.text;
