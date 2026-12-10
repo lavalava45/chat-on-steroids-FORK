@@ -958,7 +958,7 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
-type InputCommitOptions = { notify?: boolean; stillCurrent?: () => boolean };
+type InputCommitOptions = { notify?: boolean; stillCurrent?: () => boolean | Promise<boolean>; onStale?: () => InputEntry[] };
 /** The native ChatGPT Queue button promises After turn, not the desktop's
  * optional Astra Session-finish transport. It also may be clicked just after
  * a turn settles, before the user notices that the answer has finished. */
@@ -967,13 +967,18 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
     ? { ...row, text: '[Temporary planner]', deliveryText: undefined, response: undefined } : row);
+  let accepted = true;
   try {
     await writeDurableNow(STATE, durableRows(next));
-    // A withdrawn rotation may have crossed the disk boundary while its owner
-    // revoked it. Restore the old ledger before publishing any claimable row.
-    if (options.stillCurrent && !options.stillCurrent()) {
-      await writeDurableNow(STATE, durableRows(entries ?? []));
-      return false;
+    // A write can outlast its authority. Resolve the stale attempt durably
+    // before exposing the resulting ledger to another caller.
+    const validity = options.stillCurrent?.() ?? true;
+    if (!(typeof validity === 'boolean' ? validity : await validity)) {
+      const fallback = options.onStale?.();
+      await writeDurableNow(STATE, durableRows(fallback ?? entries ?? []));
+      if (!fallback) return false;
+      next = fallback;
+      accepted = false;
     }
   }
   catch (error) {
@@ -988,7 +993,7 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
   if (options.notify !== false) {
     try { deliveryHooks?.changed(); } catch { /* a detached renderer does not undo a durable commit */ }
   }
-  return true;
+  return accepted;
 }
 /** Reserve the attempt durably before crossing into Goal's control ledger. The failed
  * row is the crash tombstone: an ambiguous settings write is never replayed after a
@@ -1809,7 +1814,21 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       const session = row.sessionId ? await getSession(row.sessionId) : null;
       if (!companion || !session || !queuedAfterTurn({ ...companion, state: 'queued' }, session)) return false;
     }
-    await commit(current.map(entry => sameDelivery(row, entry) ? { ...entry, sendAuthorizedAt: Date.now() } : entry));
+    const sessionId = row.sessionId;
+    const followsSession = (manualInput(row) || row.scheduled) && !row.opening && !row.branch &&
+      !row.edit && !row.directTurn && !row.silenceBoundary && !row.recovery;
+    const authorized = await commit(current.map(entry => sameDelivery(row, entry)
+      ? { ...entry, sendAuthorizedAt: Date.now() } : entry), sessionId && row.purpose !== 'decision' ? {
+      stillCurrent: async () => (await getSession(sessionId))?.conversationId === conversationId,
+      // No authorization was returned to the old page. Release the root and
+      // any companion together, keeping the authored rows and queue positions.
+      ...(followsSession ? { onStale: () => current.map(entry => sameDelivery(row, entry)
+        ? { ...entry, state: 'queued', owner: null, offeredAt: undefined, requiresAuthorization: undefined,
+          completedTurnId: undefined, deliveryText: undefined, companionInputId: undefined,
+          scheduledPickupSince: undefined, error: undefined }
+        : entry) } : {})
+    } : {});
+    if (!authorized) return false;
     // Recorder work is serialized independently and can arrive during the durable
     // claim write. Keep the spent claim, but never publish stale Send permission.
     if (row.recovery && !await recoveryCurrent(row)) return false;
