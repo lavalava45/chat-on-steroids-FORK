@@ -2583,7 +2583,18 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   // the page reports only on its next load. That end belongs to the turn before the request, so a
   // bare `turn_end` of a turn with no start and no answer in this interval is not a second answer.
   // On 2026-10-12 such an end, recorded with the handoff, kept a finished brief from being captured.
-  const bounded = next < 0 ? events : events.slice(0, next);
+  const bounded = (next < 0 ? events : events.slice(0, next)).filter(event => {
+    if (event.kind !== 'assistant_message' || !event.turnId) return true;
+    const owner = turns?.[responseTurnId(turns, event.turnId)];
+    if (!owner?.questionId || owner.questionId === anchorMessageId || owner.origin >= positionOf(anchor)) return true;
+    const question = entry.messages.get(`user_message\u0000${owner.questionId}`);
+    // A late final can first appear after the handoff request even though both its response
+    // and its exact opening question precede it. Keep unknown owners and same-question retries
+    // in the ambiguity check.
+    return question?.kind !== 'user_message' ||
+      (question.conversationId !== undefined && question.conversationId !== conversationId) ||
+      positionOf(question) >= positionOf(anchor);
+  });
   const answering = new Set(bounded.filter(event => event.kind === 'turn_start' || event.kind === 'assistant_message')
     .flatMap(event => event.turnId ? [responseTurnId(turns, event.turnId)] : []));
   const interval = bounded.filter(event => event.kind !== 'turn_end' || !event.turnId || answering.has(responseTurnId(turns, event.turnId)));
