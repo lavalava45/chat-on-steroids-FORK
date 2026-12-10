@@ -4254,7 +4254,15 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    `turn_end`, exactly one nonempty final. That outranks the mounted Fiber shape, which can
    lose the terminal when ChatGPT remounts a long answer under another assistant id. A second
    generation for the same user message (Retry/regenerate) fails closed; never pick the
-   newest final. After #1205 resolves the native GPT-6 `dil` reference to its
+   newest final. Late prose belongs outside this interval only when its recorded native
+   question and generation both precede the handoff. Unknown ownership still counts.
+   A consolidated shell final can render two DIL source messages after a steered Send.
+   Do not attach the mixed HTML to one source. Recover a distinct handoff terminal only
+   from its exact public typed DIL reference and the selected live native mapping:
+   the previous source belongs to an earlier question, the current completed final
+   belongs to the latest marked question. Otherwise withhold the terminal. A single
+   shell final cannot serve two marked questions, or a question after that final.
+   After #1205 resolves the native GPT-6 `dil` reference to its
    `fallbackMarkdown`, large stable finals can still have more than 120k of
    rendered HTML. The page attaches a bounded (256k), escaped visible-text
    rendering only with a unique, exact native/Fiber/selection message owner;

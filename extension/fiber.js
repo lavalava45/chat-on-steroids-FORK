@@ -1051,6 +1051,10 @@
         if (block.closest && (block.closest(TOOL) || block.closest(OWN_SURFACES))) continue;
         const parent = block.parentElement && block.parentElement.closest ? block.parentElement.closest(MARKDOWN) : null;
         if (parent && section.contains(parent)) continue;
+        // One consolidated native block can render two different DIL source
+        // messages after a steered Send. It is not an exact rendering of either.
+        if (new Set([...block.querySelectorAll('[data-dil-source-message-id]')]
+          .map(node => node.getAttribute('data-dil-source-message-id')).filter(Boolean)).size > 1) continue;
         blocks.push(block);
         blockSections.push(sectionAt);
       }
@@ -2184,6 +2188,7 @@
         }
       }
     }
+    if (live) shell.liveMapping = live;
     return out;
   }
   /** Public shell titles/preambles have no ids of their own. Their selected source
@@ -2247,6 +2252,81 @@
       reference?.type === 'dil' && id && reference.source_message_id === id &&
       typeof reference.model_dil_v2?.fallbackMarkdown === 'string' && reference.model_dil_v2.fallbackMarkdown.trim());
     return own.length === 1 ? unescapeFallbackMarkdown(own[0].model_dil_v2.fallbackMarkdown).slice(0, MAX_RENDERED_TEXT) : content;
+  }
+  /**
+   * A steered handoff can be rendered inside the old final_answer item with two
+   * DIL source ids. The old item's id is not authority for the new brief. Require
+   * the selected, live native message tree to prove both questions, and use only
+   * the public typed reference naming the new native final (never DOM prose or
+   * cached history). Without that proof leave the terminal unconfirmed.
+   */
+  function separateMergedHandoffFinal(shell, section, conversation) {
+    const entry = shell.entry, oldId = shell.endMessageId;
+    if (!oldId || entry.turn.status !== 'complete') return;
+    const users = entry.turn.items.filter(item => item?.type === 'user-message');
+    const latest = users.at(-1);
+    const tokenOf = value => typeof value === 'string'
+      ? /^\s*(?:\\?\[){2}CLF\\?-HANDOFF\\?:((?:[A-Za-z0-9]|\\?[_-]){16,64})(?:\\?\]){2}\\?(?:\s|$)/.exec(value)?.[1].replace(/\\/g, '') : undefined;
+    const token = tokenOf(latest?.message);
+    if (users.length < 2 || !token) return;
+    const item = entry.turn.items.find(item => item?.type === 'assistant-message' &&
+      item.phase === 'final_answer' && item.messageId === oldId);
+    if (!item) return;
+    const blocks = [...section.querySelectorAll('[data-markdown-text-style="assistant-message"]')]
+      .filter(block => block.closest('[data-turn-key]') === section && !block.closest(OWN_SURFACES));
+    const mixed = blocks.map(block => ({
+      block, ids: [...new Set([...block.querySelectorAll('[data-dil-source-message-id]')]
+        .map(node => node.getAttribute('data-dil-source-message-id')).filter(Boolean))]
+    })).filter(block => block.ids.length > 1 && block.ids.includes(oldId));
+    if (!mixed.length) return;
+    const old = shell.messages.find(message => message.id === oldId && message.author?.role === 'assistant');
+    if (old) old.end_turn = false;
+    shell.endMessageId = null;
+    // Never stamp a combined slot as the exact presentation of one message.
+    shell.slots = shell.slots.filter(slot => !mixed.some(({ block }) => slot.node.contains(block)));
+    const live = shell.liveMapping, anchor = str(latest.messageId) || str(latest.serverMessageId);
+    const currentId = str(live?.renderedConversation?.current_node);
+    if (!old || conversation.conflict || !conversation.conversationId || !anchor ||
+        live?.renderedTurns.at(-1)?.turn !== entry.turn || !currentId || currentId === oldId ||
+        mixed.length !== 1 || mixed[0].ids.length !== 2 || !mixed[0].ids.includes(currentId) ||
+        !Array.isArray(entry.turn.messageIds) || ![oldId, anchor, currentId].every(id => entry.turn.messageIds.includes(id)) ||
+        shell.messages.some(message => message.id === currentId)) return;
+    const mapping = live.renderedConversation.mapping;
+    const nodeAt = id => {
+      const node = id && Object.getOwnPropertyDescriptor(mapping, id)?.value;
+      return node?.id === id && node.message?.id === id ? node : null;
+    };
+    const questionOf = id => {
+      const seen = new Set();
+      for (let at = 0; at < MAX_ROWS && id && !seen.has(id); at++) {
+        seen.add(id);
+        const node = nodeAt(id);
+        if (!node) return null;
+        if (node.message.author?.role === 'user') return node.message;
+        id = str(node.parent);
+      }
+      return null;
+    };
+    const prior = questionOf(oldId), current = questionOf(currentId);
+    const native = nodeAt(currentId)?.message;
+    if (!prior || !users.slice(0, -1).some(user => (str(user.messageId) || str(user.serverMessageId)) === prior.id) ||
+        current?.id !== anchor || tokenOf(authoredText(current)) !== token ||
+        native?.author?.role !== 'assistant' || channelOf(native) !== 'final' ||
+        hiddenMessage(native) || (native.recipient && native.recipient !== 'all') ||
+        native.end_turn !== true || native.status !== 'finished_successfully') return;
+    const content = item.content;
+    if (typeof content !== 'string' || !ONLY_CONTENT_REFERENCES.test(content)) return;
+    const refs = Array.isArray(item.contentReferences) ? item.contentReferences : [];
+    const exact = refs.filter(ref => ref?.type === 'dil' && ref.source_message_id === currentId);
+    if (exact.length !== 1 || !content.includes(`source_message_id="${currentId}"`)) return;
+    const fallback = exact[0].model_dil_v2?.fallbackMarkdown;
+    if (typeof fallback !== 'string' || !fallback.trim() || fallback.length > MAX_RENDERED_TEXT) return;
+    const text = unescapeFallbackMarkdown(fallback);
+    if (!text.trim()) return;
+    shell.messages.push({ id: currentId, author: { role: 'assistant' },
+      content: { content_type: 'text', parts: [text] }, channel: 'final',
+      end_turn: true, status: 'finished_successfully', create_time: native.create_time, metadata: {} });
+    shell.endMessageId = currentId;
   }
   /** A display formula longer than this is not looked for; its lines are read as plain text. */
   const MAX_FORMULA_LINES = 400;
@@ -2684,6 +2764,7 @@
           shellRequestTraces.push(shellTrace);
         }
         const metadata = shell ? shellRequestMetadata(fiber, queries, shell, conversation, shellSightings, shellTrace) : messages;
+        if (shell) separateMergedHandoffFinal(shell, section, conversation);
         const requests = requestIdsOf(metadata);
         if (shell) for (const call of calls) {
           const invocation = metadata.find(message => message.id === call.messageId);

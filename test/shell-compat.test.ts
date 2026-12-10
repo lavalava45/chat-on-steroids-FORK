@@ -2147,6 +2147,104 @@ it('sends a marked shell handoff once and captures its exact completed brief ins
   (f.win as any).__CLF_CONTENT_RECORDER__.stop();
 }, 10000);
 
+it.each(['exact', 'foreign-parent', 'foreign-current', 'duplicate-reference', 'missing-mapping'] as const)(
+  'separates a merged DIL handoff from the previous public reply (%s)', async scenario => {
+    const f = fixture();
+    const { mapping, snapshot, owner } = liveShellMapping(f);
+    f.entry.turn.items[1].items.find((item: any) => item.type === 'mcp-tool-call').completed = true;
+    const token = '0123456789abcdef0123456789abcdef';
+    const anchor = '99999999-1111-4111-8111-000000000081';
+    const final = '99999999-1111-4111-8111-000000000082';
+    const prompt = `[[CLF-HANDOFF:${token}]]\n\nWrite the brief.`;
+    const oldText = 'Previous answer, not the brief.';
+    const brief = 'TASK: preserve the changes. NEXT: verify the remaining work.';
+    const item = f.entry.turn.items[2];
+    item.completed = true;
+    item.content = `::chatgpt-content-reference{index="0" source_message_id="${ANSWER}"}\n::chatgpt-content-reference{index="0" source_message_id="${final}"}`;
+    item.contentReferences = [
+      { type: 'dil', source_message_id: ANSWER, model_dil_v2: { fallbackMarkdown: oldText } },
+      { type: 'dil', source_message_id: final, model_dil_v2: { fallbackMarkdown: brief } }
+    ];
+    if (scenario === 'duplicate-reference') item.contentReferences.push(item.contentReferences[1]);
+    f.entry.turn.items.push({ type: 'user-message', messageId: anchor, serverMessageId: anchor, message: prompt });
+    f.entry.turn.messageIds.push(anchor, final);
+    f.entry.turn.status = 'complete';
+    mapping[anchor] = { id: anchor, parent: ANSWER, message: { id: anchor, author: { role: 'user' },
+      content: { content_type: 'text', parts: [prompt] }, metadata: {} } };
+    mapping[final] = { id: final, parent: scenario === 'foreign-parent' ? ANSWER : anchor,
+      message: { id: final, author: { role: 'assistant' }, channel: 'final', end_turn: true,
+        status: 'finished_successfully', content: { content_type: 'text', parts: [brief] }, metadata: {} } };
+    snapshot.renderedConversation.current_node = scenario === 'foreign-current' ? ANSWER : final;
+    if (scenario === 'missing-mapping') owner.memoizedState = null;
+    const block = f.doc.querySelector('[data-content-search-unit-key$=":assistant"] [data-markdown-text-style]')!;
+    block.innerHTML = `<div data-dil-source-message-id="${ANSWER}">${oldText}</div><div data-dil-source-message-id="${final}">${brief}</div>`;
+    const userSlot = f.doc.createElement('div');
+    userSlot.setAttribute('data-content-search-unit-key', `${TURN}:3:user`);
+    userSlot.innerHTML = '<div data-user-message-bubble><div class="whitespace-pre-wrap"></div></div>';
+    userSlot.querySelector('.whitespace-pre-wrap')!.textContent = prompt;
+    block.parentElement!.after(userSlot);
+    const turn = (await f.ask()).turns[0];
+    if (scenario === 'exact') {
+      expect(turn.endMessageId).toBe(final);
+      expect(turn.messages).toContainEqual(expect.objectContaining({ rawMessageId: final, rawText: brief, stable: true }));
+    } else {
+      expect(turn.endMessageId).toBeNull();
+      expect(turn.messages.some((m: any) => m.rawMessageId === final)).toBe(false);
+    }
+    expect(turn.messages.find((m: any) => m.rawMessageId === ANSWER)).toMatchObject({ rawText: oldText });
+    expect(turn.messages.find((m: any) => m.rawMessageId === ANSWER).renderedHtml).not.toContain(brief);
+    const summaries: string[] = [];
+    const r = await recorder(f, { compact: m => {
+      if (typeof m.summary === 'string') summaries.push(m.summary);
+      return { ok: true, data: { bound: true, job: { stage: 'opening', busy: true } } };
+    } });
+    await r.hook.refreshFiber(); r.hook.observe(); await r.hook.flush();
+    if (scenario === 'exact') await vi.waitFor(() => expect(summaries).toEqual([brief]));
+    else expect(summaries).toEqual([]);
+    (f.win as any).__CLF_CONTENT_RECORDER__.stop();
+  });
+
+it.each(['before-latest-question', 'after-latest-question'] as const)(
+  'does not reuse a shell final across two handoff questions (%s)', async scenario => {
+    const f = fixture();
+    const first = '0123456789abcdef0123456789abcdef';
+    const second = 'abcdef0123456789abcdef0123456789';
+    const later = '99999999-1111-4111-8111-000000000083';
+    const prompt = (token: string) => `[[CLF-HANDOFF:${token}]]\n\nWrite the brief.`;
+    f.entry.turn.items[0].message = prompt(first);
+    f.doc.querySelector('[data-user-message-bubble] .whitespace-pre-wrap')!.textContent = prompt(first);
+    f.entry.turn.items[1].items.find((item: any) => item.type === 'mcp-tool-call').completed = true;
+    f.entry.turn.items[2].completed = true;
+    f.entry.turn.status = 'complete';
+    const user = { type: 'user-message', messageId: later, serverMessageId: later, message: prompt(second) };
+    const userSlot = f.doc.createElement('div');
+    userSlot.innerHTML = '<div data-user-message-bubble><div class="whitespace-pre-wrap"></div></div>';
+    userSlot.querySelector('.whitespace-pre-wrap')!.textContent = prompt(second);
+    const answerSlot = f.doc.querySelector('[data-content-search-unit-key$=":assistant"]')!;
+    if (scenario === 'before-latest-question') {
+      f.entry.turn.items.push(user);
+      f.entry.turn.messageIds.push(later);
+      userSlot.setAttribute('data-content-search-unit-key', `${TURN}:3:user`);
+      answerSlot.after(userSlot);
+    } else {
+      f.entry.turn.items.splice(2, 0, user);
+      f.entry.turn.messageIds.splice(2, 0, later);
+      userSlot.setAttribute('data-content-search-unit-key', `${TURN}:2:user`);
+      answerSlot.setAttribute('data-content-search-unit-key', `${TURN}:3:assistant`);
+      answerSlot.before(userSlot);
+    }
+    const summaries: any[] = [];
+    const r = await recorder(f, { compact: m => {
+      if (typeof m.summary === 'string') summaries.push({ token: m.token, text: m.summary });
+      return { ok: true, data: { bound: true, job: { stage: 'opening', busy: true } } };
+    } });
+    await r.hook.refreshFiber(); r.hook.observe(); await r.hook.flush();
+    if (scenario === 'after-latest-question')
+      await vi.waitFor(() => expect(summaries).toEqual([{ token: second, text: 'Answer' }]));
+    else expect(summaries).toEqual([]);
+    (f.win as any).__CLF_CONTENT_RECORDER__.stop();
+  });
+
 it.each(['streaming', 'cancelled', 'conflicting-conversation'])('does not promote an unproven shell final identity: %s', async scenario => {
   const f = fixture();
   f.entry.turn.status = scenario === 'cancelled' ? 'cancelled' : 'complete';

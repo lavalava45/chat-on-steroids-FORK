@@ -11662,16 +11662,28 @@
     const found = new Map();
     for (let index = 0; index < turns.length; index++) {
       const turn = turns[index];
-      for (const message of turn.messages || []) {
+      const messages = turn.messages || [];
+      for (const [at, message] of messages.entries()) {
         if (message.role !== 'user' || message.stable !== true) continue;
         const match = markedAs(message.rawText);
         if (!match) continue;
         const key = `${match[1]}:${match[2]}`;
+        let answer = answerTurnFor(turns, index);
+        // A shell exchange can hold several native questions after a steered
+        // Send. Its old consolidated final cannot answer a later marker, nor
+        // can its current final answer an earlier marker before another user.
+        if (match[1] === 'HANDOFF') {
+          const following = messages.slice(at + 1);
+          if (following.some(next => next.role === 'user') ||
+              (answer === turn && turn.endMessageId && !following.some(next =>
+                next.role === 'assistant' &&
+                (next.rawMessageId === turn.endMessageId || next.messageId === turn.endMessageId)))) answer = null;
+        }
         const marked = {
           kind: match[1],
           token: match[2],
           turn,
-          answer: answerTurnFor(turns, index),
+          answer,
           messageId: message.rawMessageId || message.messageId
         };
         found.set(key, found.has(key) ? null : marked);
