@@ -104,6 +104,15 @@ export class HandoffBudgetError extends Error {
   }
 }
 
+/** Ignore only a closed leading model scratchpad, not inline or unclosed tags.
+ * The actual brief still has to fit in full; section trimming is deliberately
+ * not permitted by this fork's handoff integrity contract. */
+export function stripAnalysisScratchpad(text: string): string {
+  const trimmed = text.trim();
+  const match = /^<analysis>\s*[\s\S]*?<\/analysis>(?:\s*)/i.exec(trimmed);
+  return match ? trimmed.slice(match[0].length).trim() : trimmed;
+}
+
 /**
  * Whether a recorded user row is the exact Compact & Resume bootstrap for one stored handoff.
  *
@@ -160,7 +169,7 @@ const MIN_SUBSTANTIAL_BRIEF_CHARS = 1_000;
  * already in, with the reason on screen and the button still there.
  */
 export function briefShortfall(text: string, sourceTokens: number): string | null {
-  const brief = text.trim();
+  const brief = stripAnalysisScratchpad(text);
   if (!brief) return 'ChatGPT answered the compaction request with nothing.';
   if (brief.length < MIN_BRIEF_CHARS) {
     return `ChatGPT wrote only ${brief.length} characters before its compaction turn looked finished, which is too little to continue any session from.`;
@@ -187,7 +196,7 @@ export function newHandoffId(now: Date = new Date()): string {
  * its semantic state is durable; restart recovery repairs the tiny opposite crash window.
  */
 export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handoff> {
-  const text = input.text.trim();
+  const text = stripAnalysisScratchpad(input.text);
   if (!text) throw new Error('A handoff cannot be empty');
   const summary = await getSession(input.sessionId);
   if (!summary) throw new Error('That session no longer exists');
