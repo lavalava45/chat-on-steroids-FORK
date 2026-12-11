@@ -172,6 +172,9 @@ export class PluginManager {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
+  /** The runtime catalog may change during an exact administrative hold. Do
+   * not ask ChatGPT to enroll that temporary contract as a stable revision. */
+  publicationMaintenanceActive(): boolean { return this.maintenance.size > 0; }
   private changed(): void {
     this.exposureCache = null;
     this.revision++;
@@ -249,6 +252,7 @@ export class PluginManager {
       transaction = { requests: new Map([[requestId, { action, result: Promise.resolve(reply) }]]), statusRequests: 0 };
       this.maintenanceReceipts.set(key, transaction);
       this.maintenance.set(id, { operation, phase });
+      this.changed();
       return reply;
     }
     // Leave room for recovery/release rather than letting a flood of new

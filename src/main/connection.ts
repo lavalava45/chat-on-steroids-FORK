@@ -319,7 +319,8 @@ export function refreshPluginPublication(id: SurfaceId): void {
   if (id === 'plugins' && !pluginManager.tools().length && !pluginRefreshPublications().some(row => row.surface === id)) return;
   const surface = describeSurfaces().find(entry => entry.id === id);
   if (!endpoint || surface?.state !== 'live' || !surface.available) { unpublishPluginSurface(id); return; }
-  endpoint.publication?.(id, (name, version, instructions, tools) => publishPluginSurface(id, name, version, instructions, tools));
+  endpoint.publication?.(id, (name, version, instructions, tools) =>
+    publishPluginSurface(id, name, version, instructions, tools, id === 'plugins' && pluginManager.publicationMaintenanceActive()));
 }
 
 /** Projects a whole-connection tunnel report onto one connector card. */

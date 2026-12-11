@@ -38,6 +38,9 @@ const rowSchema = z.object({
 type Row = z.infer<typeof rowSchema>;
 const publications = new Map<PluginSurface, PluginPublication>();
 const publicationScopes = new Map<PluginSurface, string>();
+// Exact local maintenance owns runtime admission. Refresh may not spend a
+// provider registration on the temporary declarations while that hold exists.
+const publicationSuspended = new Set<PluginSurface>();
 // A same-build request made during debounce belongs to this live publication
 // generation, not a later recurrence of its hash or an unproven restart.
 const deferredExplicit = new Map<PluginSurface, { publication: PluginPublication; rowId: string }>();
@@ -230,7 +233,9 @@ function matches(tools: unknown, expected: PluginToolSchema[], surface: PluginSu
   return recognizable(tools, surface) && pluginSchemaFingerprint(tools) === pluginSchemaFingerprint(expected);
 }
 /** Refresh can invalidate existing ChatGPT chats. Only a changed visible tool contract warrants it. */
-export function publishPluginSurface(surface: PluginSurface, connectorName: string, _version: string, _instructions: string, tools: PluginToolSchema[]): void {
+export function publishPluginSurface(surface: PluginSurface, connectorName: string, _version: string, _instructions: string, tools: PluginToolSchema[], maintenance = false): void {
+  const wasSuspended = publicationSuspended.has(surface);
+  if (maintenance) publicationSuspended.add(surface); else publicationSuspended.delete(surface);
   const candidate = { surface, connectorName, tools, schemaId: pluginSchemaFingerprint(tools) };
   const existing = publications.get(surface), tunnelKey = scope(surface);
   const restored = !existing || publicationScopes.get(surface) !== tunnelKey;
@@ -243,11 +248,11 @@ export function publishPluginSurface(surface: PluginSurface, connectorName: stri
   const due = (next: { readyAt: number; timer?: ReturnType<typeof setTimeout> }, delayMs: number) => {
     if (next.timer) clearTimeout(next.timer);
     next.timer = undefined;
-    if (delayMs <= 0) { wakeBrowserWork(); return; }
+    if (delayMs <= 0) { if (!publicationSuspended.has(surface)) wakeBrowserWork(); return; }
     next.timer = setTimeout(() => {
       next.timer = undefined;
       logInfo(`plugin refresh due surface=${surface} schema=${publication.schemaId.slice(0, 12)} published=${publications.has(surface)}`);
-      if (publications.has(surface)) wakeBrowserWork();
+      if (publications.has(surface) && !publicationSuspended.has(surface)) wakeBrowserWork();
     }, delayMs);
     next.timer.unref();
   };
@@ -268,9 +273,14 @@ export function publishPluginSurface(surface: PluginSurface, connectorName: stri
     // restoring that same declaration must deliver the wake, after the new tunnel's grace.
     previous.readyAt = Math.max(previous.readyAt, graceUntil);
     due(previous, Math.max(0, previous.readyAt - Date.now()));
+  } else if (wasSuspended && !maintenance) {
+    // The final declaration may be the same one that was served during the
+    // stop. Releasing the hold is itself a new stable-publication boundary.
+    previous.readyAt = Math.max(previous.readyAt, Date.now() + PLUGIN_REFRESH_DEBOUNCE_MS);
+    due(previous, Math.max(0, previous.readyAt - Date.now()));
   }
 }
-export function unpublishPluginSurface(surface: PluginSurface): void { publications.delete(surface); publicationScopes.delete(surface); deferredExplicit.delete(surface); responding.delete(surface); }
+export function unpublishPluginSurface(surface: PluginSurface): void { publications.delete(surface); publicationScopes.delete(surface); publicationSuspended.delete(surface); deferredExplicit.delete(surface); responding.delete(surface); }
 /** The connectors whose plugin ChatGPT's own plugin page showed this app: they exist in ChatGPT. */
 export async function enrolledPluginSurfaces(): Promise<PluginSurface[]> {
   try { return (await rows()).filter(row => row.appId !== null && row.tunnelKey === scope(row.surface)).map(row => row.surface); }
@@ -279,10 +289,10 @@ export async function enrolledPluginSurfaces(): Promise<PluginSurface[]> {
 export function pluginRefreshPublications(): PluginPublication[] { return structuredClone([...publications.values()].filter(publication => currentPublication(publication.surface) === publication)); }
 /** Status hints grant no new work; explicit requests are exact-version and schema scoped. */
 export async function authorizedPluginRefreshPublications(automatic: boolean): Promise<PluginPublication[]> {
-  if (automatic) return pluginRefreshPublications();
+  if (automatic) return pluginRefreshPublications().filter(publication => !publicationSuspended.has(publication.surface));
   try {
     const current = await savedRows();
-    return pluginRefreshPublications().filter(publication => current.some(row => row.surface === publication.surface &&
+    return pluginRefreshPublications().filter(publication => !publicationSuspended.has(publication.surface) && current.some(row => row.surface === publication.surface &&
       requestedHere(row) && (legacyIdentity(row) || row.schemaId === publication.schemaId || row.requestedSchemaId === publication.schemaId || row.requestedFromVersion !== APP_VERSION)));
   } catch { return []; }
 }
@@ -338,6 +348,7 @@ export function rearmPluginRefresh(surface: PluginSurface): Promise<boolean> {
     const publication = currentPublication(surface);
     const row = current.find(candidate => candidate.surface === surface);
     const refuse = (reason: string) => { logInfo(`plugin refresh retry not queued surface=${surface} reason=${reason}`); return false; };
+    if (publicationSuspended.has(surface)) return refuse('maintenance-held');
     if (!row) return refuse('missing-receipt');
     if (row.tunnelKey !== scope(surface)) return refuse('different-tunnel');
     if (row.manual || row.observe || row.completedSchemaId === row.schemaId) return refuse('consumed-or-manual-or-completed');
@@ -386,7 +397,7 @@ export function confirmedPluginSchemas(): Partial<Record<PluginSurface, string>>
 function reconcileRows(current: Row[]): boolean {
   let changed = false;
   for (const publication of publications.values()) {
-    if (currentPublication(publication.surface) !== publication) continue;
+    if (currentPublication(publication.surface) !== publication || publicationSuspended.has(publication.surface)) continue;
     const stored = current.find(row => row.surface === publication.surface);
     // A transient catalog is not a new refresh round. In particular, preserve
     // a consumed receipt across A -> B -> A during the publication debounce.
@@ -495,7 +506,7 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
     // Reopen only unfinished pre-claim inspection, once per build, after scope
     // and current publication have been reconciled. Keep irreversible receipts.
     if (extensionBuild) for (const row of current) {
-      if ((!automatic && !requestedHere(row)) || !row.parked || row.attempted || row.readOnlyRound || row.manual || row.observe ||
+      if (publicationSuspended.has(row.surface) || (!automatic && !requestedHere(row)) || !row.parked || row.attempted || row.readOnlyRound || row.manual || row.observe ||
         row.failure !== 'inspection' || row.completedSchemaId === row.schemaId ||
         row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId ||
         row.parkedByBuild === extensionBuild) continue;
@@ -512,7 +523,7 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
     }
     return current.flatMap(row => {
       const publication = currentPublication(row.surface);
-      if (!publication || (!automatic && !requestedHere(row)) || (settling.get(row.surface)?.readyAt ?? 0) > Date.now()) return [];
+      if (!publication || publicationSuspended.has(row.surface) || (!automatic && !requestedHere(row)) || (settling.get(row.surface)?.readyAt ?? 0) > Date.now()) return [];
       if (legacyIdentity(row)) return legacyCheckCurrent(row) && (row.observe || refreshableLegacy(row, publication) || (!row.error && !row.parked))
         ? [{ ...structuredClone(publication), id: row.id, appId: row.appId, ...(!refreshableLegacy(row, publication) ? { observeOnly: true } : {}) }] : [];
       return row.tunnelKey === scope(row.surface) && publication.schemaId === row.schemaId && (row.observe || (!row.attempted && !row.readOnlyRound && !row.manual && !row.parked && row.completedSchemaId !== row.schemaId))
@@ -561,7 +572,7 @@ function exact(current: Row[], identity: Identity, allowLegacy = false): Row | u
 export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurrent?: boolean }, automatic = true): Promise<boolean> {
   return serial(async () => {
     const current = await rows(); const row = exact(current, input, true);
-    if (!row || (!automatic && !requestedHere(row)) || !recognizable(input.tools, row.surface)) return false;
+    if (!row || publicationSuspended.has(row.surface) || (!automatic && !requestedHere(row)) || !recognizable(input.tools, row.surface)) return false;
     if (!acceptsReportedTunnel(row.surface, input)) return false;
     const publication = publications.get(row.surface)!;
     const legacy = legacyIdentity(row), migrationClick = legacy && refreshableLegacy(row, publication);
@@ -594,7 +605,7 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
     if (input.alreadyCurrent) { row.verifiedRun = runId; row.completedSchemaId = row.schemaId; row.manual = false; row.observe = false; delete row.parked; delete row.parkedBy; delete row.parkedByBuild; delete row.failures; }
     await save(current);
     logInfo(`plugin refresh ${input.alreadyCurrent ? 'observed current' : 'claimed'} surface=${row.surface} expected=${row.schemaId.slice(0, 12)} observed=${pluginSchemaFingerprint(input.tools).slice(0, 12)} tools=${input.tools.length}`);
-    return true;
+    return input.alreadyCurrent === true || (!publicationSuspended.has(row.surface) && currentPublication(row.surface) === publication);
   });
 }
 /**
@@ -608,7 +619,7 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
 export function requireManualPluginRefresh(input: Identity & Enrollment & { error: string }): Promise<boolean> {
   return serial(async () => {
     const current = await rows(); const row = exact(current, input, true);
-    if (!row || !recognizable(input.tools, row.surface)) return false;
+    if (!row || publicationSuspended.has(row.surface) || !recognizable(input.tools, row.surface)) return false;
     if (!acceptsReportedTunnel(row.surface, input)) return false;
     const publication = publications.get(row.surface)!;
     const legacy = legacyIdentity(row);
@@ -677,4 +688,4 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
 }
 /** Tests that are not about tunnel timing publish surfaces as if their tunnel were long live. */
 export function setPluginRefreshTunnelGraceForTests(ms: number): void { tunnelGraceMs = ms; }
-export function resetPluginRefreshForTests(): void { for (const row of settling.values()) if (row.timer) clearTimeout(row.timer); settling.clear(); publications.clear(); publicationScopes.clear(); deferredExplicit.clear(); responding.clear(); savedCache = null; chain = Promise.resolve(); }
+export function resetPluginRefreshForTests(): void { for (const row of settling.values()) if (row.timer) clearTimeout(row.timer); settling.clear(); publications.clear(); publicationScopes.clear(); publicationSuspended.clear(); deferredExplicit.clear(); responding.clear(); savedCache = null; chain = Promise.resolve(); }

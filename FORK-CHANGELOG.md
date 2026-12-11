@@ -4,6 +4,13 @@
 
 Записывать дату, ревизию, изменение, проверку (команда/набор, результат), связь с roadmap, остаточный блокер. Различать локально проверенный код, собранный пакет и живую приёмку. Если работа частична, фиксировать проверенную часть и оставлять открытый критерий в roadmap. План, queued, чтение, запущенная команда или неподтверждённая подпись не являются выполненной задачей. При добавлении записей использовать обратную хронологию.
 
+## 2026-12-11 — Project-entry custody and stable Plugins maintenance publication
+
+- Integrate upstream `bbbcbfa63` (merge `37cd8ab8b`); retain fork ownership checks, diagnostics and unrelated local roadmap edits.
+- Select a single eligible composer across legacy and rich editor shapes; exclude hidden/inert/aria-hidden candidates and wait for source turns to leave before touching Project-home residue. Preserve unknown drafts and attachments. Historical failures cannot establish draft authorship: six `other` and one `no-editor` were followed by a successful manual transfer in the same Project, but the failed DOMs were not retained.
+- Require exact existing continuation custody and stored handoff before queueing Resume. Regression: seven pre-Send failures, then commit with the same handoff, no second summary or duplicate destination; reject missing/foreign/expired tokens. This is simulated recovery, not live acceptance.
+- Provider requests actually received 204 then 231 tools while its card retained 209. Local catalog replay reproduces both counts when Photoshop is temporarily disabled/enabled; unavailable Godot contributes zero in both. Suppress provider Refresh admission during exact administrative maintenance holds, resume stable schema reconciliation after release; preserve actual tools/list and call permissions. Provider-side stale registration cause remains unproven.
+
 ## 2026-12-11 — Live compaction review and recovery diagnostics
 
 - Live package `ea33da4f5`, matching extension `96cf55222210`, inspected from its 13:18 local startup. Three handoffs stored (33,211 / 28,450 / 32,465 chars); two manually requested transfers committed, including the chat whose earlier automatic ticket failed seven Project-entry attempts. The old ambiguous-handoff warning was absent in the reviewed interval. Automatic end-to-end acceptance is still open.

@@ -150,6 +150,8 @@ describe('external plugin authority', () => {
     await manager.install({ source: { kind: 'command', command: process.execPath, args: [otherEntry] } });
     const other = manager.snapshot().plugins.find(p => p.id !== id)!.id;
     const operation = '00000000-0000-4000-8000-000000000001';
+    const publications: boolean[] = [];
+    manager.onChanged(() => publications.push(manager.publicationMaintenanceActive()));
     const context = (fields: Partial<CallContext>): CallContext => ({ startedAt: Date.now(), transportKey: null, agent: null,
       caller: { transportKey: null, requestId: null, conversationId: 'other-chat' }, outcome: null, evidence: emptyEvidence(), ...fields });
     const during = async (fields: Partial<CallContext>, check: () => Promise<unknown>) => {
@@ -166,6 +168,7 @@ describe('external plugin authority', () => {
     await during({ tool: 'Other.Exact', surface: 'plugins', pluginId: other }, async () => {
       expect(await manager.maintenanceStep(id, operation, 'hold', randomUUID())).toMatchObject({ phase: 'held', enabled: true });
     });
+    expect(publications.at(-1)).toBe(true);
     expect((await manager.call('Echo.Mixed', { value: 'must not dispatch' })).isError).toBe(true);
     expect((await manager.call('Other.Exact', { value: 'other works' })).isError).toBe(false);
     expect(() => manager.restart(id)).toThrow('plugin_maintenance_held');
@@ -180,6 +183,7 @@ describe('external plugin authority', () => {
     expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
     expect((await manager.call('Echo.Mixed', { value: 'still held' })).isError).toBe(true);
     expect(await manager.maintenanceStep(id, operation, 'release', randomUUID())).toMatchObject({ phase: 'released', status: 'ready', enabled: true });
+    expect(publications.at(-1)).toBe(false);
     expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(true);
     expect((await manager.call('Echo.Mixed', { value: 'now admitted' })).isError).toBe(false);
   });

@@ -21,6 +21,38 @@ const publish = (version = '1', declarations = tools) => { publishPluginSurface(
 const publishPlugins = (declarations: PluginToolSchema[]) => { publishPluginSurface('plugins', 'Chat On Steroids Plugins', '1', 'Instructions', declarations); vi.advanceTimersByTime(20_000); };
 const claim = (request: { id: string }, declarations = [{ ...tools[0]!, description: 'Older declaration' }]) => claimPluginRefresh({ ...request, appId, connectorName: 'Chat On Steroids Core', tools: declarations });
 const consumeStartup = consumeRequestedPluginRefreshStartup;
+it.each(['same', 'changed', 'left-disabled'] as const)('does not refresh an intermediate maintenance catalog even after debounce (%s)', async outcome => {
+  const full = [{ ...tools[0]!, name: 'Paint' }, { ...tools[0]!, name: 'Other' }];
+  const reduced = [full[1]!];
+  publishPlugins(full);
+  const first = (await pendingPluginRefreshes())[0]!;
+  const stale = full.map(tool => ({ ...tool, description: 'Old contract' }));
+  const input = { id: first.id, appId, connectorName: first.connectorName, tools: stale };
+  expect(await claimPluginRefresh(input)).toBe(true);
+  expect(await failPluginRefresh({ id: first.id, error: 'Unconfirmed refresh' })).toBe(true);
+  const before = await readDurable('plugin-refresh');
+  // A real tools/list can be reduced while the plugin is stopped. That is not
+  // a new stable provider registration request; even long maintenance stays held.
+  publishPluginSurface('plugins', first.connectorName, '1', 'Instructions', reduced, true);
+  vi.advanceTimersByTime(120_000);
+  expect(await pendingPluginRefreshes()).toEqual([]);
+  expect(await authorizedPluginRefreshPublications(true)).toEqual([]);
+  expect(await readDurable('plugin-refresh')).toEqual(before);
+  expect(await claimPluginRefresh(input)).toBe(false);
+  const final = outcome === 'same' ? full : outcome === 'changed'
+    ? [{ ...full[0]!, description: 'New schema' }, full[1]!] : reduced;
+  publishPluginSurface('plugins', first.connectorName, '1', 'Instructions', final, false);
+  vi.advanceTimersByTime(20_000);
+  const pending = await pendingPluginRefreshes();
+  if (outcome === 'same') {
+    expect(pending).toEqual([]);
+    expect(await readDurable('plugin-refresh')).toEqual(before);
+  } else {
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.tools).toEqual(final);
+    expect(pending[0]!.id).not.toBe(first.id);
+  }
+});
 it.each(['claimed', 'manual', 'completed'] as const)('keeps the scoped enrolled App ID in an explicit %s observation without another Refresh claim', async state => {
   publish(); const first = (await pendingPluginRefreshes())[0]!;
   if (state === 'manual') await requireManualPluginRefresh({ ...first, appId, connectorName: first.connectorName,
