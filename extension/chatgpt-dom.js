@@ -2121,17 +2121,21 @@ var CLF_DOM = (() => {
     }, false);
   }
 
+  function composerCandidates() {
+    return [...document.querySelectorAll(
+      '#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
+      'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
+    )].filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown`));
+  }
+
   function composer() {
     return safe(() => {
       // The current rich editor can remount before its surrounding form regains
       // data-chatgpt-composer. Accept that stable editor identity, but only while
       // the visible candidate remains unique across both native editor shapes.
       // A retained legacy editor is not authority over the new rich editor.
-      const candidates = [...document.querySelectorAll(
-        '#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
-        'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
-      )]
-        .filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown,[hidden],[aria-hidden="true"],[inert]`) &&
+      const candidates = composerCandidates()
+        .filter(node => !node.closest('[hidden],[aria-hidden="true"],[inert]') &&
           composerCssVisible(node));
       return candidates.length === 1 ? candidates[0] : null;
     }, null);
@@ -4728,6 +4732,7 @@ var CLF_DOM = (() => {
     userMessageReaction,
     presentUserPrompts,
     composerVisible,
+    hasMountedComposer: () => safe(() => composerCandidates().length > 0, false),
     conversationLoadFailure,
     prepareChatModelSurface,
     modelPickerReadable,
