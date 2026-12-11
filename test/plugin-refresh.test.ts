@@ -248,6 +248,96 @@ it.each(['complete', 'fail'] as const)('recovers only read-only confirmation whe
   expect(await claimPluginRefresh({ ...retry, appId, tools: stale }, false)).toBe(false);
   expect(await claimPluginRefresh({ ...retry, appId, tools, alreadyCurrent: true }, false)).toBe(true);
 });
+it.each([true, false])('defers an issued click when maintenance starts inside failure save (automatic=%s)', async automatic => {
+  publishPlugins(tools);
+  if (!automatic) await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(automatic))[0]!;
+  const stale = [{ ...tools[0]!, description: 'Old declaration' }];
+  expect(await claimPluginRefresh({ ...first, appId, tools: stale }, automatic)).toBe(true);
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  });
+  try { await failPluginRefresh({ id: first.id, appId, tools: stale, error: 'Confirmation interrupted' }); }
+  finally { duringSave.mockRestore(); }
+  const [stored] = await readDurable('plugin-refresh') as any[];
+  expect(stored).toMatchObject({ attempted: true, observe: true, readOnlyRound: true, completedSchemaId: null });
+  expect(stored.error).toBeUndefined();
+  expect(stored.failures).toBeUndefined();
+  expect(stored.id).not.toBe(first.id);
+  expect(confirmedPluginSchemas()).toEqual({});
+  expect(await pendingPluginRefreshes(automatic)).toEqual([]);
+  if (!automatic) expect(await hasRequestedPluginRefresh()).toBe(true);
+  publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+  vi.advanceTimersByTime(20_000);
+  const retry = (await pendingPluginRefreshes(automatic))[0]!;
+  expect(retry).toMatchObject({ appId, tools, observeOnly: true });
+  expect(await failPluginRefresh({ id: first.id, error: 'Late stale report' })).toBe(false);
+  expect(await completePluginRefresh({ ...first, appId, tools })).toBe(false);
+  expect(await claimPluginRefresh({ ...retry, appId, tools: stale }, automatic)).toBe(false);
+  // A second, complete maintenance interval during the observation failure
+  // write must not spend the observation or manufacture a terminal error.
+  const duringObservation = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, true);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+  });
+  try { await failPluginRefresh({ id: retry.id, appId, tools: stale, error: 'Observation interrupted' }); }
+  finally { duringObservation.mockRestore(); }
+  const next = (await pendingPluginRefreshes(automatic))[0]!;
+  expect(next).toMatchObject({ appId, tools, observeOnly: true });
+  expect(next.id).not.toBe(retry.id);
+  expect(confirmedPluginSchemas()).toEqual({});
+  expect(await claimPluginRefresh({ ...next, appId, tools: stale }, automatic)).toBe(false);
+  expect(await claimPluginRefresh({ ...next, appId, tools, alreadyCurrent: true }, automatic)).toBe(true);
+  expect(confirmedPluginSchemas()).toEqual({ plugins: next.schemaId });
+  expect(await pendingPluginRefreshes(automatic)).toEqual([]);
+  expect(await hasRequestedPluginRefresh()).toBe(false);
+});
+
+it('does not park an unclaimed explicit request on an inspection failure saved across maintenance', async () => {
+  publishPlugins(tools);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(false))[0]!;
+  for (let i = 1; i < PLUGIN_REFRESH_FAILURE_LIMIT; i++)
+    expect(await failPluginRefresh({ id: first.id, error: 'Pre-claim inspection failed' })).toBe(true);
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+  });
+  try { expect(await failPluginRefresh({ id: first.id, error: 'Interrupted inspection' })).toBe(false); }
+  finally { duringSave.mockRestore(); }
+  const [stored] = await readDurable('plugin-refresh') as any[];
+  expect(stored).toMatchObject({ attempted: false, failures: PLUGIN_REFRESH_FAILURE_LIMIT - 1, error: 'Pre-claim inspection failed' });
+  expect(stored.parked).not.toBe(true);
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(retry.id).not.toBe(first.id);
+  expect(await claimPluginRefresh({ ...retry, appId, tools: [{ ...tools[0]!, description: 'Old' }] }, false)).toBe(true);
+  expect(await completePluginRefresh({ ...retry, appId, tools })).toBe(true);
+});
+
+it('recovers read-only observation if writing a confirmation failure fails on disk', async () => {
+  publishPlugins(tools);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(false))[0]!;
+  const stale = [{ ...tools[0]!, description: 'Old' }];
+  expect(await claimPluginRefresh({ ...first, appId, tools: stale }, false)).toBe(true);
+  const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('Disk full'));
+  try { await expect(failPluginRefresh({ id: first.id, error: 'Unconfirmed click' })).rejects.toThrow('Disk full'); }
+  finally { rename.mockRestore(); }
+  await flushDurable();
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(retry).toMatchObject({ appId, tools, observeOnly: true });
+  expect(confirmedPluginSchemas()).toEqual({});
+  expect(await claimPluginRefresh({ ...retry, appId, tools: stale }, false)).toBe(false);
+  expect(await claimPluginRefresh({ ...retry, appId, tools, alreadyCurrent: true }, false)).toBe(true);
+});
+
 it.each(['same', 'changed', 'left-disabled'] as const)('does not refresh an intermediate maintenance catalog even after debounce (%s)', async outcome => {
   const full = [{ ...tools[0]!, name: 'Paint' }, { ...tools[0]!, name: 'Other' }];
   const reduced = [full[1]!];

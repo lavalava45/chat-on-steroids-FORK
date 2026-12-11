@@ -792,6 +792,8 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
     const legacy = row && legacyIdentity(row);
     if (!row || publicationSuspended.has(row.surface) || row.requestedAfterMaintenance && requestedHere(row) || !currentPublication(row.surface) || (legacy ? !legacyCheckCurrent(row) :
       row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId || (row.completedSchemaId === row.schemaId && !row.observe))) return false;
+    const before = structuredClone(row), expected = currentPublication(row.surface)!,
+      publicationEpoch = publicationEpochs.get(row.surface);
     // Only claimPluginRefresh records an attempted click. Pre-claim failures remain
     // diagnostic errors, distinct from an ambiguous post-click outcome. Existing
     // maintenance may reobserve the same owned page until a claim actually succeeds.
@@ -802,13 +804,21 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
     row.observe = false;
     row.error = input.error.slice(0, 200);
     row.failures = (row.failures ?? 0) + 1;
-    if (row.failures >= PLUGIN_REFRESH_FAILURE_LIMIT && !row.parked) {
+    const newlyParked = row.failures >= PLUGIN_REFRESH_FAILURE_LIMIT && !row.parked;
+    if (newlyParked) {
       row.parked = true; row.parkedBy = APP_VERSION;
       if (!row.parkedByBuild && input.extensionBuild) row.parkedByBuild = input.extensionBuild;
-      logWarn(`plugin refresh parked surface=${row.surface} after ${row.failures} failed attempts: ${row.error}`);
     }
-    const expected = currentPublication(row.surface)!;
-    await save(current);
+    // A report admitted under the old publication is not failure evidence
+    // for the settled one if a hold (even an entire hold/release interval)
+    // intersects its durable write. Keep consumed click custody and any
+    // already-authorized observation, not the provisional failure.
+    await savePublicationWrite(current, row, before, true);
+    if (!publicationStillValid(expected, publicationEpoch)) {
+      await restoreInterruptedWrite(current, row, before, true);
+      return false;
+    }
+    if (newlyParked) logWarn(`plugin refresh parked surface=${row.surface} after ${row.failures} failed attempts: ${row.error}`);
     let evidence = 'observed=unavailable';
     try { if (row.appId && input.appId === row.appId && recognizable(input.tools, row.surface)) {
       const before = new Map(declaration(expected.tools).map(tool => [tool.name, hash(tool)]));

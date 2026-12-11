@@ -509,6 +509,39 @@ describe('one press, one transaction', () => {
 });
 
 describe('complete brief budget', () => {
+  it('uses the same canonical brief for capture, stored handoff, retry and replacement message', async () => {
+    await connect();
+    const sessionId = await record();
+    const { token: continuation } = await press();
+    const leading = '<analysis>First.</analysis>\n<ANALYSIS>Second.</ANALYSIS>\n\n';
+    const brief = 'TASK: finish the original work.\n' + BRIEF.trim() +
+      '\nUSER CORRECTION: preserve this literal <analysis> discussion.\nNEXT: use the original handoff.';
+    const stored = await capture(continuation, leading + brief);
+    expect(stored.status).toBe(200);
+    expect((await readHandoff(sessionId, stored.body.handoffId))?.text).toBe(brief);
+    const retried = await capture(continuation, leading);
+    expect(retried.status).toBe(200);
+    expect(retried.body.handoffId).toBe(stored.body.handoffId);
+    expect(await sessionHandoffCount(sessionId)).toBe(1);
+    expect(pendingCommands()).toHaveLength(1);
+    const replacement = await redeem(stored.body.commandId, 'page-normalized');
+    expect(replacement.body.command.text).toBe(resumeBootstrapText(brief, continuation));
+  });
+
+  it('refuses two leading scratchpads without any authored brief and leaves the source in place', async () => {
+    await connect();
+    const sessionId = await record();
+    const { token: continuation } = await press();
+    const scratchpad = '<analysis>' + 'not a handoff '.repeat(100) + '</analysis>';
+    const refused = await capture(continuation, scratchpad + '\n' + scratchpad);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe('brief_incomplete');
+    expect(await sessionHandoffCount(sessionId)).toBe(0);
+    expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+    expect(pendingCommands()).toHaveLength(0);
+    expect(opened).toHaveLength(0);
+  });
+
   it('refuses an over-long brief rather than losing a user correction and worker receipt in its middle', async () => {
     await connect();
     const sessionId = await record();

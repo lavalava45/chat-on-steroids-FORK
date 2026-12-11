@@ -104,13 +104,17 @@ export class HandoffBudgetError extends Error {
   }
 }
 
-/** Ignore only a closed leading model scratchpad, not inline or unclosed tags.
+/** Ignore only consecutive closed leading model scratchpads, not inline or unclosed tags.
  * The actual brief still has to fit in full; section trimming is deliberately
  * not permitted by this fork's handoff integrity contract. */
 export function stripAnalysisScratchpad(text: string): string {
   const trimmed = text.trim();
-  const match = /^<analysis>\s*[\s\S]*?<\/analysis>(?:\s*)/i.exec(trimmed);
-  return match ? trimmed.slice(match[0].length).trim() : trimmed;
+  const block = /<analysis>[\s\S]*?<\/analysis>\s*/iy;
+  let offset = 0;
+  // Sticky matching walks a contiguous prefix without recursive regex
+  // repetition or searching through the authored brief for another tag.
+  while (block.exec(trimmed)) offset = block.lastIndex;
+  return trimmed.slice(offset);
 }
 
 /**
@@ -169,7 +173,11 @@ const MIN_SUBSTANTIAL_BRIEF_CHARS = 1_000;
  * already in, with the reason on screen and the button still there.
  */
 export function briefShortfall(text: string, sourceTokens: number): string | null {
-  const brief = stripAnalysisScratchpad(text);
+  return normalizedBriefShortfall(stripAnalysisScratchpad(text), sourceTokens);
+}
+
+/** Validate the exact normalized bytes that the handoff owner will store. */
+function normalizedBriefShortfall(brief: string, sourceTokens: number): string | null {
   if (!brief) return 'ChatGPT answered the compaction request with nothing.';
   if (brief.length < MIN_BRIEF_CHARS) {
     return `ChatGPT wrote only ${brief.length} characters before its compaction turn looked finished, which is too little to continue any session from.`;
@@ -211,7 +219,7 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
   // Checked again here, and not only at the bridge route that can word the refusal well,
   // because this is the one function that writes a handoff to disk. A stub that reaches the
   // store is indistinguishable from a real brief for the rest of its life.
-  const shortfall = briefShortfall(text, input.sourceTokens ?? summary.estimatedTokens);
+  const shortfall = normalizedBriefShortfall(text, input.sourceTokens ?? summary.estimatedTokens);
   if (shortfall) throw new Error(shortfall);
   const sourceConversationId = input.sourceConversationId === undefined
     ? summary.conversationId

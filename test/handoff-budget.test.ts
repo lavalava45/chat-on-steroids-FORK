@@ -139,6 +139,22 @@ describe('complete handoff budgeting and brief hygiene', () => {
     expect(resumeBootstrapMatches(resumeBootstrapText(handoff.text), handoff.text)).toBe(true);
   });
 
+  it('normalizes two consecutive leading analysis blocks to the exact validated and stored brief', async () => {
+    const session = await createSession({ conversationId: 'budget-two-analysis' });
+    const scratchpads = '<analysis>First scratchpad.</analysis>\r\n\r\n<analysis>Second scratchpad.</analysis>\n\n';
+    const body = 'TASK — preserve the full user specification. '.repeat(30) + '\nNEXT — retain literal <analysis> tags in the brief.';
+    expect(briefShortfall(scratchpads + body, 50_000)).toBeNull();
+    const handoff = await prepareHandoff({ sessionId: session.id, text: scratchpads + body, sourceTokens: 50_000 });
+    expect(handoff.text).toBe(body);
+    expect(resumeBootstrapMatches(resumeBootstrapText(handoff.text), body)).toBe(true);
+    expect(briefShortfall(scratchpads, 50_000)).toMatch(/nothing/i);
+    await expect(prepareHandoff({ sessionId: session.id, text: scratchpads, sourceTokens: 50_000 })).rejects.toThrow(/nothing|empty/i);
+    await expect(prepareHandoff({ sessionId: session.id, text: scratchpads + 'TASK', sourceTokens: 50_000 })).rejects.toThrow(/only 4 characters/i);
+    await expect(prepareHandoff({ sessionId: session.id, text: scratchpads + body.repeat(100) })).rejects.toBeInstanceOf(HandoffBudgetError);
+    const literal = '<analysis>\n' + body;
+    expect((await prepareHandoff({ sessionId: session.id, text: scratchpads + literal })).text).toBe(literal);
+  });
+
   it('refuses a response that contains only an <analysis> scratchpad and no brief', async () => {
     const session = await createSession({ conversationId: 'budget-analysis-only' });
     const onlyScratchpad = `<analysis>\n${'Thinking through the session history. '.repeat(20)}\n</analysis>`;
