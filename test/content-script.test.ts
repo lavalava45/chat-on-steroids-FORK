@@ -19352,7 +19352,7 @@ describe('the fresh chat the app opened', () => {
    */
   // ChatGPT keeps the same editor element into the Project home (2026-10-01), so 'kept-editor'
   // enters too; only the source chat still on screen after the click does not.
-  it.each(['success', 'kept-editor', 'wrong-link', 'retarget', 'source-still-shown'])(
+  it.each(['success', 'kept-editor', 'wrong-link', 'retarget', 'source-still-shown', 'project-draft'])(
     'Project resume enters through the source native link and fences the send: %s', async outcome => {
     const project = 'g-p-11111111222233334444555555555555';
     const source = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -19376,6 +19376,7 @@ describe('the fresh chat the app opened', () => {
           editor.replaceWith(editor.cloneNode(true));
         }
         if (outcome === 'source-still-shown') userTurn(document, 'source-turn', 'An earlier turn of the source chat');
+        if (outcome === 'project-draft') document.getElementById('prompt-textarea')!.textContent = 'Unsent user draft';
         header.remove();
       });
       document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
@@ -19398,16 +19399,21 @@ describe('the fresh chat the app opened', () => {
     ]);
     if (!enters) {
       const expectedReason = outcome === 'wrong-link' ? 'source-ready-timeout:last=candidate-count-0'
-        : outcome === 'retarget' ? 'wrong-route-after-click' : null;
+        : outcome === 'retarget' ? 'wrong-route-after-click'
+        : null;
       const error = String(acks[0]?.error);
       const detail = String(acks[0]?.detail);
-      if (expectedReason) expect(detail).toBe(`project-entry:${expectedReason}`);
+      if (outcome === 'project-draft') expect(detail).toMatch(/^project-entry:(?:source-ready-timeout|transition-timeout):last=composer-not-ready:draft=other:clears=0:chips=0$/);
+      else if (expectedReason) expect(detail).toBe(`project-entry:${expectedReason}`);
       else {
         expect(detail.startsWith('project-entry:')).toBe(true);
         expect(detail).toContain('last=source-turns-remain');
       }
       expect(error).not.toContain('[project-entry:');
-      expect(error).toContain('ChatGPT could not open the source Project through its native link; nothing was sent');
+      if (outcome === 'project-draft') {
+        expect(error).toContain('ChatGPT already contains an unsent draft');
+        expect(composerText(live.document)).toBe('Unsent user draft');
+      } else expect(error).toContain('ChatGPT could not open the source Project through its native link; nothing was sent');
     }
   });
 

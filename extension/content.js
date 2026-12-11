@@ -13270,7 +13270,11 @@
         () => alive && !attempt?.cancelled,
         reason => { if (typeof reason === 'string' && reason) projectEntryFailure = reason; }
       ))) {
-        return void (await fail(t(
+        const draftBlocked = /^(?:source-ready-timeout|transition-timeout):last=(?:source|composer)-not-ready:draft=(?:other|(?:brief|context|handoff)-foreign)(?=:|$)/.test(projectEntryFailure);
+        return void (await fail(draftBlocked ? t(
+          'content_delivery_existing_draft',
+          'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.'
+        ) : t(
           'content_bootstrap_project_open_failed',
           'ChatGPT could not open the source Project through its native link; nothing was sent'
         ), 'project-entry:' + projectEntryFailure));

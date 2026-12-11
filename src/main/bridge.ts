@@ -6852,6 +6852,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // regions). Nothing was sent and the brief is fine: an automatic Compact & Resume keeps it, and
         // the next opening pickup opens the replacement chat again, instead of writing a new brief later.
         logInfo(`bridge: ${specKey(command.spec)} — ChatGPT did not open the source Project in time (${projectEntryDetail}); the brief is kept and the new chat is opened again at the next pickup`);
+        // The brief is safe. Surface the page's specific draft refusal on the opening
+        // job rather than looking like an unexplained wait for a new chat.
+        if (/^(?:source-ready-timeout|transition-timeout):last=(?:source|composer)-not-ready:draft=(?:other|(?:brief|context|handoff)-foreign)(?=:|$)/.test(projectEntryDetail) && error) {
+          compactionDeferrals.set(command.spec.token, error);
+          changed();
+        }
         receipt = {
           id,
           client: client || command.owner,
@@ -8161,7 +8167,7 @@ export function resumeJobFor(sessionId: string, session?: SessionSummary | null)
   const phase = compactionPhaseOf(entry);
   const matchingWatch = watch?.token === entry.token && watch.phase === phase ? watch : undefined;
   const exhausted = matchingWatch && !entry.automatic && phase !== 'asking' && matchingWatch.attempts >= COMPACTION_PICKUPS[phase].attempts;
-  const reason = phase === 'asking' ? compactionDeferrals.get(entry.token) : undefined;
+  const reason = phase !== 'writing' ? compactionDeferrals.get(entry.token) : undefined;
   const recovery = busy && entry.state !== 'committing' && !paused && (matchingWatch || reason)
     ? { phase, nextCheckAt: exhausted ? null : matchingWatch?.nextAt ?? null, attempts: matchingWatch?.attempts ?? 0, reason, slow: matchingWatch?.slow === true, ...(exhausted ? { exhausted: true } : {}) }
     : undefined;
@@ -8408,6 +8414,7 @@ function queueResumeCommand(sessionId: string, token: string): Command | null {
     return null;
   }
   rememberToken(sessionId, token);
+  compactionDeferrals.delete(token);
   const command = queue({ type: 'resume', sessionId, token });
   changed();
   return command;
@@ -11329,7 +11336,7 @@ const COMPACTION_PICKUPS: Record<CompactionPhase, { every: number; attempts: num
 };
 const compactionWatch = new Map<string, { token: string; releaseRefused?: string; phase: CompactionPhase; nextAt: number; attempts: number; backoffs?: number; told?: boolean; slow?: boolean; slowQueuedAt?: number; confirmedAt?: number; streamLost?: boolean; continuedFromSaved?: boolean }>();
 /**
- * Why the source page last stopped an automatic ticket's attempt before asking (#1643), by token.
+ * Why the page last stopped an automatic ticket before asking (#1643) or opening its Project, by token.
  * Kept until the next pickup lets the page try again, so the chat says it is held, not asking.
  */
 const compactionDeferrals = new Map<string, string>();
@@ -14221,6 +14228,7 @@ export function resetBridgeForTests(): void {
   refusalNoticedAt.clear();
   pickupWatch.clear();
   compactionWatch.clear();
+  compactionDeferrals.clear();
   // Re-armed rather than cleared: the seam stands in for a process that has just started
   // serving, which is exactly what the fence measures. Clearing it would leave the watchdog
   // permanently off in every suite that starts the bridge once and resets between tests.

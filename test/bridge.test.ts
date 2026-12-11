@@ -10881,6 +10881,24 @@ describe('targeted open', () => {
     expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
   });
 
+  it('shows the preserved Project draft as the opening blocker without abandoning the saved brief', async () => {
+    setBrowserOpener(async url => { opened.push(url); });
+    await pair();
+    const { sessionId, token } = await automaticCompactedSession('68888888-7777-8888-9999-abcdef012346', 'the saved brief');
+    const first = queueResume(sessionId, token)!;
+    await waitForOpened(1, 10_000);
+    await redeem(first.id, 'tab-1');
+    const reason = 'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.';
+    expect((await request('POST', '/commands/ack', { body: { id: first.id, client: 'tab-1', status: 'failed',
+      error: reason, detail: 'project-entry:transition-timeout:last=composer-not-ready:draft=other:clears=0:chips=0' } })).status).toBe(200);
+    expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', destinationSend: { state: 'not-attempted' } });
+    expect(resumeJobFor(sessionId)?.recovery).toMatchObject({ phase: 'opening', reason });
+    expect(pendingCommands().some(command => command.id === first.id)).toBe(false);
+    const second = queueResume(sessionId, token)!;
+    expect(resumeJobFor(sessionId)?.recovery?.reason).toBeUndefined();
+    expect((await redeem(second.id, 'tab-2')).text).toContain('the saved brief');
+  });
+
   // #2159 (2026-11-25, 2.1.55): a Compact & Resume failed on the Project entry and the log said only "ChatGPT
   // could not open the source Project", never which step. The page's reason was dropped when it was longer
   // than 146 characters or held a character outside the narrow set, and the reasons carry draft and chip evidence.
