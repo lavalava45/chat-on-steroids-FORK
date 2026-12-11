@@ -33,7 +33,9 @@ const rowSchema = z.object({
   // Retained after observation ends; attempted refers to a historical claim.
   readOnlyRound: z.boolean().optional(),
   requestedVersion, requestedFromVersion: requestedVersion, requestedTunnelKey: z.string().optional(),
-  requestedSchemaId: z.string().optional(), requestedStartupVersion: requestedVersion
+  requestedSchemaId: z.string().optional(), requestedStartupVersion: requestedVersion,
+  // The user's same-build request predates the stable post-maintenance declaration.
+  requestedAfterMaintenance: z.boolean().optional()
 }).refine(row => !!row.requestedVersion === !!row.requestedFromVersion);
 type Row = z.infer<typeof rowSchema>;
 const publications = new Map<PluginSurface, PluginPublication>();
@@ -41,6 +43,10 @@ const publicationScopes = new Map<PluginSurface, string>();
 // Exact local maintenance owns runtime admission. Refresh may not spend a
 // provider registration on the temporary declarations while that hold exists.
 const publicationSuspended = new Set<PluginSurface>();
+// A hold and release can both occur during one asynchronous disk write, even
+// when the catalog is unchanged. A hash or the final held flag cannot prove
+// that the browser authority survived that interval.
+const publicationEpochs = new Map<PluginSurface, object>();
 // A same-build request made during debounce belongs to this live publication
 // generation, not a later recurrence of its hash or an unproven restart.
 const deferredExplicit = new Map<PluginSurface, { publication: PluginPublication; rowId: string }>();
@@ -52,13 +58,13 @@ const legacyIdentity = (row: Row) => row.tunnelKey === undefined && row.appId !=
 const refreshableLegacy = (row: Row, publication: PluginPublication) => row.completedSchemaId === row.schemaId &&
   row.schemaId !== publication.schemaId && !row.manual && !row.parked && (!row.error || row.failure === 'inspection') && row.failure !== 'confirmation';
 const requestedHere = (row: Row) => row.requestedVersion === APP_VERSION && (row.requestedTunnelKey ?? row.tunnelKey) === scope(row.surface) &&
-  (legacyIdentity(row) || !row.requestedSchemaId ||
+  (row.requestedAfterMaintenance || legacyIdentity(row) || !row.requestedSchemaId ||
     (deferredExplicit.get(row.surface)?.rowId === row.id &&
       deferredExplicit.get(row.surface)?.publication === currentPublication(row.surface) &&
       currentPublication(row.surface)?.schemaId === row.requestedSchemaId));
 const legacyCheckCurrent = (row: Row) => !row.requestedSchemaId ||
   (requestedHere(row) && row.requestedSchemaId === currentPublication(row.surface)?.schemaId);
-const requestPending = (row: Row) => row.requestedFromVersion !== APP_VERSION || row.observe ||
+const requestPending = (row: Row) => row.requestedAfterMaintenance === true || row.requestedFromVersion !== APP_VERSION || row.observe ||
   (!!row.requestedSchemaId && !legacyIdentity(row) && row.requestedSchemaId !== row.schemaId) ||
   (!row.attempted && !row.readOnlyRound && !row.manual && !row.parked && row.completedSchemaId !== row.schemaId);
 function currentPublication(surface: PluginSurface): PluginPublication | undefined {
@@ -69,9 +75,10 @@ export function onPluginRefreshChange(listener: () => void): () => void { listen
 function changed(): void { for (const listener of listeners) listener(); }
 /** Only a successful external call under the same publication and connection can confirm use. */
 export function beginPluginToolCall(surface: PluginSurface): () => void {
-  const publication = currentPublication(surface), tunnelKey = scope(surface);
+  const publication = currentPublication(surface), tunnelKey = scope(surface), epoch = publicationEpochs.get(surface);
   return () => {
-    if (!publication || publications.get(surface) !== publication || publicationScopes.get(surface) !== tunnelKey || scope(surface) !== tunnelKey || responding.get(surface) === publication) return;
+    if (!publication || publicationSuspended.has(surface) || publicationEpochs.get(surface) !== epoch ||
+      publications.get(surface) !== publication || publicationScopes.get(surface) !== tunnelKey || scope(surface) !== tunnelKey || responding.get(surface) === publication) return;
     responding.set(surface, publication); changed();
   };
 }
@@ -235,11 +242,20 @@ function matches(tools: unknown, expected: PluginToolSchema[], surface: PluginSu
 /** Refresh can invalidate existing ChatGPT chats. Only a changed visible tool contract warrants it. */
 export function publishPluginSurface(surface: PluginSurface, connectorName: string, _version: string, _instructions: string, tools: PluginToolSchema[], maintenance = false): void {
   const wasSuspended = publicationSuspended.has(surface);
-  if (maintenance) publicationSuspended.add(surface); else publicationSuspended.delete(surface);
+  if (maintenance) {
+    // tools/list remains the truthful runtime catalog. Refresh has a different
+    // purpose: retain the last stable publication, never promote a temporary
+    // contract or destroy its exact pending explicit authorization.
+    if (!wasSuspended) { publicationEpochs.set(surface, {}); responding.delete(surface); }
+    publicationSuspended.add(surface);
+    return;
+  }
+  publicationSuspended.delete(surface);
   const candidate = { surface, connectorName, tools, schemaId: pluginSchemaFingerprint(tools) };
   const existing = publications.get(surface), tunnelKey = scope(surface);
   const restored = !existing || publicationScopes.get(surface) !== tunnelKey;
   const publication = existing?.schemaId === candidate.schemaId && existing.connectorName === connectorName && publicationScopes.get(surface) === tunnelKey ? existing : candidate;
+  if (existing !== publication || wasSuspended) publicationEpochs.set(surface, {});
   publicationScopes.set(surface, tunnelKey);
   if (existing !== publication) { responding.delete(surface); deferredExplicit.delete(surface); }
   const previous = settling.get(surface);
@@ -262,7 +278,7 @@ export function publishPluginSurface(surface: PluginSurface, connectorName: stri
     if (previous?.timer) clearTimeout(previous.timer);
     // Changes to an existing declaration wait for the last tool-shape edit, including edits
     // that reconnect the endpoint; initial enrollment waits only for the tunnel grace.
-    const readyAt = Math.max(previous ? Date.now() + PLUGIN_REFRESH_DEBOUNCE_MS : 0, graceUntil);
+    const readyAt = Math.max(previous || wasSuspended ? Date.now() + PLUGIN_REFRESH_DEBOUNCE_MS : 0, graceUntil);
     const next = { schemaId: publication.schemaId, readyAt, timer: undefined as ReturnType<typeof setTimeout> | undefined };
     settling.set(surface, next);
     const delayMs = Math.max(0, readyAt - Date.now());
@@ -271,7 +287,7 @@ export function publishPluginSurface(surface: PluginSurface, connectorName: stri
   } else if (restored) {
     // A reconnect can outlast the debounce. Its timer intentionally skipped the absent surface;
     // restoring that same declaration must deliver the wake, after the new tunnel's grace.
-    previous.readyAt = Math.max(previous.readyAt, graceUntil);
+    previous.readyAt = Math.max(previous.readyAt, graceUntil, wasSuspended ? Date.now() + PLUGIN_REFRESH_DEBOUNCE_MS : 0);
     due(previous, Math.max(0, previous.readyAt - Date.now()));
   } else if (wasSuspended && !maintenance) {
     // The final declaration may be the same one that was served during the
@@ -280,7 +296,11 @@ export function publishPluginSurface(surface: PluginSurface, connectorName: stri
     due(previous, Math.max(0, previous.readyAt - Date.now()));
   }
 }
-export function unpublishPluginSurface(surface: PluginSurface): void { publications.delete(surface); publicationScopes.delete(surface); publicationSuspended.delete(surface); deferredExplicit.delete(surface); responding.delete(surface); }
+export function unpublishPluginSurface(surface: PluginSurface, maintenance = false): void {
+  publications.delete(surface); publicationScopes.delete(surface); publicationEpochs.delete(surface);
+  if (maintenance) publicationSuspended.add(surface); else publicationSuspended.delete(surface);
+  deferredExplicit.delete(surface); responding.delete(surface);
+}
 /** The connectors whose plugin ChatGPT's own plugin page showed this app: they exist in ChatGPT. */
 export async function enrolledPluginSurfaces(): Promise<PluginSurface[]> {
   try { return (await rows()).filter(row => row.appId !== null && row.tunnelKey === scope(row.surface)).map(row => row.surface); }
@@ -293,7 +313,8 @@ export async function authorizedPluginRefreshPublications(automatic: boolean): P
   try {
     const current = await savedRows();
     return pluginRefreshPublications().filter(publication => !publicationSuspended.has(publication.surface) && current.some(row => row.surface === publication.surface &&
-      requestedHere(row) && (legacyIdentity(row) || row.schemaId === publication.schemaId || row.requestedSchemaId === publication.schemaId || row.requestedFromVersion !== APP_VERSION)));
+      requestedHere(row) && (row.requestedAfterMaintenance ? (settling.get(row.surface)?.readyAt ?? 0) <= Date.now() :
+        legacyIdentity(row) || row.schemaId === publication.schemaId || row.requestedSchemaId === publication.schemaId || row.requestedFromVersion !== APP_VERSION)));
   } catch { return []; }
 }
 export async function hasRequestedPluginRefresh(): Promise<boolean> {
@@ -393,12 +414,25 @@ export function confirmedPluginSchemas(): Partial<Record<PluginSurface, string>>
     row.tunnelKey === scope(row.surface) && row.appId && row.completedSchemaId && !row.manual && !row.error && !row.parked &&
     (!row.tunnelKey.startsWith('unbound:') || row.verifiedRun === runId) ? [[row.surface, row.completedSchemaId]] : []));
 }
+/** Bind an explicit request to an actual reconciled publication. Never restore
+ * a spent click when the stable declaration is the same one as before. */
+function bindExplicitRound(row: Row, publication?: PluginPublication): void {
+  delete row.requestedAfterMaintenance;
+  if (legacyIdentity(row)) row.requestedSchemaId = publication?.schemaId;
+  else delete row.requestedSchemaId;
+  if (legacyIdentity(row) || row.manual || row.attempted || row.readOnlyRound || row.completedSchemaId === row.schemaId) {
+    row.id = randomUUID(); row.observe = true; row.readOnlyRound = true;
+  } else clearInspectionFailure(row);
+}
+
 /** App IDs are stable connector identities. The browser must prove current installation. */
-function reconcileRows(current: Row[]): boolean {
+function reconcileRows(current: Row[], bindHeld = true): boolean {
   let changed = false;
   for (const publication of publications.values()) {
     if (currentPublication(publication.surface) !== publication || publicationSuspended.has(publication.surface)) continue;
     const stored = current.find(row => row.surface === publication.surface);
+    const heldRequest = !!stored?.requestedAfterMaintenance && requestedHere(stored);
+    if (heldRequest && (!bindHeld || (settling.get(publication.surface)?.readyAt ?? 0) > Date.now())) continue;
     // A transient catalog is not a new refresh round. In particular, preserve
     // a consumed receipt across A -> B -> A during the publication debounce.
     if (stored && stored.schemaId !== publication.schemaId &&
@@ -415,6 +449,7 @@ function reconcileRows(current: Row[]): boolean {
       (!!stored.parked || stored.completedSchemaId !== stored.schemaId || (!!stored.error && stored.failure !== 'inspection'));
     if (superseded) logInfo(`plugin refresh starts over surface=${publication.surface}: an old build's receipt for an earlier schema failed`);
     if (stored && legacyIdentity(stored) && !superseded) {
+      if (heldRequest) { bindExplicitRound(stored, publication); changed = true; }
       // A disconnected explicit request can adopt its first live publication once.
       if (stored.observe && requestedHere(stored) && !stored.requestedSchemaId) {
         stored.requestedSchemaId = publication.schemaId; changed = true;
@@ -423,6 +458,7 @@ function reconcileRows(current: Row[]): boolean {
     }
     const found = stored?.tunnelKey === scope(publication.surface) ? stored : undefined;
     if (found?.schemaId === publication.schemaId) {
+      if (heldRequest) { bindExplicitRound(found, publication); changed = true; }
       if (found.requestedVersion === APP_VERSION && found.requestedFromVersion !== APP_VERSION) {
         found.requestedFromVersion = APP_VERSION; changed = true;
       }
@@ -443,17 +479,27 @@ function reconcileRows(current: Row[]): boolean {
       next.requestedTunnelKey = found.requestedTunnelKey;
       next.requestedStartupVersion = found.requestedStartupVersion;
     }
+    if (heldRequest && stored) {
+      next.requestedVersion = stored.requestedVersion;
+      next.requestedFromVersion = stored.requestedFromVersion;
+      next.requestedTunnelKey = stored.requestedTunnelKey;
+      next.requestedStartupVersion = stored.requestedStartupVersion;
+      bindExplicitRound(next, publication);
+    }
     if (stored) current[current.indexOf(stored)] = next; else current.push(next);
     changed = true;
   }
   return changed;
 }
 /** An explicit round does not enable the automatic preference or retry an ambiguous click. */
-export function requestPluginRefreshes(version: string, surfaces: PluginSurface[] = [...publications.keys()]): Promise<void> {
+export function requestPluginRefreshes(version: string, surfaces: PluginSurface[] = [...new Set([...publications.keys(), ...publicationSuspended])]): Promise<void> {
+  const heldAtRequest = new Set(surfaces.filter(surface => publicationSuspended.has(surface)));
   return serial(async () => {
     const target = requestedVersion.unwrap().parse(version);
     const current = await rows();
-    reconcileRows(current);
+    // Binding a held request is the job of the pending-work transaction.
+    // An unrelated explicit request must not consume that deferred intent.
+    reconcileRows(current, false);
     const deferred = new Map<PluginSurface, { publication: PluginPublication; rowId: string }>();
     for (const surface of surfaces) if (!current.some(row => row.surface === surface && (row.tunnelKey === scope(surface) || legacyIdentity(row)))) {
       const next: Row = { surface, tunnelKey: scope(surface), observe: false, schemaId: '', id: randomUUID(), appId: null, completedSchemaId: null, attempted: false, manual: false };
@@ -464,6 +510,17 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
       if (!surfaces.includes(row.surface)) continue;
       row.requestedTunnelKey = scope(row.surface);
       const publication = currentPublication(row.surface);
+      if (target === APP_VERSION && (heldAtRequest.has(row.surface) || publicationSuspended.has(row.surface) ||
+          row.requestedAfterMaintenance)) {
+        // Persist intent, not the temporary tools/list contract. Reconcile
+        // once, against the first settled publication on this exact tunnel.
+        row.requestedAfterMaintenance = true;
+        row.requestedVersion = target; row.requestedFromVersion = APP_VERSION;
+        delete row.requestedSchemaId;
+        delete row.requestedStartupVersion;
+        continue;
+      }
+      delete row.requestedAfterMaintenance;
       if (target === APP_VERSION && !legacyIdentity(row) && publication && row.schemaId && row.schemaId !== publication.schemaId) {
         // Reconciliation is waiting for a stable catalog. Keep the old click
         // receipt; authorize only the exact declaration the user requested.
@@ -474,18 +531,10 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
         deferred.set(row.surface, { publication, rowId: row.id });
         continue;
       }
-      if (target === APP_VERSION && legacyIdentity(row)) row.requestedSchemaId = currentPublication(row.surface)?.schemaId;
-      else delete row.requestedSchemaId;
+      delete row.requestedSchemaId;
       delete row.requestedStartupVersion;
-      if (target === APP_VERSION && (legacyIdentity(row) || row.manual || row.attempted || row.readOnlyRound || row.completedSchemaId === row.schemaId)) {
-        // A fresh explicit observation may open its own helper after the old one was closed.
-        // Keep the consumed click/manual flags: a new page identity grants no new Refresh.
-        row.id = randomUUID(); row.observe = true; row.readOnlyRound = true; row.requestedVersion = target; row.requestedFromVersion = APP_VERSION; continue;
-      }
       row.requestedVersion = target; row.requestedFromVersion = APP_VERSION;
-      if (target === APP_VERSION) {
-        clearInspectionFailure(row);
-      }
+      if (target === APP_VERSION) bindExplicitRound(row, publication);
     }
     await save(current);
     for (const surface of surfaces) {
@@ -500,13 +549,18 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
   return serial(async () => {
     if (!automatic && !await hasRequestedPluginRefresh()) return [];
     const current = await rows();
+    const deferredBindings = current.flatMap(row => {
+      const publication = currentPublication(row.surface);
+      return row.requestedAfterMaintenance && requestedHere(row) && publication
+        ? [{ before: structuredClone(row), publication, epoch: publicationEpochs.get(row.surface) }] : [];
+    });
     let changed = reconcileRows(current);
     // The bridge supplies a build only for the actual companion matching this
     // app's shipped extension. A same-version rebuild can fix a parked reader.
     // Reopen only unfinished pre-claim inspection, once per build, after scope
     // and current publication have been reconciled. Keep irreversible receipts.
     if (extensionBuild) for (const row of current) {
-      if (publicationSuspended.has(row.surface) || (!automatic && !requestedHere(row)) || !row.parked || row.attempted || row.readOnlyRound || row.manual || row.observe ||
+      if (publicationSuspended.has(row.surface) || row.requestedAfterMaintenance && requestedHere(row) || (!automatic && !requestedHere(row)) || !row.parked || row.attempted || row.readOnlyRound || row.manual || row.observe ||
         row.failure !== 'inspection' || row.completedSchemaId === row.schemaId ||
         row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId ||
         row.parkedByBuild === extensionBuild) continue;
@@ -518,12 +572,26 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
       logInfo(`plugin refresh unparked surface=${row.surface} for extension build ${extensionBuild}`);
     }
     if (changed) {
-      await save(current);
+      // Binding the deferred intent is also a durable admission boundary.
+      // If another hold wins while we write, no helper was issued: retain
+      // that same user request for the next settled publication.
+      let failed = false, writeError: unknown;
+      try { await save(current); } catch (error) { failed = true; writeError = error; }
+      let restored = false;
+      for (const { before, publication, epoch } of deferredBindings) {
+        const index = current.findIndex(row => row.surface === before.surface);
+        if (index < 0 || current[index]!.requestedAfterMaintenance ||
+            (!failed && publicationStillValid(publication, epoch))) continue;
+        current[index] = before;
+        restored = true;
+      }
+      if (restored) { await save(current); wakeBrowserWork(); }
+      if (failed) throw writeError;
       logInfo(`plugin refresh pending observed ${current.filter(row => !row.manual && row.completedSchemaId !== row.schemaId).map(row => `surface=${row.surface} schema=${row.schemaId.slice(0, 12)} dueInMs=${Math.max(0, (settling.get(row.surface)?.readyAt ?? 0) - Date.now())}`).join(' ')}`);
     }
     return current.flatMap(row => {
       const publication = currentPublication(row.surface);
-      if (!publication || publicationSuspended.has(row.surface) || (!automatic && !requestedHere(row)) || (settling.get(row.surface)?.readyAt ?? 0) > Date.now()) return [];
+      if (!publication || publicationSuspended.has(row.surface) || row.requestedAfterMaintenance && requestedHere(row) || (!automatic && !requestedHere(row)) || (settling.get(row.surface)?.readyAt ?? 0) > Date.now()) return [];
       if (legacyIdentity(row)) return legacyCheckCurrent(row) && (row.observe || refreshableLegacy(row, publication) || (!row.error && !row.parked))
         ? [{ ...structuredClone(publication), id: row.id, appId: row.appId, ...(!refreshableLegacy(row, publication) ? { observeOnly: true } : {}) }] : [];
       return row.tunnelKey === scope(row.surface) && publication.schemaId === row.schemaId && (row.observe || (!row.attempted && !row.readOnlyRound && !row.manual && !row.parked && row.completedSchemaId !== row.schemaId))
@@ -564,9 +632,47 @@ function provesLegacyTunnel(row: Row, input: Identity & Enrollment): boolean {
 }
 function exact(current: Row[], identity: Identity, allowLegacy = false): Row | undefined {
   if (!app.safeParse(identity.appId).success) return;
-  return current.find(row => row.id === identity.id && !!currentPublication(row.surface) &&
+  return current.find(row => row.id === identity.id && !publicationSuspended.has(row.surface) &&
+    !(row.requestedAfterMaintenance && requestedHere(row)) && !!currentPublication(row.surface) &&
     ((allowLegacy && legacyIdentity(row) && legacyCheckCurrent(row)) || (row.tunnelKey === scope(row.surface) && currentPublication(row.surface)?.schemaId === row.schemaId)) &&
     (settling.get(row.surface)?.readyAt ?? 0) <= Date.now());
+}
+/** A rejected, not-yet-issued claim can restore the original authority. A
+ * previously issued click can only earn a fresh read-only observation. */
+function deferInterruptedObservation(row: Row): boolean {
+  if (row.tunnelKey !== scope(row.surface) || !row.appId || !row.attempted || row.manual ||
+      row.readOnlyRound || row.observe || row.error || row.completedSchemaId === row.schemaId) return false;
+  row.id = randomUUID();
+  row.observe = true; row.readOnlyRound = true;
+  return true;
+}
+function publicationInterrupted(row: Row): boolean {
+  return publicationSuspended.has(row.surface) || !currentPublication(row.surface) ||
+    (settling.get(row.surface)?.readyAt ?? 0) > Date.now();
+}
+function publicationStillValid(publication: PluginPublication, epoch: object | undefined): boolean {
+  return !publicationSuspended.has(publication.surface) && publicationEpochs.get(publication.surface) === epoch &&
+    currentPublication(publication.surface) === publication;
+}
+async function restoreInterruptedWrite(current: Row[], row: Row, before: Row, observeOnly = false): Promise<void> {
+  if (!observeOnly || !deferInterruptedObservation(before)) before.id = randomUUID();
+  current[current.indexOf(row)] = before;
+  const deferred = deferredExplicit.get(row.surface);
+  await save(current);
+  if (deferred && deferredExplicit.get(row.surface) === deferred && deferred.rowId === row.id)
+    deferredExplicit.set(row.surface, { ...deferred, rowId: before.id });
+  changed();
+  wakeBrowserWork();
+}
+async function savePublicationWrite(current: Row[], row: Row, before: Row, observeOnly = false): Promise<void> {
+  try { await save(current); }
+  catch (error) {
+    // writeDurableNow keeps failed writes queued for retry. Supersede that
+    // staged authority with the safe snapshot before returning an error:
+    // the browser never received permission from this call.
+    await restoreInterruptedWrite(current, row, before, observeOnly);
+    throw error;
+  }
 }
 /** Commit one attempted click before the browser acts. A crash never re-arms it. */
 export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurrent?: boolean }, automatic = true): Promise<boolean> {
@@ -594,18 +700,26 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
     if (current.some(other => other !== row && other.appId === input.appId)) return false;
     const isCurrent = matches(input.tools, publication.tools, row.surface);
     if (input.alreadyCurrent === true ? !isCurrent : isCurrent) return false;
+    const before = structuredClone(row);
+    const publicationEpoch = publicationEpochs.get(row.surface);
     if (legacy) { row.tunnelKey = scope(row.surface); row.schemaId = publication.schemaId; row.observe = false; }
     row.appId = input.appId; row.attempted = true;
     row.readOnlyRound = input.alreadyCurrent === true;
     delete row.error;
     delete row.failure;
-    notePluginInstalled(row.surface);
     // Enrollment/migration may find the installed declaration already current. Record
     // that observation without clicking Refresh or manufacturing a new plugin version.
     if (input.alreadyCurrent) { row.verifiedRun = runId; row.completedSchemaId = row.schemaId; row.manual = false; row.observe = false; delete row.parked; delete row.parkedBy; delete row.parkedByBuild; delete row.failures; }
-    await save(current);
+    // The browser has not received permission. If invalidated, undo only
+    // this unissued attempt under the same serial owner and retire its ID.
+    await savePublicationWrite(current, row, before);
+    if (!publicationStillValid(publication, publicationEpoch)) {
+      await restoreInterruptedWrite(current, row, before);
+      return false;
+    }
+    notePluginInstalled(row.surface);
     logInfo(`plugin refresh ${input.alreadyCurrent ? 'observed current' : 'claimed'} surface=${row.surface} expected=${row.schemaId.slice(0, 12)} observed=${pluginSchemaFingerprint(input.tools).slice(0, 12)} tools=${input.tools.length}`);
-    return input.alreadyCurrent === true || (!publicationSuspended.has(row.surface) && currentPublication(row.surface) === publication);
+    return true;
   });
 }
 /**
@@ -627,13 +741,18 @@ export function requireManualPluginRefresh(input: Identity & Enrollment & { erro
       : row.observe || row.readOnlyRound || row.attempted || row.manual || row.completedSchemaId === row.schemaId) return false;
     if (row.appId ? row.appId !== input.appId : !enrolls(row, publication, input)) return false;
     if (current.some(other => other !== row && other.appId === input.appId) || matches(input.tools, publication.tools, row.surface)) return false;
+    const before = structuredClone(row), publicationEpoch = publicationEpochs.get(row.surface);
     if (legacy) { row.tunnelKey = scope(row.surface); row.schemaId = publication.schemaId; row.observe = false; row.attempted = false; }
     row.appId = input.appId;
     row.manual = true;
     delete row.failure;
-    notePluginInstalled(row.surface);
     row.error = input.error.slice(0, 200);
-    await save(current);
+    await savePublicationWrite(current, row, before);
+    if (!publicationStillValid(publication, publicationEpoch)) {
+      await restoreInterruptedWrite(current, row, before);
+      return false;
+    }
+    notePluginInstalled(row.surface);
     logWarn(`plugin refresh requires manual action surface=${row.surface}: ${row.error}`);
     return true;
   });
@@ -641,10 +760,20 @@ export function requireManualPluginRefresh(input: Identity & Enrollment & { erro
 export function completePluginRefresh(input: Identity & { tools: unknown; versionId?: string }): Promise<boolean> {
   return serial(async () => {
     const current = await rows(); const row = exact(current, input);
-    if (!row || row.manual || row.observe || row.readOnlyRound || row.failure === 'inspection' || !row.attempted || row.appId !== input.appId || !matches(input.tools, publications.get(row.surface)!.tools, row.surface)) return false;
+    if (!row) {
+      const interrupted = current.find(candidate => candidate.id === input.id && candidate.appId === input.appId && publicationInterrupted(candidate));
+      if (interrupted && deferInterruptedObservation(interrupted)) { await save(current); changed(); wakeBrowserWork(); }
+      return false;
+    }
+    if (row.manual || row.observe || row.readOnlyRound || row.failure === 'inspection' || !row.attempted || row.appId !== input.appId || !matches(input.tools, publications.get(row.surface)!.tools, row.surface)) return false;
+    const before = structuredClone(row), publication = publications.get(row.surface)!, publicationEpoch = publicationEpochs.get(row.surface);
     row.completedSchemaId = row.schemaId; row.verifiedRun = runId; row.observe = false; delete row.error; delete row.failure;
     if (input.versionId) row.versionId = input.versionId.slice(0, 200);
-    await save(current);
+    await savePublicationWrite(current, row, before, true);
+    if (!publicationStillValid(publication, publicationEpoch)) {
+      await restoreInterruptedWrite(current, row, before, true);
+      return false;
+    }
     logInfo(`plugin refresh confirmed surface=${row.surface} schema=${row.schemaId.slice(0, 12)}`);
     return true;
   });
@@ -652,8 +781,16 @@ export function completePluginRefresh(input: Identity & { tools: unknown; versio
 export function failPluginRefresh(input: { id: string; error: string; extensionBuild?: string | null; appId?: unknown; tools?: unknown }): Promise<boolean> {
   return serial(async () => {
     const current = await rows(); const row = current.find(row => row.id === input.id);
+    if (row && publicationInterrupted(row)) {
+      // Never count a failed helper during a temporary hold as a failed
+      // inspection. A click already granted still owns its irreversible
+      // receipt; reobserve it on the stable schema rather than click again.
+      if (!deferInterruptedObservation(row)) return false;
+      await save(current); changed(); wakeBrowserWork();
+      return true;
+    }
     const legacy = row && legacyIdentity(row);
-    if (!row || !currentPublication(row.surface) || (legacy ? !legacyCheckCurrent(row) :
+    if (!row || publicationSuspended.has(row.surface) || row.requestedAfterMaintenance && requestedHere(row) || !currentPublication(row.surface) || (legacy ? !legacyCheckCurrent(row) :
       row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId || (row.completedSchemaId === row.schemaId && !row.observe))) return false;
     // Only claimPluginRefresh records an attempted click. Pre-claim failures remain
     // diagnostic errors, distinct from an ambiguous post-click outcome. Existing
@@ -688,4 +825,4 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
 }
 /** Tests that are not about tunnel timing publish surfaces as if their tunnel were long live. */
 export function setPluginRefreshTunnelGraceForTests(ms: number): void { tunnelGraceMs = ms; }
-export function resetPluginRefreshForTests(): void { for (const row of settling.values()) if (row.timer) clearTimeout(row.timer); settling.clear(); publications.clear(); publicationScopes.clear(); publicationSuspended.clear(); deferredExplicit.clear(); responding.clear(); savedCache = null; chain = Promise.resolve(); }
+export function resetPluginRefreshForTests(): void { for (const row of settling.values()) if (row.timer) clearTimeout(row.timer); settling.clear(); publications.clear(); publicationScopes.clear(); publicationSuspended.clear(); publicationEpochs.clear(); deferredExplicit.clear(); responding.clear(); savedCache = null; chain = Promise.resolve(); }

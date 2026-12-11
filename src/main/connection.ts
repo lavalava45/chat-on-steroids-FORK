@@ -314,13 +314,17 @@ function updateSurface(id: SurfaceId, next: Partial<SurfaceStatus>): void {
 }
 
 export function refreshPluginPublication(id: SurfaceId): void {
+  const maintenance = id === 'plugins' && pluginManager.publicationMaintenanceActive();
   // Installing no external plugins must not create browser maintenance work for existing users.
   // Once enrolled, an empty declaration still matters: it withdraws previously enabled tools.
-  if (id === 'plugins' && !pluginManager.tools().length && !pluginRefreshPublications().some(row => row.surface === id)) return;
+  if (id === 'plugins' && !maintenance && !pluginManager.tools().length && !pluginRefreshPublications().some(row => row.surface === id)) {
+    unpublishPluginSurface(id);
+    return;
+  }
   const surface = describeSurfaces().find(entry => entry.id === id);
-  if (!endpoint || surface?.state !== 'live' || !surface.available) { unpublishPluginSurface(id); return; }
+  if (!endpoint || surface?.state !== 'live' || !surface.available) { unpublishPluginSurface(id, maintenance); return; }
   endpoint.publication?.(id, (name, version, instructions, tools) =>
-    publishPluginSurface(id, name, version, instructions, tools, id === 'plugins' && pluginManager.publicationMaintenanceActive()));
+    publishPluginSurface(id, name, version, instructions, tools, maintenance));
 }
 
 /** Projects a whole-connection tunnel report onto one connector card. */
@@ -664,7 +668,7 @@ function disconnectImpl(endpointForceAfterMs?: number): Promise<void> {
 }
 
 async function disconnectResources(endpointForceAfterMs?: number): Promise<void> {
-  for (const surface of SURFACE_LIST) unpublishPluginSurface(surface.id);
+  for (const surface of SURFACE_LIST) unpublishPluginSurface(surface.id, surface.id === 'plugins' && pluginManager.publicationMaintenanceActive());
   // Invalidate callbacks first; stopping a child can itself cause exit/health events.
   retireConnectionLossReporters();
   connectionGeneration += 1;
