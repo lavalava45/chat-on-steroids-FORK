@@ -800,8 +800,8 @@ describe('native Project entry readiness', () => {
   // ChatGPT may also put the draft back after it was cleared, so one clear is not enough.
   it.each([
     ['a brief an earlier page of this tab typed', 0, true],
-    ['that brief put back twice while the source turns are still going away', 2, true],
-    ['that brief put back four times (it stops, so a busy page cannot loop forever)', 4, false]
+    ['that brief offered back twice while the source turns are still going away', 2, true],
+    ['that brief offered back four times before the source turns leave', 4, true]
   ] as const)('on the Project home, clears %s', async (_name, restores, cleared) => {
     const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
     const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
@@ -824,6 +824,7 @@ describe('native Project entry readiness', () => {
     dom.window.eval(source);
     api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
     const put = () => box.replaceChildren(...brief.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    let clearedBeforeSourceGone = false;
     const link = sourceLink();
     link.addEventListener('click', event => {
       event.preventDefault();
@@ -831,13 +832,16 @@ describe('native Project entry readiness', () => {
       put();
       // The source chat's turns are still on the page for a moment, and ChatGPT puts the draft back meanwhile.
       user('Earlier turn');
-      for (let index = 1; index <= restores; index++) setTimeout(() => { if (box.textContent === '') put(); }, 400 * index);
+      for (let index = 1; index <= restores; index++) setTimeout(() => {
+        if (box.textContent === '') { clearedBeforeSourceGone = true; put(); }
+      }, 400 * index);
       setTimeout(() => { document.querySelector('[data-testid="conversation-turn-1"]')?.remove(); }, 400 * (restores + 1));
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
     await vi.advanceTimersByTimeAsync(12_500);
     expect(await entered).toBe(cleared);
+    expect(clearedBeforeSourceGone).toBe(false);
     // The app knows this brief and still gave up: the reason says it was the limit on clears, not the recognition.
     if (!cleared) expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:draft=brief-own:clears=3:chips=0:len=\d+:typed=\d+(:lens=\d+(\/\d+)*)?$/));
   });

@@ -9990,13 +9990,18 @@ describe('delivering a bootstrap', () => {
    */
   it('runs the full lifecycle cleanup when the command queue overflows', async () => {
     await pair();
+    const resumes = await Promise.all(Array.from({ length: 20 }, async () => {
+      const from = randomUUID();
+      const session = await createSession({ conversationId: from });
+      return { sessionId: session.id, token: await readyContinuation(session.id, 'overflow brief', from) };
+    }));
     spawn({ workers: [{ task: 'the worker that gets pushed out of the queue' }], caller: { conversationId: PRIME_CHAT } });
     expect(swarmState().agents.find((info) => info.id === 'worker-1')!.state).toBe('invited');
     expect(pendingWorkerSpawns().map((worker) => worker.id)).toEqual(['worker-1']);
 
     // MAX_COMMANDS is 20, and the worker's command is the oldest, so it is the one pushed
     // out by the twenty-first entry.
-    for (let n = 0; n < 20; n++) queueResume(`overflow-session-${n}`, `overflow-handoff-${n}`);
+    for (const { sessionId, token } of resumes) expect(queueResume(sessionId, token)).not.toBeNull();
 
     expect(pendingCommands().some((command) => command.what === `worker:${currentRunId()}:worker-1`)).toBe(false);
     expect(pendingCommands()).toHaveLength(20);
@@ -10038,6 +10043,11 @@ describe('delivering a bootstrap', () => {
 
   it('keeps a dropped worker transport durable until the failed broker state is durable', async () => {
     await pair();
+    const resumes = await Promise.all(Array.from({ length: 20 }, async () => {
+      const from = randomUUID();
+      const session = await createSession({ conversationId: from });
+      return { sessionId: session.id, token: await readyContinuation(session.id, 'overflow brief', from) };
+    }));
     spawn({ workers: [{ task: 'overflow crash-order worker' }], caller: { conversationId: PRIME_CHAT } });
     await waitForOpened(1);
     const workerCommand = pendingCommands().find((entry) => entry.what === `worker:${currentRunId()}:worker-1`)!;
@@ -10056,7 +10066,7 @@ describe('delivering a bootstrap', () => {
       // The 21st command drops the oldest worker bootstrap. Live delivery should stop at once,
       // but disk must retain that old transport until the failed worker/dormant owner snapshot
       // held above has crossed its independent durability boundary.
-      for (let n = 0; n < 20; n++) queueResume(`crash-order-session-${n}`, `crash-order-token-${n}`);
+      for (const { sessionId, token } of resumes) expect(queueResume(sessionId, token)).not.toBeNull();
       await gate.entered;
       expect(pendingCommands().some((entry) => entry.id === workerCommand.id)).toBe(false);
       expect(swarmState().running).toBe(false);
@@ -10426,19 +10436,25 @@ describe('targeted open', () => {
     });
     // Deliberately not paired and never polled: this is the "Chrome closed, no ChatGPT
     // tab, extension asleep" case, and the open has to happen anyway.
-    const command = queueResume('session-open', 'handoff-open')!;
+    const from = randomUUID();
+    const session = await createSession({ conversationId: from });
+    const token = await readyContinuation(session.id, 'open immediately', from);
+    const command = queueResume(session.id, token)!;
 
     await waitForOpened(1);
     expect(opened).toEqual([commandUrl(command.id)]);
     expect(commandUrl(command.id)).toContain(`clf=${command.id}`);
-    expect(resumeJobFor('session-open')).toBeNull();
+    expect(resumeJobFor(session.id)?.stage).toBe('opening');
   });
 
   it('ends a browser-open rejection immediately rather than blocking the command queue', async () => {
     setBrowserOpener(async () => {
       throw new Error('no browser');
     });
-    queueResume('session-nobrowser', 'handoff-nobrowser');
+    const from = randomUUID();
+    const session = await createSession({ conversationId: from });
+    const token = await readyContinuation(session.id, 'no browser', from);
+    expect(queueResume(session.id, token)).not.toBeNull();
     // The lease write and opener rejection are both asynchronous.
     await vi.waitFor(() => expect(pendingCommands()).toEqual([]));
 
@@ -10524,9 +10540,12 @@ describe('targeted open', () => {
     setBrowserOpener(async (url) => {
       opened.push(url);
     });
-    const first = queueResume('session-once', 'handoff-1')!;
-    const second = queueResume('session-once', 'handoff-1')!;
-    const third = queueResume('session-once', 'handoff-1')!;
+    const from = randomUUID();
+    const session = await createSession({ conversationId: from });
+    const token = await readyContinuation(session.id, 'open once', from);
+    const first = queueResume(session.id, token)!;
+    const second = queueResume(session.id, token)!;
+    const third = queueResume(session.id, token)!;
 
     expect(second.id).toBe(first.id);
     expect(third.id).toBe(first.id);
