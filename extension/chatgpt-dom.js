@@ -2123,13 +2123,12 @@ var CLF_DOM = (() => {
 
   function composer() {
     return safe(() => {
-      const classic = [...document.querySelectorAll('#prompt-textarea')].filter(composerCssVisible);
-      if (classic.length) return classic.length === 1 ? classic[0] : null;
       // The current rich editor can remount before its surrounding form regains
       // data-chatgpt-composer. Accept that stable editor identity, but only while
-      // the visible candidate remains unique.
+      // the visible candidate remains unique across both native editor shapes.
+      // A retained legacy editor is not authority over the new rich editor.
       const candidates = [...document.querySelectorAll(
-        'form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
+        '#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
         'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
       )]
         .filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown,[hidden],[aria-hidden="true"],[inert]`) &&
@@ -4493,15 +4492,15 @@ var CLF_DOM = (() => {
         // an empty, writable editor is; the caller still refuses to send while a chat id remains.
         // Turns of the earlier pages ChatGPT keeps mounted, undisplayed, are not on this page.
         if (clicked && projectHomeId() === entry.id) {
-          if (!composer()?.isConnected || !composerSubmitReady()) {
+          if (turns().some(turn => !onKeptPage(turn.node))) {
+            lastObservation = 'source-turns-remain';
+            return;
+          }
+          if (!composer()?.isConnected || !composerSubmitReady() || hasComposerAttachments()) {
             // An earlier brief of the app's own that ChatGPT kept in this Project home (#2068).
             // ChatGPT can restore the draft after it was emptied, so this may happen again, a few times only.
             if (residueClears < 3 && clearResumeResidue()) { residueClears++; return check(); }
             lastObservation = `composer-not-ready:draft=${draftEvidence()}:clears=${residueClears}:chips=${mentionChipCount()}${draftSize()}`;
-            return;
-          }
-          if (turns().some(turn => !onKeptPage(turn.node))) {
-            lastObservation = 'source-turns-remain';
             return;
           }
           return finish(true);

@@ -11022,15 +11022,82 @@ describe('targeted open', () => {
     }
   });
 
+  it('commits the same automatic Project handoff after seven pre-Send opening failures without another summary or duplicate chat', async () => {
+    vi.useFakeTimers();
+    try {
+      setBrowserOpener(async url => { opened.push(url); });
+      await pair();
+      const source = '91919191-1111-4222-8333-444444444445';
+      const project = 'g-p-11111111222233334444555555555555';
+      const destination = '91919191-1111-4222-8333-444444444446';
+      const session = await createSession({ conversationId: source, title: 'Automatic Project entry' });
+      await sessionStoreModule.appendEvent(session.id, { time: Date.now(), source: 'app', kind: 'note', message: { text: 'Original history', chars: 16, truncated: false } });
+      const ticket = await openContinuationNow(session.id, source, true, project);
+      expect(await attachSummary(ticket.token, SAMPLE_BRIEF)).not.toBeNull();
+      const token = ticket.token, handoffId = continuationByToken(token)!.handoffId;
+      const resumes = () => pendingCommands().filter(entry => entry.what === `resume:${session.id}`);
+      expect(queueResume('different-session', token)).toBeNull();
+      expect(queueResume(session.id, 'unknown-token')).toBeNull();
+      const first = queueResume(session.id, token)!;
+      const attempts: string[] = [];
+      let text: string | undefined;
+      async function claim(id: string) {
+        const client = 'tab-' + id;
+        const r = await request('POST', '/commands/redeem', { body: { id, client, conversationId: source, projectEntry: true } });
+        expect(r.status).toBe(200);
+        expect(r.body.command.projectEntry).toEqual({ id: project, sourceConversationId: source });
+        if (text === undefined) text = r.body.command.text;
+        expect(r.body.command.text).toBe(text);
+        return client;
+      }
+      let id = first.id;
+      for (let n = 0; n < 7; n++) {
+        attempts.push(id);
+        const client = await claim(id);
+        const kind = n === 4 ? 'no-editor' : 'other';
+        const ack = await request('POST', '/commands/ack', { body: { id, client, status: 'failed', error: 'Nothing sent',
+          detail: `project-entry:transition-timeout:last=composer-not-ready:draft=${kind}:clears=0:chips=0` } });
+        expect(ack.status).toBe(200);
+        expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', handoffId, destinationSend: { state: 'not-attempted' } });
+        expect((await getSession(session.id))?.conversationId).toBe(source);
+        expect(resumes()).toHaveLength(0);
+        await sweepStaleSwarm(Date.now());
+        for (let step = 0; !resumes().length && step < 13; step++) {
+          await vi.advanceTimersByTimeAsync(5 * 60_000);
+          await sweepStaleSwarm(Date.now());
+        }
+        expect(resumes()).toHaveLength(1);
+        id = resumes()[0]!.id;
+      }
+      expect(new Set([...attempts, id]).size).toBe(8);
+      const client = await claim(id);
+      expect((await request('POST', '/compact', { body: { token, commandId: id, client, destinationAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { token, commandId: id, client, destinationDispatch: true } })).body.armed).toBe(true);
+      const marked = await request('POST', '/compact', { body: { conversationId: destination, token, destinationMessageId: 'accepted-resume' } });
+      expect(marked.status).toBe(200);
+      expect(continuationByToken(token)).toMatchObject({ state: 'committed', handoffId, to: destination });
+      const ack = await request('POST', '/commands/ack', { body: { id, client, status: 'sent', conversationId: destination } });
+      expect(ack.body.committed).toBe(true);
+      expect((await getSession(session.id))?.conversationId).toBe(destination);
+      const history = await readEvents(session.id);
+      expect(history.filter(event => event.kind === 'note' && event.message.text === 'Original history')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect(resumes()).toHaveLength(0);
+      expect(queueResume(session.id, token)).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('withdraws a cancelled resume so no tab opens for it afterwards', async () => {
     setBrowserOpener(async (url) => {
       opened.push(url);
     });
     await pair();
-    const command = queueResume('session-cancel', 'handoff-cancel')!;
+    const { sessionId, token } = await compactedSession('91919191-1111-4222-8333-444444444447', 'cancel this brief');
+    const command = queueResume(sessionId, token)!;
     await waitForOpened(1);
 
-    expect(cancelResume('session-cancel')).toBe(true);
+    expect(cancelResume(sessionId)).toBe(true);
     expect(pendingCommands()).toEqual([]);
 
     // The tab is already open on the marker, and this is what it finds when it redeems:

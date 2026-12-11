@@ -137,8 +137,6 @@ import {
   recordAgentMessage,
   recordChatObservations,
   recordRequestEvidence,
-  recordNote,
-  notifyChanged,
   recordAppNote,
   recordProgress,
   ResumeDestinationPendingError,
@@ -8431,7 +8429,12 @@ export function queueResume(sessionId: string, token: string): BridgeCommand | n
 }
 
 function queueResumeCommand(sessionId: string, token: string): Command | null {
-  const state = continuationByToken(token)?.state;
+  const entry = continuationByToken(token);
+  // A delayed capture/queue caller can outlive the retained terminal receipt.
+  // Missing custody is not a fresh continuation, nor may another session's
+  // token reserve this session's replacement tab.
+  if (!entry || entry.sessionId !== sessionId || !entry.handoffId) return null;
+  const state = entry.state;
   if (state === 'committed' || state === 'aborted') {
     // Capture retries can retrieve a stored handoff after its transport is gone.
     // Keep an existing ACK owed to the original page, but never queue or select it again.
