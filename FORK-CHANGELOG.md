@@ -4,6 +4,13 @@
 
 Записывать дату, ревизию, изменение, проверку (команда/набор, результат), связь с roadmap, остаточный блокер. Различать локально проверенный код, собранный пакет и живую приёмку. Если работа частична, фиксировать проверенную часть и оставлять открытый критерий в roadmap. План, queued, чтение, запущенная команда или неподтверждённая подпись не являются выполненной задачей. При добавлении записей использовать обратную хронологию.
 
+## 2026-12-11 — Fully verified autonomous compaction acceptance package
+
+- Runtime source `9355d3d5d`, verification revision `7da4f3e8b` (only test adapter differs), upstream `bbbcbfa63`, extension `3d04f81bc804`. Includes `2fe9223de`, `a148ebfb5` and all earlier fixes. Distinguish mounted-but-inactive composer from missing composer so model catalog and desktop delivery do not falsely consider a retained editor absent.
+- Full `npm run verify` exit 0: 13,789 passed, 195 skipped, 0 failed; 542 files passed, 16 skipped. Log `migration/verify-autocompaction-final-7da4f3e8b.log`. Prior verification failures were corrected in implementation and test fixtures before this final run. No live browser acceptance claimed.
+- Package `releases/testing/2.1.59-autocompaction-9355d3d5d`: native smoke before/after relocation PASS, exact 358 compiled and 33 extension files, all 316 package SHA-256 verified. Selected/candidate and build/current now refer to new package; running `ea33da4f5` retained as rollback. Both Describe checks PASS. Previous manifests preserved in `migration/autocompaction-pre-9355d3d5d-manifests`. Offline profile backup gate remains. No running COS, user profile, browser extension or active session changed.
+- Live acceptance still required: automatic transfer inside Project without duplicate destination, preserved real drafts, and stable provider-side schema confirmation following maintenance. Historical failed editor DOM unavailable; provider-side 209-tool card root cause not established.
+
 ## 2026-12-11 — Project-entry custody and stable Plugins maintenance publication
 
 - Integrate upstream `bbbcbfa63` (merge `37cd8ab8b`); retain fork ownership checks, diagnostics and unrelated local roadmap edits.
