@@ -5,6 +5,9 @@ import { armRotationFence, clearRotationFence, FENCE_MS, restoreRotationFences, 
 import { clearOwedContinue, noteOwedActivity, noteOwedContinue, type OwedDeps } from './owed-continue.js';
 import { conversationProgress } from './session/progress.js';
 import { cosSignInTransfer, SignInTransferError } from './cos-browser/sign-in-transfer.js';
+import { isWorkerInstance } from './cos-browser/worker-instance.js';
+import { isAnnotationOnly, noteAnnotationOnly } from './session/annotation-marker.js';
+import { APP_NOTES } from '../shared/app-notes.js';
 import { externalBrowserProof, noteExternalInstalled, noteExternalSignedIn, resetBrowserProofForTests } from './browser-proof.js';
 import { notePluginInstalled, notePluginMissing } from './connector-proof.js';
 import { connectorNames } from '../shared/connector-names.js';
@@ -135,6 +138,8 @@ import {
   recordChatObservations,
   recordRequestEvidence,
   recordNote,
+  notifyChanged,
+  recordAppNote,
   recordProgress,
   ResumeDestinationPendingError,
   endUnreachableTurn,
@@ -817,6 +822,21 @@ const WITHHELD_LOG_MS = 60_000;
 const withheldLoggedAt = new Map<string, number>();
 function chosenBuiltInBrowser(req: http.IncomingMessage): boolean {
   return getConfig().ui.chatBrowser === 'cos' && req.headers['x-extension-host'] === 'cos';
+}
+
+const unprovenLoggedAt = new Map<string, number>();
+/** A verified built-in browser's id was polled without its proof: no work is handed out. One line a minute per browser, never the proof. */
+function logUnprovenPoll(browserId: string): void {
+  const now = Date.now();
+  if (now - (unprovenLoggedAt.get(browserId) ?? 0) < WITHHELD_LOG_MS) return;
+  if (unprovenLoggedAt.size >= 64) unprovenLoggedAt.clear();
+  unprovenLoggedAt.set(browserId, now);
+  logWarn(`bridge: a poll for the verified built-in browser ${browserId} carried no valid worker proof; it was given no work and changed nothing`);
+}
+
+/** The proof the app minted for its built-in browser's worker, when a poll carries a live one (#2356); otherwise null. */
+function workerProof(value: string | string[] | undefined): string | null {
+  return typeof value === 'string' && isWorkerInstance(value) ? value : null;
 }
 /**
  * Which browser a companion request comes from. Every browser shares one pairing token, so each
@@ -1772,7 +1792,7 @@ function json(res: http.ServerResponse, status: number, body: unknown, origin: s
   };
   if (origin) {
     headers['access-control-allow-origin'] = origin;
-    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine';
+    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-instance, x-extension-engine';
     headers['access-control-allow-methods'] = 'GET, POST, OPTIONS';
   }
   res.writeHead(status, headers);
@@ -3518,7 +3538,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
     res.writeHead(204, {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine',
+      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-instance, x-extension-engine',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       // Chrome asks for this before letting an extension reach a loopback address.
       'access-control-allow-private-network': 'true',
@@ -3682,7 +3702,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
     if (body.action === 'poll' && typeof body.enabled === 'boolean' && typeof body.name === 'string') {
       const caps = effectiveCapabilities(getConfig());
-      return json(res, 200, { ...browserControl.poll(body.browserId, body.name, body.enabled, req.headers['x-extension-host']), policy: { read: caps.screen, write: caps.control } }, origin);
+      const { unproven, ...polled } = browserControl.poll(body.browserId, body.name, body.enabled, req.headers['x-extension-host'], workerProof(req.headers['x-extension-instance']));
+      if (unproven) logUnprovenPoll(body.browserId);
+      return json(res, 200, { ...polled, policy: { read: caps.screen, write: caps.control } }, origin);
     }
     if (typeof body.id !== 'string' || typeof body.epoch !== 'string' || body.id.length > 100 || body.epoch.length > 100)
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
@@ -4505,6 +4527,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
     }
     const observations = parsed.filter(item => item.kind !== 'app_sightings' && item.kind !== 'request_trace');
+    for (const item of observations) {
+      if (item.kind === 'assistant_message' && item.final === true && typeof item.text === 'string' && isAnnotationOnly(item.text)) noteAnnotationOnly(id, item.messageId, logInfo);
+    }
     if (!observations.length && parsed.length) return json(res, 200, { ok: true, stored: 0 }, origin);
     observationWritesInFlight += 1;
     let committed: { sessionId: string | null; stored: number; wake: boolean } | undefined;
@@ -10237,7 +10262,7 @@ function showUnclaimedChatOnce(conversationId: string, repair: Repair): boolean 
   if (unclaimedChatShownFor.size > 500) unclaimedChatShownFor.delete(unclaimedChatShownFor.keys().next().value!);
   repair.offers = 1;
   logWarn(`bridge: ${conversationId} never claimed ${UNCLAIMED_REPAIR_OFFERS} ${repair.reason} repair offer(s) — showing its tab once before giving up`);
-  void recordNote(repair.sessionId, 'The browser did not pick up this chat\'s recovery, so the app is showing its tab to go on.')
+  void recordAppNote(repair.sessionId, APP_NOTES.recoveryTabShown)
     .catch(() => undefined);
   void revealChatInBrowser(conversationId).then(shown => {
     if (shown) return;
@@ -11239,14 +11264,8 @@ function finishSilentChats(conversationIds: readonly string[], inspected?: Spent
     if (quiet) {
       const { sessionId, outcome } = quiet;
       failedTurnQuiet.delete(conversationId);
-      void recordNote(
-        sessionId,
-        outcome === 'stalled'
-          ? 'This chat stopped: its last turn ran for ten minutes without producing anything and nothing ' +
-            'followed it. Send a message here to start a fresh turn, or continue in a new chat.'
-          : 'This chat stopped: its last turn ended in a transport failure and nothing followed it. ' +
-            'Send a message here to start a fresh turn, or continue in a new chat.'
-      ).catch(() => undefined);
+      void recordAppNote(sessionId, outcome === 'stalled' ? APP_NOTES.chatStoppedStalled : APP_NOTES.chatStoppedTransport)
+        .catch(() => undefined);
       noticeChatStopped(
         'A chat stopped',
         outcome === 'stalled'
@@ -11756,11 +11775,7 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
         // the app is told once that the handoff is stuck rather than left with a silent card.
         watch.told = true;
         logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} is still without its brief after ${schedule.attempts} pickups`);
-        void recordNote(
-          entry.sessionId,
-          `Compact & Resume is still waiting for this chat's handoff: ${schedule.attempts} reloads did not collect it. ` +
-            'The request was already sent, so it is not sent again. Open the chat to let it finish, or cancel compaction to return to it.'
-        ).catch(() => undefined);
+        void recordAppNote(entry.sessionId, APP_NOTES.compactionWaiting, [String(schedule.attempts)]).catch(() => undefined);
       }
       // An automatic ticket whose summary request is out keeps collecting it, once an hour after the quick
       // tries: while it is open it owns the chat's recovery, so stopping here left a Goal chat idle until the
@@ -12562,11 +12577,7 @@ async function takePendingRepairs(
           if (unclaimedRepairTold.size > 500) {
             for (const old of [...unclaimedRepairTold].slice(0, 100)) unclaimedRepairTold.delete(old);
           }
-          void recordNote(
-            repair.sessionId,
-            `Stopped trying to recover this chat: ${repair.offers - 1} attempts were offered to the browser and ` +
-              'none was picked up, so this chat has no page to reload. Open its tab again and recovery resumes.'
-          ).catch(() => undefined);
+          void recordAppNote(repair.sessionId, APP_NOTES.recoveryGivenUp, [String(repair.offers - 1)]).catch(() => undefined);
           noticeChatStopped(
             'Recovery stopped',
             'The browser did not pick up this chat\'s repair, so the app stopped retrying. Open its tab again and recovery resumes.',
