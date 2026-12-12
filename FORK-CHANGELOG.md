@@ -1,5 +1,11 @@
 # COS FORK — Changelog
 
+## 2026-12-12 — Four independent fixes accepted upstream
+
+- Author merged #2475 (Fiber sightings), #2479 (continuation WAL), #2477 (handoff generation), and #2476 (MCP retirement, including `b25097bb0` review corrections). Exact upstream main after these merges: `3f80881b0527c93cda2daaf223b65a8ebf16e4c9`. Each submitted head passed independent local `npm run verify`, fork matrix and upstream checks; review responses and exact receipts are in [PR tracker](docs/upstream-contributions-tracker.md) and its evidence register. Controlled runtime evidence is not a naturally occurring provider incident.
+- Remaining independent candidates based on `3f80881b`: Rotation `f78287121`, Large schema `38f39d28d`, Compaction late final `f0923338d`. Current-base fail-first 15/7/5 expected failures, targeted 17/17, 9/9, 8/8 PASS, all three typechecks PASS. Repeated real isolated runtime checks passed; Compaction preserves the accepted handoff ordering and exact anchor fence. Remaining full verification/CI and submission are not marked complete.
+- UP-01: four accepted changes must not be reapplied to a future integrated FORK without checking semantic equivalence. No merge into local main or package/profile change was performed in this contribution pass. REL-01 and actual provider acceptance remain separate gates.
+
 ## 2026-12-12 — Upstream integration and local-test package
 
 - Integrated upstream `8f7ea54d2` in `22825a1d3` without conflicts; prior FORK ancestry and both optional Stop exclusions retained. Regenerated dependency notices only in `2a6162c9`; `verify:notices` PASS (102 packages, 7 catalog entries, 882 native archives/patches).
