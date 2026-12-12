@@ -1,0 +1,586 @@
+{
+  "date": "2026-12-12",
+  "base": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+  "stable": "7546c4337409f1f174e1ee95056b78eceb87b009",
+  "scope": "Local FORK evidence register; no active profile data. Raw files are kept in migration/pr-preparation-20261212; hashes refer to those exact bytes.",
+  "candidates": [
+    {
+      "name": "fiber-sightings",
+      "head": "bcb3a72ec4feaa043363498ebff6dfaae305ca60",
+      "branch": "pr/fiber-sightings-20261212",
+      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+      "priorTargeted": "1 failed before; 1 passed after",
+      "fullVerify": "exit 0; 13414 passed, 197 skipped; Node 22.23.5; 3 workers; CI retry 1",
+      "liveProof": "actual full Chrome extension on controlled offline synthetic page PASS; no naturally occurring provider conflict captured",
+      "authorCi": "fork 13/13; upstream #2475 attempt 3 passed after maintainer rerun; 22/22 after Ready for review",
+      "publication": "OPEN #2475 ready for review, no not-ready label; not merged",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2475"
+    },
+    {
+      "name": "handoff-generation",
+      "head": "2696b46acdf9f350cd3b319833d6229dc9d938a8",
+      "branch": "pr/handoff-generation-20261212",
+      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+      "priorTargeted": "Node 22.23.5, both stable and main: 1 failed/0 passed each; 1/1 targeted and 916/916 adjacent passed; typecheck exit 0",
+      "fullVerify": "PASS Linux-x64 WSL2 Node22.23.5 workers2 CI retry1; 13368+6 passed,219+24 skipped; exit0; clean",
+      "liveProof": "Actual Electron production loopback bridge/recorder/WAL, controlled protocol client; old pending, new ambiguous, 0 duplicate commands; positive control stored exact brief; nonvisual-bridge-proof-xdVD6Q/receipt.json. Not a natural provider incident.",
+      "authorCi": "fork CI 48975142455 13/13 success",
+      "publication": "OPEN #2477 ready; author PR checklist SUCCESS, remaining upstream checks/review pending",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2477"
+    },
+    {
+      "name": "continuation-wal",
+      "head": "d385a4cdb27216f41a48d307ff7aed0f7b418de4",
+      "branch": "pr/continuation-wal-20261212",
+      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+      "priorTargeted": "Node 22.23.5, both stable and main: 1 failed/2 passed each; 3/3 targeted and 1018/1018 adjacent passed; typecheck exit 0",
+      "fullVerify": "running exact-head Linux-x64 WSL2 full verify",
+      "liveProof": "Actual Electron production durable store/continuation on real disk, two acknowledged dispatches, abrupt process termination and fresh process restore; both dispatched-unresolved with askedAt, duplicate dispatch refused; nonvisual-component-proof-DQbyay/receipt.json. No provider.",
+      "authorCi": "fork CI 48975152106 13/13 success",
+      "publication": "fork preflight only; full verify and genuine live restart proof missing"
+    },
+    {
+      "name": "mcp-retirement",
+      "head": "2d4c27df975ba7d46c0625e7cdeebe48cb4dbcba",
+      "branch": "pr/mcp-retirement-20261212",
+      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+      "priorTargeted": "Node 22.23.5, both stable and main: 2 failed/1 passed each; 3/3 targeted and 9/9 adjacent passed; typecheck exit 0",
+      "fullVerify": "PASS exact head Windows x64 Node22.23.5 CI retry1 workers2; 13383+33=13416 passed,197 skipped; exit0",
+      "liveProof": "PASS: actual built Electron app, isolated manual loopback MCP, real renderer IPC Disconnect; 0 chunks before disconnect, complete 47959-byte reply afterwards, RPC equality and disconnected state. Receipt queue-mcp-real-app-receipt.json.",
+      "authorCi": "48972260595 13/13 success",
+      "publication": "OPEN #2476 ready for review; upstream 19/19; three CodeRabbit findings being addressed in local descendant b25097bb0",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2476",
+      "reviewHead": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
+      "reviewCi": "48987698363",
+      "reviewVerification": "both stable and main 4 named fail-first assertions; 10/10 candidate; typecheck PASS; mutation without closeAllConnections fails exact drain timeout; full verify in progress",
+      "reviewLiveProof": "nonvisual-mcp-review-proof-eRvcdU/receipt.json: actual isolated Electron MCP server; full 48142-byte reply deep equal, late request refused, open peer closed at ordinary deadline, all four real app log lines; windows=0"
+    },
+    {
+      "name": "rotation-continue",
+      "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
+      "branch": "pr/rotation-revoke-20261212",
+      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+      "priorTargeted": "prior 7 failed; exact author main/stable each 15 failed/2 passed; 17/17 targeted and 326/326 adjacent, typecheck pass; strict receipts",
+      "fullVerify": "queued exact-head Linux-x64 WSL2 verify",
+      "liveProof": "Actual Electron production durable queue and process restart: known revoked before grant not_sent; crash before reply or after reply unconfirmed, no replay, queue released, authored preserved, wrong receipt refused, exact local late ACK accepted only in after-reply scenario. Controlled protocol inputs; no provider Send. nonvisual-component-proof-DQbyay/receipt.json",
+      "authorCi": "fork 48982221223 13/13 SUCCESS",
+      "publication": "fork preflight only, full verify pending"
+    },
+    {
+      "name": "large-schema",
+      "head": "5a4b0fd184371316bc6290bef5fde356d2e93aef",
+      "branch": "pr/large-schema-privacy-20261212",
+      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+      "priorTargeted": "prior 1 failed/2 passed; author main/stable each 7 failed/2 passed; 9/9 targeted and 660/660 adjacent, typecheck pass; strict receipts",
+      "fullVerify": "queued exact-head Linux-x64 WSL2 verify",
+      "liveProof": "Chrome 158 actual full extension, isolated controlled legacy/native provider-page fixtures, no provider network; real publisher 2 tools 225343 bytes; both exact, Core dense/oversize/accessor refused, no getter execution, closed diagnostic reasons. nonvisual-schema-proof-M9IARd/receipt.json. No real enrolled provider refresh.",
+      "authorCi": "fork 48981228395 13/13 SUCCESS",
+      "publication": "fork preflight only, full verify pending"
+    },
+    {
+      "name": "compaction-late-final",
+      "head": "82ed9723e363d06ca7593d7cc0c1107bc9e92472",
+      "branch": "pr/compaction-late-final-20261212",
+      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+      "priorTargeted": "both bases selected 5 failed/3 passed; previous candidate 2 new failures; updated 923/923 adjacent; typecheck pass",
+      "fullVerify": "queued exact-head Linux-x64 WSL2 verify",
+      "liveProof": "Actual production bridge/recorder/WAL in Electron, controlled protocol client; exact brief stored, one replacement command, actual reason/count log; nonvisual-bridge-proof-xdVD6Q/receipt.json. Not a naturally occurring provider final.",
+      "authorCi": "fork 48979154879 13/13 SUCCESS",
+      "publication": "fork preflight only, full verify pending"
+    }
+  ],
+  "liveProof": [
+    {
+      "path": "fiber-full-extension-proof.json",
+      "sha256": "958a6daf78be358cfc4ca44e7775f5b9bc8f05d54d67d20409831aa988379565",
+      "receipt": {
+        "head": "bcb3a72ec4feaa043363498ebff6dfaae305ca60",
+        "browser": "Chrome/158.0.8127.108",
+        "fixtureOnly": true,
+        "fullExtension": true,
+        "extensionFilesVerified": 32,
+        "providerNetworkBlocked": true,
+        "baselineSha256": "320e325482dbf92a0b777eb3e37da72071a53c8a0a53f1a68bd97b2a626fa29e",
+        "candidateSha256": "5574d67d0e9e6592e634f9e6b8a28e12820045ab422ce71c2d4fe9d78ad79509",
+        "baseline": {
+          "validSightings": 1,
+          "conflictingRequests": 0,
+          "conflictingSightings": 1,
+          "recoveredSightings": 1
+        },
+        "candidate": {
+          "validSightings": 1,
+          "conflictingRequests": 0,
+          "conflictingSightings": 0,
+          "recoveredSightings": 1
+        }
+      }
+    },
+    {
+      "path": "queue-mcp-real-app-receipt.json",
+      "sha256": "63c6167417b8dc90a4f8875757bf4a71d2c8fb3231e1879a0fc7bb36bf2a5be5",
+      "receipt": {
+        "head": "2d4c27df975ba7d46c0625e7cdeebe48cb4dbcba",
+        "app": "real built Electron app, isolated manual MCP, real renderer IPC, no provider",
+        "pausedChunksAtDisconnect": 0,
+        "httpBytes": 47959,
+        "fullRpcReplyEqual": true,
+        "finalState": "disconnected",
+        "logs": [
+          "request POST mcp/core → 200 in 48ms calls=1 ingress_ms=26 identity_ms=3 handler_ms=10 delivery_ms=2 recorder_ms=0 response_tail_ms=7",
+          "request POST mcp/core → 200 in 6ms calls=1 ingress_ms=2 identity_ms=0 handler_ms=2 delivery_ms=0 recorder_ms=0 response_tail_ms=2",
+          "disconnect requested",
+          "server stopping: draining 0 accepted response(s)",
+          "server stopped",
+          "disconnected"
+        ]
+      }
+    },
+    {
+      "path": "nonvisual-component-proof-DQbyay/receipt.json",
+      "sha256": "59f921165b1e2a19534174afa6466ef939eb18f51010a7f841890fcbc1577a30",
+      "receipt": [
+        {
+          "scenario": "wal",
+          "head": "d385a4cdb27216f41a48d307ff7aed0f7b418de4",
+          "ok": true,
+          "write": {
+            "exit": null,
+            "signal": "SIGKILL",
+            "observed": true,
+            "output": [
+              {
+                "phase": "acknowledged-before-abrupt-process-exit",
+                "ack": [
+                  true,
+                  true
+                ]
+              }
+            ]
+          },
+          "recover": {
+            "exit": 0,
+            "signal": null,
+            "observed": false,
+            "output": [
+              {
+                "phase": "fresh-process-recovery",
+                "states": [
+                  {
+                    "state": "dispatched-unresolved",
+                    "askedAtDurable": true,
+                    "replayRefused": true
+                  },
+                  {
+                    "state": "dispatched-unresolved",
+                    "askedAtDurable": true,
+                    "replayRefused": true
+                  }
+                ]
+              }
+            ]
+          },
+          "scope": "real production components in Electron main process; real disk and abrupt process restart; local fixture protocol input, no provider or window"
+        },
+        {
+          "scenario": "rotation-known-revoke",
+          "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
+          "ok": true,
+          "write": {
+            "exit": null,
+            "signal": "SIGKILL",
+            "observed": true,
+            "output": [
+              {
+                "phase": "revoked-before-grant",
+                "allowed": false,
+                "proof": "not_sent"
+              }
+            ]
+          },
+          "recover": {
+            "exit": 0,
+            "signal": null,
+            "observed": false,
+            "output": [
+              {
+                "phase": "fresh-process-recovery",
+                "initialProof": "not_sent",
+                "noReplay": true,
+                "wrongReceiptRefused": true,
+                "exactLocalReceiptAccepted": false,
+                "authoredPreserved": true,
+                "queueReleased": true,
+                "finalProof": "not_sent"
+              }
+            ]
+          },
+          "scope": "real production components in Electron main process; real disk and abrupt process restart; local fixture protocol input, no provider or window"
+        },
+        {
+          "scenario": "rotation-before-reply",
+          "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
+          "ok": true,
+          "write": {
+            "exit": 1,
+            "signal": null,
+            "observed": true,
+            "output": [
+              {
+                "phase": "authorization-durable-before-grant",
+                "grantReturned": false
+              }
+            ]
+          },
+          "recover": {
+            "exit": 0,
+            "signal": null,
+            "observed": false,
+            "output": [
+              {
+                "phase": "fresh-process-recovery",
+                "initialProof": "unconfirmed",
+                "noReplay": true,
+                "wrongReceiptRefused": true,
+                "exactLocalReceiptAccepted": null,
+                "authoredPreserved": true,
+                "queueReleased": true,
+                "finalProof": "unconfirmed"
+              }
+            ]
+          },
+          "scope": "real production components in Electron main process; real disk and abrupt process restart; local fixture protocol input, no provider or window"
+        },
+        {
+          "scenario": "rotation-after-reply",
+          "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
+          "ok": true,
+          "write": {
+            "exit": null,
+            "signal": "SIGKILL",
+            "observed": true,
+            "output": [
+              {
+                "phase": "authorization-returned-before-abrupt-process-exit",
+                "allowed": true
+              }
+            ]
+          },
+          "recover": {
+            "exit": 0,
+            "signal": null,
+            "observed": false,
+            "output": [
+              {
+                "phase": "fresh-process-recovery",
+                "initialProof": "unconfirmed",
+                "noReplay": true,
+                "wrongReceiptRefused": true,
+                "exactLocalReceiptAccepted": true,
+                "authoredPreserved": true,
+                "queueReleased": true,
+                "finalProof": "sent"
+              }
+            ]
+          },
+          "scope": "real production components in Electron main process; real disk and abrupt process restart; local fixture protocol input, no provider or window"
+        }
+      ]
+    },
+    {
+      "path": "nonvisual-bridge-proof-xdVD6Q/receipt.json",
+      "sha256": "c238993746af5d6f03ccf200d48cba32e489c2da1771294b010fdbc843f9926e",
+      "receipt": [
+        {
+          "head": "2696b46acdf9f350cd3b319833d6229dc9d938a8",
+          "ok": true,
+          "scenario": "handoff",
+          "result": {
+            "conflictingOld": "pending",
+            "conflictingNew": "ambiguous",
+            "duplicateReplacementCount": 0,
+            "positiveStored": true,
+            "positiveExactText": true
+          },
+          "browserOpenIntentsSuppressed": 0,
+          "realLoopback": true,
+          "windows": 0,
+          "scope": "Actual compiled app bridge/recorder/WAL in Electron main; local fixture HTTP client, external browser opening suppressed, no provider session"
+        },
+        {
+          "head": "82ed9723e363d06ca7593d7cc0c1107bc9e92472",
+          "ok": true,
+          "scenario": "late-final",
+          "result": {
+            "stored": true,
+            "exactBrief": true,
+            "replacements": 1,
+            "diagnostic": "bridge: compaction [fixture-token] ignored 1 assistant message(s): exact earlier question and response ownership"
+          },
+          "browserOpenIntentsSuppressed": 0,
+          "realLoopback": true,
+          "windows": 0,
+          "scope": "Actual compiled app bridge/recorder/WAL in Electron main; local fixture HTTP client, external browser opening suppressed, no provider session"
+        }
+      ]
+    },
+    {
+      "path": "nonvisual-schema-proof-M9IARd/receipt.json",
+      "sha256": "3eac7c29536a613fce3426d5e619720847f0ceb3b89501c68ad665f0dac1bfd3",
+      "receipt": {
+        "head": "5a4b0fd184371316bc6290bef5fde356d2e93aef",
+        "base": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+        "browser": "Chrome/158.0.8127.108",
+        "fullExtension": true,
+        "fixtureOnly": true,
+        "providerNetworkBlocked": true,
+        "publication": {
+          "tools": 2,
+          "bytes": 225343,
+          "maxTools": 256,
+          "maxBytes": 250000
+        },
+        "extensionFiles": {
+          "baseline": 32,
+          "candidate": 32
+        },
+        "results": [
+          {
+            "label": "baseline",
+            "route": "legacy",
+            "smallAccepted": true,
+            "denseCount": 0,
+            "denseExact": false,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": null,
+            "accessorRefused": true,
+            "accessorDiagnostic": null,
+            "accessorReads": 0
+          },
+          {
+            "label": "baseline",
+            "route": "native",
+            "smallAccepted": true,
+            "denseCount": 0,
+            "denseExact": false,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": null,
+            "accessorRefused": true,
+            "accessorDiagnostic": null,
+            "accessorReads": 0
+          },
+          {
+            "label": "candidate",
+            "route": "legacy",
+            "smallAccepted": true,
+            "denseCount": 2,
+            "denseExact": true,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": "schema_bound",
+            "accessorRefused": true,
+            "accessorDiagnostic": "schema_accessor",
+            "accessorReads": 0
+          },
+          {
+            "label": "candidate",
+            "route": "native",
+            "smallAccepted": true,
+            "denseCount": 2,
+            "denseExact": true,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": "schema_bound",
+            "accessorRefused": true,
+            "accessorDiagnostic": "schema_accessor",
+            "accessorReads": 0
+          }
+        ]
+      }
+    },
+    {
+      "path": "nonvisual-mcp-review-proof-eRvcdU/receipt.json",
+      "sha256": "7bac41ea3cf005546e145bc1b2ad4425c7a2c53e12326c110bb1b76e73f0ee20",
+      "receipt": {
+        "head": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
+        "windows": 0,
+        "scope": "real MCP server in isolated Electron main, actual TCP peer held open, no provider",
+        "httpBytes": 48142,
+        "fullRpcReplyEqual": true,
+        "lateRequestRefused": true,
+        "ordinaryDeadlineClosedServer": true,
+        "logs": [
+          "server stopping: draining 0 accepted response(s)",
+          "server refused late request: socket retiring",
+          "server retirement deadline elapsed; closing an unclosed peer socket",
+          "server stopped"
+        ]
+      }
+    }
+  ],
+  "fullVerifyArtifacts": [
+    {
+      "path": "fiber-full-verify-node22-workers3.stdout.log",
+      "sha256": "6c534cc725c271e9edbd5ba02493bd358ca66be18a4684a15c3f54d981b71003"
+    },
+    {
+      "path": "fiber-full-verify-node22-workers3.stderr.log",
+      "sha256": "cafe2c5183ed5f4d6c327ea03724f8e0806fcdfd3b7493f00071dd301a4b5cb4"
+    },
+    {
+      "path": "queue-mcp-verify-third.stdout.log",
+      "sha256": "9a572564587e4365b5edad14ce3135954c73638d8ba6e20bfc7e6d631fad4a90"
+    },
+    {
+      "path": "queue-mcp-verify-third.stderr.log",
+      "sha256": "d65cefb906ee7f79c1db0aef46f1c9b66cd10cb93ae96599a696934c0a29631c"
+    },
+    {
+      "path": "wsl-verify-handoff-generation.stdout.log",
+      "sha256": "7c12ec2e7ef3c3ff701a66c8774dc20032f9fc599fae2f1639d585c07f820ee2"
+    },
+    {
+      "path": "wsl-verify-handoff-generation.stderr.log",
+      "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
+    }
+  ],
+  "gateArtifacts": [
+    {
+      "path": "queue-followup-focused.mjs",
+      "sha256": "cfadc66fc09c04456664965e236bbb71189fc963effbb5cd66593a692655f5cb"
+    },
+    {
+      "path": "queue-followup-base.mjs",
+      "sha256": "7d4a51747fed572ca757bf28b36f090b8c6657675967b3ef5fa34423c6ef225d"
+    },
+    {
+      "path": "queue-followup-runner.mjs",
+      "sha256": "40e2014212df7aa87a5b0c0f56fd1c51bfaa44e065a109cbb9e4a777d9d71560"
+    },
+    {
+      "path": "queue-verification-gates.mjs",
+      "sha256": "3bdc333ad535dcea4c7bde4be86c1e3228ca52f7ab339bc3f0f41e51e4fade38"
+    },
+    {
+      "path": "queue-followup-gates-config.json",
+      "sha256": "1433307b5d30cdb5dfefdf7530222189840c995c44e4d74c445293e40bbec1bb"
+    },
+    {
+      "path": "queue-followup-entrypoints.test.mjs",
+      "sha256": "261e96a217e744de964bcba3612f16316904d91f54f2108c2dd87e3921a50d7e"
+    },
+    {
+      "path": "queue-verification-gates.test.mjs",
+      "sha256": "7597281d3e8bb907fd3c00613403e20c557f8ec6f866bb3e42de500f7dc9983c"
+    },
+    {
+      "path": "queue-reviewed-evidence.json",
+      "sha256": "040d17abc9210bc0964f120b9c5a712072128aa7d44aa92c6c7f1ce0fd00154b"
+    },
+    {
+      "path": "review-missing-AptsFG/receipt.json",
+      "sha256": "1bc863892857f52b88ef19e7f36affbbe92c6e70d2388a5e994c2b7776f312b7"
+    }
+  ],
+  "mcpReview": {
+    "head": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
+    "baselines": [
+      {
+        "name": "main",
+        "head": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+        "passed": 0,
+        "failed": 4,
+        "skipped": 6,
+        "failures": [
+          {
+            "name": "retires a just-finished response without truncating it, close=graceful",
+            "reason": "AssertionError: expected true to be false // Object.is equality"
+          },
+          {
+            "name": "retires a just-finished response without truncating it, close=escalation",
+            "reason": "AssertionError: expected true to be false // Object.is equality"
+          },
+          {
+            "name": "retires a just-finished response without truncating it, close=deadline",
+            "reason": "AssertionError: expected true to be false // Object.is equality"
+          },
+          {
+            "name": "drains both admitted pipelined responses at the server boundary and refuses a body completed after stop",
+            "reason": "AssertionError: expected [] to have a length of 1 but got +0"
+          }
+        ],
+        "raw": [
+          {
+            "path": "mcp-review-b25097bb0/main.json",
+            "sha256": "fad75aa397a76aecbbc0acc293c7ad95df5c0cf46ad01ebaeb7ec7f588ccbe70"
+          },
+          {
+            "path": "mcp-review-b25097bb0/main.log",
+            "sha256": "ff300577c45d9a8079bcfdc6bb2cd8f7df286bcd9f161ef6b21da5e04bb9af42"
+          }
+        ]
+      },
+      {
+        "name": "stable",
+        "head": "7546c4337409f1f174e1ee95056b78eceb87b009",
+        "passed": 0,
+        "failed": 4,
+        "skipped": 6,
+        "failures": [
+          {
+            "name": "retires a just-finished response without truncating it, close=graceful",
+            "reason": "AssertionError: expected true to be false // Object.is equality"
+          },
+          {
+            "name": "retires a just-finished response without truncating it, close=escalation",
+            "reason": "AssertionError: expected true to be false // Object.is equality"
+          },
+          {
+            "name": "retires a just-finished response without truncating it, close=deadline",
+            "reason": "AssertionError: expected true to be false // Object.is equality"
+          },
+          {
+            "name": "drains both admitted pipelined responses at the server boundary and refuses a body completed after stop",
+            "reason": "AssertionError: expected [] to have a length of 1 but got +0"
+          }
+        ],
+        "raw": [
+          {
+            "path": "mcp-review-b25097bb0/stable.json",
+            "sha256": "3e354a33956d92658afb4e3d8b41c28ad91b6eaa1616b3d08c91f9a26e1c042d"
+          },
+          {
+            "path": "mcp-review-b25097bb0/stable.log",
+            "sha256": "55da92b2d8be9d8ffda1018419c1a0f1c3f5a9d2720f8188294f6e3919c2a7f3"
+          }
+        ]
+      }
+    ],
+    "candidate": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0,
+      "failures": []
+    },
+    "typecheck": "exit 0",
+    "mutation": {
+      "name": "close=escalation",
+      "exit": 1,
+      "expectedReason": "Error: MCP retirement: drain",
+      "raw": [
+        {
+          "path": "mcp-review-b25097bb0/escalation-mutation.json",
+          "sha256": "47f64072b10856a716306b5f9bff273f5690893084e6acaab00729242561bfa1"
+        },
+        {
+          "path": "mcp-review-b25097bb0/escalation-mutation.log",
+          "sha256": "c7a83034abb5636907c9ce1103e819242fe53ef7cb771783176dd55d81b6b3ae"
+        }
+      ]
+    },
+    "fullVerify": "pending"
+  },
+  "gateSelfTests": "18/18 passed after exact sorted candidate gate correction"
+}
