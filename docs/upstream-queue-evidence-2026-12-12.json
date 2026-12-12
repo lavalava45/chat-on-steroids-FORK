@@ -3,6 +3,8 @@
   "base": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
   "stable": "7546c4337409f1f174e1ee95056b78eceb87b009",
   "scope": "Local FORK evidence register; no active profile data. Raw files are kept in migration/pr-preparation-20261212; hashes refer to those exact bytes.",
+  "currentAuthorBase": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
+  "updatedWslResults": [],
   "candidates": [
     {
       "name": "fiber-sightings",
@@ -13,8 +15,10 @@
       "fullVerify": "exit 0; 13414 passed, 197 skipped; Node 22.23.5; 3 workers; CI retry 1",
       "liveProof": "actual full Chrome extension on controlled offline synthetic page PASS; no naturally occurring provider conflict captured",
       "authorCi": "fork 13/13; upstream #2475 attempt 3 passed after maintainer rerun; 22/22 after Ready for review",
-      "publication": "OPEN #2475 ready for review, no not-ready label; not merged",
-      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2475"
+      "publication": "MERGED #2475",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2475",
+      "mergeCommit": "eda606939db091e0ec5435041046364fc8327590",
+      "mergedAt": "2026-12-12T16:11:56Z"
     },
     {
       "name": "handoff-generation",
@@ -25,8 +29,10 @@
       "fullVerify": "PASS Linux-x64 WSL2 Node22.23.5 workers2 CI retry1; 13368+6 passed,219+24 skipped; exit0; clean",
       "liveProof": "Actual Electron production loopback bridge/recorder/WAL, controlled protocol client; old pending, new ambiguous, 0 duplicate commands; positive control stored exact brief; nonvisual-bridge-proof-xdVD6Q/receipt.json. Not a natural provider incident.",
       "authorCi": "fork CI 48975142455 13/13 success",
-      "publication": "OPEN #2477 ready; upstream 19/19 SUCCESS; no outstanding check",
-      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2477"
+      "publication": "MERGED #2477",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2477",
+      "mergeCommit": "2237b1967c75fb34e0eff790d48fde58267358f1",
+      "mergedAt": "2026-12-12T16:14:07Z"
     },
     {
       "name": "continuation-wal",
@@ -37,8 +43,10 @@
       "fullVerify": "Independent full npm run verify PASS on Linux x64 WSL2, Node 22.23.5, two workers, CI retry 1: 13370 + 6 passed (13376 total), 219 + 24 skipped, exit 0, clean checkout.",
       "liveProof": "Actual Electron production durable store/continuation on real disk, two acknowledged dispatches, abrupt process termination and fresh process restore; both dispatched-unresolved with askedAt, duplicate dispatch refused; nonvisual-component-proof-DQbyay/receipt.json. No provider.",
       "authorCi": "fork CI 48975152106 13/13 success",
-      "publication": "OPEN #2479 ready; upstream 19/19 SUCCESS; no inline review findings at last check",
-      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2479"
+      "publication": "MERGED #2479",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2479",
+      "mergeCommit": "2d897479c93c8e6e9803e45723196753c20d2a30",
+      "mergedAt": "2026-12-12T16:13:31Z"
     },
     {
       "name": "mcp-retirement",
@@ -49,7 +57,7 @@
       "fullVerify": "PASS exact review head Windows x64 Node22.23.5 CI retry1 workers2; 13383+34=13417 passed,197 skipped; exit0 clean",
       "liveProof": "PASS: actual built Electron app, isolated manual loopback MCP, real renderer IPC Disconnect; 0 chunks before disconnect, complete 47959-byte reply afterwards, RPC equality and disconnected state. Receipt queue-mcp-real-app-receipt.json.",
       "authorCi": "fork 48987698363 13/13 SUCCESS",
-      "publication": "OPEN #2476 ready on review head; upstream 19/19 SUCCESS, three superseded CANCELLED checks; all three CodeRabbit comments answered",
+      "publication": "MERGED #2476",
       "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2476",
       "reviewHead": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
       "reviewCi": "48987698363",
@@ -60,40 +68,69 @@
         "https://github.com/totec448-spec/chat-on-steroids/pull/2476#discussion_r4899309688",
         "https://github.com/totec448-spec/chat-on-steroids/pull/2476#discussion_r4899309889",
         "https://github.com/totec448-spec/chat-on-steroids/pull/2476#discussion_r4899310010"
-      ]
+      ],
+      "mergeCommit": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
+      "mergedAt": "2026-12-12T16:15:30Z"
     },
     {
       "name": "rotation-continue",
-      "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
-      "branch": "pr/rotation-revoke-20261212",
-      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
-      "priorTargeted": "prior 7 failed; exact author main/stable each 15 failed/2 passed; 17/17 targeted and 326/326 adjacent, typecheck pass; strict receipts",
-      "fullVerify": "running exact-head Linux-x64 WSL2 verify",
-      "liveProof": "Actual Electron production durable queue and process restart: known revoked before grant not_sent; crash before reply or after reply unconfirmed, no replay, queue released, authored preserved, wrong receipt refused, exact local late ACK accepted only in after-reply scenario. Controlled protocol inputs; no provider Send. nonvisual-component-proof-DQbyay/receipt.json",
-      "authorCi": "fork 48982221223 13/13 SUCCESS",
-      "publication": "fork preflight only, full verify pending"
+      "head": "f78287121071382663d58a903bfbe7ee86590c84",
+      "branch": "pr/rotation-continue-base-3f80881b",
+      "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
+      "priorTargeted": "Current author base 3f80881b: 15 named fail-first / 2 controls; 17/17 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
+      "fullVerify": "running exact updated-head Linux-x64 WSL2 verify",
+      "liveProof": "Repeated on exact updated head: nonvisual-component-proof-0rrwlw/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
+      "authorCi": "fork 48997683842 dispatched on exact updated head",
+      "publication": "fork preflight only; current-head full verify and CI completion pending",
+      "preRebase": {
+        "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
+        "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+        "branch": "pr/rotation-revoke-20261212",
+        "priorTargeted": "prior 7 failed; exact author main/stable each 15 failed/2 passed; 17/17 targeted and 326/326 adjacent, typecheck pass; strict receipts",
+        "fullVerify": "PASS 13382+6=13388 passed, 219+24 skipped, exit0 clean (superseded exact independent head)",
+        "liveProof": "Actual Electron production durable queue and process restart: known revoked before grant not_sent; crash before reply or after reply unconfirmed, no replay, queue released, authored preserved, wrong receipt refused, exact local late ACK accepted only in after-reply scenario. Controlled protocol inputs; no provider Send. nonvisual-component-proof-DQbyay/receipt.json",
+        "authorCi": "fork 48982221223 13/13 SUCCESS"
+      }
     },
     {
       "name": "large-schema",
-      "head": "5a4b0fd184371316bc6290bef5fde356d2e93aef",
-      "branch": "pr/large-schema-privacy-20261212",
-      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
-      "priorTargeted": "prior 1 failed/2 passed; author main/stable each 7 failed/2 passed; 9/9 targeted and 660/660 adjacent, typecheck pass; strict receipts",
-      "fullVerify": "queued exact-head Linux-x64 WSL2 verify",
-      "liveProof": "Chrome 158 actual full extension, isolated controlled legacy/native provider-page fixtures, no provider network; real publisher 2 tools 225343 bytes; both exact, Core dense/oversize/accessor refused, no getter execution, closed diagnostic reasons. nonvisual-schema-proof-M9IARd/receipt.json. Additional actual Electron publication/loopback bridge/refresh ledger and log proof after full 150000ms grace: foreign ID refused, closed diagnostic logged, arbitrary diagnostic not logged, exact local observation current, durable schema identity matched. nonvisual-schema-bridge-eP65eR/receipt.json. No real enrolled provider refresh.",
-      "authorCi": "fork 48981228395 13/13 SUCCESS",
-      "publication": "fork preflight only, full verify pending"
+      "head": "38f39d28d555055f57749c2752560c11d25e02a0",
+      "branch": "pr/large-schema-base-3f80881b",
+      "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
+      "priorTargeted": "Current author base 3f80881b: 7 named fail-first / 2 controls; 9/9 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
+      "fullVerify": "queued exact updated-head Linux-x64 WSL2 verify",
+      "liveProof": "Repeated on exact updated head: nonvisual-schema-proof-2KVssg/receipt.json + nonvisual-schema-bridge-iNqUb9/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
+      "authorCi": "fork 48997693488 dispatched on exact updated head",
+      "publication": "fork preflight only; current-head full verify and CI completion pending",
+      "preRebase": {
+        "head": "5a4b0fd184371316bc6290bef5fde356d2e93aef",
+        "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+        "branch": "pr/large-schema-privacy-20261212",
+        "priorTargeted": "prior 1 failed/2 passed; author main/stable each 7 failed/2 passed; 9/9 targeted and 660/660 adjacent, typecheck pass; strict receipts",
+        "fullVerify": "interrupted on old base after Rotation finished; no completed result",
+        "liveProof": "Chrome 158 actual full extension, isolated controlled legacy/native provider-page fixtures, no provider network; real publisher 2 tools 225343 bytes; both exact, Core dense/oversize/accessor refused, no getter execution, closed diagnostic reasons. nonvisual-schema-proof-M9IARd/receipt.json. Additional actual Electron publication/loopback bridge/refresh ledger and log proof after full 150000ms grace: foreign ID refused, closed diagnostic logged, arbitrary diagnostic not logged, exact local observation current, durable schema identity matched. nonvisual-schema-bridge-eP65eR/receipt.json. No real enrolled provider refresh.",
+        "authorCi": "fork 48981228395 13/13 SUCCESS"
+      }
     },
     {
       "name": "compaction-late-final",
-      "head": "82ed9723e363d06ca7593d7cc0c1107bc9e92472",
-      "branch": "pr/compaction-late-final-20261212",
-      "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
-      "priorTargeted": "both bases selected 5 failed/3 passed; previous candidate 2 new failures; updated 923/923 adjacent; typecheck pass",
-      "fullVerify": "queued exact-head Linux-x64 WSL2 verify",
-      "liveProof": "Actual production bridge/recorder/WAL in Electron, controlled protocol client; exact brief stored, one replacement command, actual reason/count log; nonvisual-bridge-proof-xdVD6Q/receipt.json. Not a naturally occurring provider final.",
-      "authorCi": "fork 48979154879 13/13 SUCCESS",
-      "publication": "fork preflight only, full verify pending"
+      "head": "f0923338dda612ea103676a3ffae85f0c3723fac",
+      "branch": "pr/compaction-late-final-base-3f80881b",
+      "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
+      "priorTargeted": "Current author base 3f80881b: 5 named fail-first / 3 controls; 8/8 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
+      "fullVerify": "queued exact updated-head Linux-x64 WSL2 verify",
+      "liveProof": "Repeated on exact updated head: nonvisual-bridge-proof-PiHg0i/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
+      "authorCi": "fork 48997702779 dispatched on exact updated head",
+      "publication": "fork preflight only; current-head full verify and CI completion pending",
+      "preRebase": {
+        "head": "82ed9723e363d06ca7593d7cc0c1107bc9e92472",
+        "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
+        "branch": "pr/compaction-late-final-20261212",
+        "priorTargeted": "both bases selected 5 failed/3 passed; previous candidate 2 new failures; updated 923/923 adjacent; typecheck pass",
+        "fullVerify": "not run on superseded head",
+        "liveProof": "Actual production bridge/recorder/WAL in Electron, controlled protocol client; exact brief stored, one replacement command, actual reason/count log; nonvisual-bridge-proof-xdVD6Q/receipt.json. Not a naturally occurring provider final.",
+        "authorCi": "fork 48979154879 13/13 SUCCESS"
+      }
     }
   ],
   "liveProof": [
@@ -445,6 +482,232 @@
           "plugin refresh surface=plugins: schema read refused (schema_bound)"
         ]
       }
+    },
+    {
+      "path": "nonvisual-component-proof-0rrwlw/receipt.json",
+      "sha256": "917ae08270db6e932de83fc38a70eb2b2783c0172953c31b0d83b123adc2d840",
+      "receipt": [
+        {
+          "scenario": "rotation-known-revoke",
+          "head": "f78287121071382663d58a903bfbe7ee86590c84",
+          "ok": true,
+          "write": {
+            "exit": null,
+            "signal": "SIGKILL",
+            "observed": true,
+            "output": [
+              {
+                "phase": "revoked-before-grant",
+                "allowed": false,
+                "proof": "not_sent"
+              }
+            ]
+          },
+          "recover": {
+            "exit": 0,
+            "signal": null,
+            "observed": false,
+            "output": [
+              {
+                "phase": "fresh-process-recovery",
+                "initialProof": "not_sent",
+                "noReplay": true,
+                "wrongReceiptRefused": true,
+                "exactLocalReceiptAccepted": false,
+                "authoredPreserved": true,
+                "queueReleased": true,
+                "finalProof": "not_sent"
+              }
+            ]
+          },
+          "scope": "real production components in Electron main process; real disk and abrupt process restart; local fixture protocol input, no provider or window"
+        },
+        {
+          "scenario": "rotation-before-reply",
+          "head": "f78287121071382663d58a903bfbe7ee86590c84",
+          "ok": true,
+          "write": {
+            "exit": 1,
+            "signal": null,
+            "observed": true,
+            "output": [
+              {
+                "phase": "authorization-durable-before-grant",
+                "grantReturned": false
+              }
+            ]
+          },
+          "recover": {
+            "exit": 0,
+            "signal": null,
+            "observed": false,
+            "output": [
+              {
+                "phase": "fresh-process-recovery",
+                "initialProof": "unconfirmed",
+                "noReplay": true,
+                "wrongReceiptRefused": true,
+                "exactLocalReceiptAccepted": null,
+                "authoredPreserved": true,
+                "queueReleased": true,
+                "finalProof": "unconfirmed"
+              }
+            ]
+          },
+          "scope": "real production components in Electron main process; real disk and abrupt process restart; local fixture protocol input, no provider or window"
+        },
+        {
+          "scenario": "rotation-after-reply",
+          "head": "f78287121071382663d58a903bfbe7ee86590c84",
+          "ok": true,
+          "write": {
+            "exit": null,
+            "signal": "SIGKILL",
+            "observed": true,
+            "output": [
+              {
+                "phase": "authorization-returned-before-abrupt-process-exit",
+                "allowed": true
+              }
+            ]
+          },
+          "recover": {
+            "exit": 0,
+            "signal": null,
+            "observed": false,
+            "output": [
+              {
+                "phase": "fresh-process-recovery",
+                "initialProof": "unconfirmed",
+                "noReplay": true,
+                "wrongReceiptRefused": true,
+                "exactLocalReceiptAccepted": true,
+                "authoredPreserved": true,
+                "queueReleased": true,
+                "finalProof": "sent"
+              }
+            ]
+          },
+          "scope": "real production components in Electron main process; real disk and abrupt process restart; local fixture protocol input, no provider or window"
+        }
+      ]
+    },
+    {
+      "path": "nonvisual-bridge-proof-PiHg0i/receipt.json",
+      "sha256": "23556d576a6a44af9e3ef81e804464f607959ba4ca3bf6f9888e1be15d0193e0",
+      "receipt": [
+        {
+          "head": "f0923338dda612ea103676a3ffae85f0c3723fac",
+          "ok": true,
+          "scenario": "late-final",
+          "result": {
+            "stored": true,
+            "exactBrief": true,
+            "replacements": 1,
+            "diagnostic": "bridge: compaction [fixture-token] ignored 1 assistant message(s): exact earlier question and response ownership"
+          },
+          "browserOpenIntentsSuppressed": 0,
+          "realLoopback": true,
+          "windows": 0,
+          "scope": "Actual compiled app bridge/recorder/WAL in Electron main; local fixture HTTP client, external browser opening suppressed, no provider session"
+        }
+      ]
+    },
+    {
+      "path": "nonvisual-schema-proof-2KVssg/receipt.json",
+      "sha256": "49ade86b79112527fa98ecba635dc8f08f74652982cabc508e81ac7f6a0f5834",
+      "receipt": {
+        "head": "38f39d28d555055f57749c2752560c11d25e02a0",
+        "base": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
+        "browser": "Chrome/158.0.8127.108",
+        "fullExtension": true,
+        "fixtureOnly": true,
+        "providerNetworkBlocked": true,
+        "publication": {
+          "tools": 2,
+          "bytes": 225343,
+          "maxTools": 256,
+          "maxBytes": 250000
+        },
+        "extensionFiles": {
+          "baseline": 32,
+          "candidate": 32
+        },
+        "results": [
+          {
+            "label": "baseline",
+            "route": "legacy",
+            "smallAccepted": true,
+            "denseCount": 0,
+            "denseExact": false,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": null,
+            "accessorRefused": true,
+            "accessorDiagnostic": null,
+            "accessorReads": 0
+          },
+          {
+            "label": "baseline",
+            "route": "native",
+            "smallAccepted": true,
+            "denseCount": 0,
+            "denseExact": false,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": null,
+            "accessorRefused": true,
+            "accessorDiagnostic": null,
+            "accessorReads": 0
+          },
+          {
+            "label": "candidate",
+            "route": "legacy",
+            "smallAccepted": true,
+            "denseCount": 2,
+            "denseExact": true,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": "schema_bound",
+            "accessorRefused": true,
+            "accessorDiagnostic": "schema_accessor",
+            "accessorReads": 0
+          },
+          {
+            "label": "candidate",
+            "route": "native",
+            "smallAccepted": true,
+            "denseCount": 2,
+            "denseExact": true,
+            "coreDenseRefused": true,
+            "oversizeRefused": true,
+            "oversizeDiagnostic": "schema_bound",
+            "accessorRefused": true,
+            "accessorDiagnostic": "schema_accessor",
+            "accessorReads": 0
+          }
+        ]
+      }
+    },
+    {
+      "path": "nonvisual-schema-bridge-iNqUb9/receipt.json",
+      "sha256": "7db33145cacd83f5c1cbbdcd56e81c2b343b995f9695cd0144ccc5d2a8ba81e8",
+      "receipt": {
+        "head": "38f39d28d555055f57749c2752560c11d25e02a0",
+        "windows": 0,
+        "scope": "Real production publication, authenticated local bridge route, refresh ledger and logger in Electron. Controlled local protocol inputs only; no enrolled provider card or external Refresh.",
+        "tools": 2,
+        "bytes": 225343,
+        "actualGraceMs": 150000,
+        "foreignFailureRefused": true,
+        "validDiagnosticAccepted": true,
+        "arbitraryDiagnosticNotLogged": true,
+        "exactLocalObservationCurrent": true,
+        "externalBrowserOpenIntentsSuppressed": 0,
+        "logs": [
+          "plugin refresh surface=plugins: schema read refused (schema_bound)"
+        ]
+      }
     }
   ],
   "wslResults": [
@@ -459,6 +722,14 @@
     {
       "name": "continuation-wal",
       "head": "d385a4cdb27216f41a48d307ff7aed0f7b418de4",
+      "exit": 0,
+      "clean": "yes",
+      "os": "Linux-x64-WSL2",
+      "node": "v22.23.5"
+    },
+    {
+      "name": "rotation-continue",
+      "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
       "exit": 0,
       "clean": "yes",
       "os": "Linux-x64-WSL2",
@@ -496,6 +767,14 @@
     },
     {
       "path": "wsl-verify-continuation-wal.stderr.log",
+      "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
+    },
+    {
+      "path": "wsl-verify-rotation-continue.stdout.log",
+      "sha256": "c274790c9ff5dd6315a1fad0af5dae9206f060d9b4a25a8fe88723ba392d59e0"
+    },
+    {
+      "path": "wsl-verify-rotation-continue.stderr.log",
       "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
     },
     {
@@ -563,6 +842,30 @@
     {
       "path": "mcp-review-final-checklist-2.json",
       "sha256": "f8c6add1a0f7ad320d614f36f3ea39e756924d89b1c4d83137409544fd1d261f"
+    },
+    {
+      "path": "base-3f80881b-candidates.json",
+      "sha256": "41c56189926738e7842999e474012c523b74c8717f2c7127e80bce0327181c0b"
+    },
+    {
+      "path": "base-3f80881b-regression-syFmVs/receipt.json",
+      "sha256": "87236b9b69d7c488d1b03ba2a0d44ee8972ff7071d43d5ea58f637206f5912a4"
+    },
+    {
+      "path": "prepare-base-3f80881b.mjs",
+      "sha256": "5d79554c2a1ac2e18a4c9337cda5bb9d28a29ce9fe25d04a3caacdc5731ed38f"
+    },
+    {
+      "path": "verify-base-3f80881b-regression.mjs",
+      "sha256": "73ea83b19b9b0129b33ae51dd5e8860d44e941bdae30887a0289e43c63f1b66b"
+    },
+    {
+      "path": "wsl-base-3f80881b-full-verify.sh",
+      "sha256": "cfb6d78910f501c1a9ed39df98110aa978910fef9bf8e231f05480b2cb148cd0"
+    },
+    {
+      "path": "check-base-3f80881b-publication.mjs",
+      "sha256": "be0d59d6e07520facc858ad4702be4522fcd5dcd2fa7e991b31e76db8e8530b9"
     }
   ],
   "mcpReview": {
