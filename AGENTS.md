@@ -4134,6 +4134,20 @@ Block persists the exact conversation's local-tool refusal across all MCP surfac
 user release/deletion removes it. It does not remotely terminate ChatGPT or erase history.
 Neither action may spill into another local session merely because labels or timing match.
 
+An after-Stop fresh-turn Continue belongs to the exact stopped conversation, not merely
+to the local session. Its first filing and every retry carry that conversation and a
+live owed-operation check into the outbox. The filing uses the session mutation fence
+against rebind and rechecks the obligation after the durable write before publishing the
+row; if revoked it restores the prior outbox. Unsent queued or not-yet-authorized
+after-Stop rows are retired when the exact live obligation ends or their session moves
+to another conversation. On cold load all clearly unspent after-Stop rows are durably
+retired before the queue is exposed: the process-local retry authority cannot survive
+a crash after the first filing or a failed compensation. A failed recovery write
+refuses offers until repair succeeds. This deliberately does not resume an unsent
+automatic rotation across restart; authored messages are unaffected. Claim and Send
+recheck the live obligation after asynchronous saves. Already authorized or ambiguous
+legacy browser sends retain their exact receipt custody and are never replayed.
+
 ### Send check: a local veto before automatic sends (#1794)
 
 `ui.sendCheckUrl` (Settings → General → For developers → Check automatic sends) names a program on

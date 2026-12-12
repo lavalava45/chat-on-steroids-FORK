@@ -11,7 +11,7 @@ import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
 import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
-import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents } from './store.js';
+import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents, withSessionMutationFence } from './store.js';
 import { assertSessionNotRemoving } from './removal.js';
 import { noteEditReplacement, noteEditReplacements } from './edits.js';
 import { userPromptText } from '../../shared/user-prompt.js';
@@ -371,6 +371,10 @@ async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   }
   if (!entry.sessionId) return entry.transportIntent !== 'tool';
   const session = await getSession(entry.sessionId);
+  // Unlike authored messages, an after-Stop rotation belongs to its stopped chat and live obligation.
+  if (afterStopRotation(entry) &&
+      (!entry.conversationId || session?.conversationId !== entry.conversationId || isChatBlocked(entry.conversationId) ||
+       rotationAuthorities.get(entry.id)?.() !== true)) return false;
   // Departure suspends already accepted delivery through the final Send check.
   // A new explicit immediate message remains a user action that may open the chat. The page
   // reports a close a moment after it happens, so a message typed within that moment counts as new
@@ -439,6 +443,18 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
   });
 }
 let entries: InputEntry[] | null = null;
+// A retry obligation belongs to this process, not just to a chat ID.
+const rotationAuthorities = new Map<string, () => boolean>();
+const afterStopRotation = (row: InputEntry): boolean => row.purpose === 'rotation' && row.afterStop === true;
+const unspentAfterStop = (row: InputEntry): boolean => afterStopRotation(row) &&
+  (row.state === 'queued' || (row.state === 'browser' && row.requiresAuthorization === true && row.sendAuthorizedAt === undefined));
+async function afterStopCurrent(row: InputEntry): Promise<boolean> {
+  if (!afterStopRotation(row)) return true;
+  if (!row.sessionId || !row.conversationId) return false;
+  const session = await getSession(row.sessionId);
+  return session?.conversationId === row.conversationId && !isChatBlocked(row.conversationId) &&
+    rotationAuthorities.get(row.id)?.() === true;
+}
 let chain: Promise<unknown> = Promise.resolve();
 // A timestamp written before the claim commit cannot prove that its response was
 // available. Restart discards this evidence and repeats the stable message id.
@@ -562,8 +578,15 @@ async function load(): Promise<InputEntry[]> {
   const raw = await readDurable<unknown>(STATE, { strict: true });
   const parsed = z.array(entrySchema).safeParse(raw ?? []);
   if (!parsed.success) throw new Error('The message outbox could not be read safely');
-  let scheduledRoutingChanged = false, scheduledRepaired = 0;
+  let scheduledRoutingChanged = false, scheduledRepaired = 0, recoveredRotations = 0;
   const routed = parsed.data.map((row): InputEntry => {
+    // Cold start cannot recover the live retry obligation. The first filing may
+    // have landed just before revocation or a failed compensating write.
+    // Authorized and ambiguous legacy browser claims retain receipt custody.
+    if (unspentAfterStop(row)) {
+      recoveredRotations++;
+      return { ...row, state: 'cancelled' };
+    }
     // A live eligibility window cannot include time while the app was closed.
     // Keep only checkpointed eligible milliseconds across restart.
     if (row.scheduled && row.scheduledPickupSince !== undefined) row = { ...row, scheduledPickupSince: undefined };
@@ -593,9 +616,12 @@ async function load(): Promise<InputEntry[]> {
     }
     return row;
   });
-  if (scheduledRoutingChanged) {
+  if (scheduledRoutingChanged || recoveredRotations) {
+    // Keep entries null until the repair is durable. A failed write refuses
+    // offers/claims instead of publishing the unspent row.
     await writeDurableNow(STATE, routed, { onPersisted: () => deliveryHooks?.changed() });
-    logInfo(`input: ${scheduledRepaired} scheduled message(s) moved to browser-only custody on load (legacy routing repaired)`);
+    if (scheduledRoutingChanged) logInfo('input: ' + scheduledRepaired + ' scheduled message(s) moved to browser-only custody on load (legacy routing repaired)');
+    if (recoveredRotations) logInfo('input: ' + recoveredRotations + ' after-Stop Continue(s) retired on load: no live retry obligation survives restart');
   }
   entries = routed;
   const legacyOpeningRepair = await migrateLegacyOpeningOwners(entries);
@@ -720,12 +746,23 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
   // Slot admission is ordered and stateful, so inspect scheduled rows serially in the
   // same queue order as pendingBrowserInputs before calculating their eligible time.
   const releasedScheduledClaims: string[] = [];
+  const retiredRotations: Array<{ id: string; reason: string }> = [];
   const scheduledEligibility = new Map<string, boolean>();
   for (const row of ordered(current)) if (row.scheduled && row.state === 'queued')
     scheduledEligibility.set(row.id, await scheduledPickupEligible(row, current));
   const next = await Promise.all(current.map(async (storedRow): Promise<InputEntry> => {
     let row = storedRow;
     if (companionOf(current, row)) return row;
+    if (unspentAfterStop(row)) {
+      const session = row.sessionId ? await getSession(row.sessionId) : null;
+      const reason = !row.conversationId || session?.conversationId !== row.conversationId ? 'its session left the stopped conversation'
+        : isChatBlocked(row.conversationId) ? 'chat blocked'
+        : rotationAuthorities.get(row.id)?.() !== true ? 'live obligation withdrawn' : null;
+      if (reason) {
+        retiredRotations.push({ id: row.id, reason });
+        return { ...row, state: 'cancelled' };
+      }
+    }
     if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined)
       row = { ...row, scheduledPickupSince: undefined };
     if (row.recovery && row.state === 'browser' && row.sendAuthorizedAt !== undefined &&
@@ -866,6 +903,7 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     await commit(next, { notify });
     // After the write: a failed save leaves the claim where it was, and the log must not say it was released.
     for (const id of releasedScheduledClaims) logInfo(`input ${id}: scheduled claim released: its browser never authorized Send before the timeout; it queues again`);
+    for (const { id, reason } of retiredRotations) logInfo('input ' + id + ': after-Stop Continue retired: ' + reason);
     for (const [index, row] of next.entries()) if (row.pickupFailedAt !== undefined && current[index]?.pickupFailedAt === undefined) {
       const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
       let context = '';
@@ -912,12 +950,19 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
-type InputCommitOptions = { notify?: boolean };
-async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
+type InputCommitOptions = { notify?: boolean; stillCurrent?: () => boolean };
+async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<boolean> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
     ? { ...row, text: '[Temporary planner]', deliveryText: undefined, response: undefined } : row);
-  try { await writeDurableNow(STATE, durableRows(next)); }
+  try {
+    await writeDurableNow(STATE, durableRows(next));
+    // A revoked rotation must not become claimable after its durable write.
+    if (options.stillCurrent && !options.stillCurrent()) {
+      await writeDurableNow(STATE, durableRows(entries ?? []));
+      return false;
+    }
+  }
   catch (error) {
     // durable.ts retries failed generations. Never let a rejected send claim or
     // enqueue become live later behind the caller's back.
@@ -925,11 +970,16 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
     throw error;
   }
   entries = next;
+  for (const id of rotationAuthorities.keys()) {
+    const row = next.find(entry => entry.id === id);
+    if (!row || terminal(row)) rotationAuthorities.delete(id);
+  }
   wakeBrowserWork();
   for (const listener of inputListeners) { try { listener(); } catch { /* observer only */ } }
   if (options.notify !== false) {
     try { deliveryHooks?.changed(); } catch { /* a detached renderer does not undo a durable commit */ }
   }
+  return true;
 }
 /** Reserve the attempt durably before crossing into Goal's control ledger. The failed
  * row is the crash tombstone: an ambiguous settings write is never replayed after a
@@ -1028,6 +1078,12 @@ async function target(entry: InputEntry): Promise<string | null> {
   if (entry.opening && session?.origin?.kind === 'desktop' && !session.conversationId) return null;
   if (!session?.conversationId) throw new Error('This recording has no ChatGPT conversation');
   if (isChatBlocked(session.conversationId)) throw new Error('Unblock this conversation before sending');
+  // An after-Stop Continue must never be retargeted to a successor conversation.
+  // The eligibility gate separately requires the original chat still to own the session.
+  if (entry.purpose === 'rotation' && entry.afterStop) {
+    if (entry.conversationId && isChatBlocked(entry.conversationId)) throw new Error('Unblock this conversation before sending');
+    return entry.conversationId;
+  }
   return session.conversationId;
 }
 /**
@@ -1146,22 +1202,38 @@ export function fileRotationInput(sessionId: string, turnId: string): Promise<In
  * The fresh-turn continue for a turn the app stopped (`ui.rotateStopFallback`): an ordinary message,
  * sent once ChatGPT shows the stop and nothing runs. Nothing else of the person's may be waiting.
  */
-export function fileRotationContinueAfterStop(sessionId: string, turnId: string): Promise<InputEntry | null> {
+export function fileRotationContinueAfterStop(sessionId: string, turnId: string, expectedConversationId: string,
+  stillOwed: () => boolean = () => true): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
     if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
-    const session = await getSession(sessionId);
-    if (!session?.conversationId || session.activeTurnId || isChatBlocked(session.conversationId)) return null;
-    const now = Date.now();
-    const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
-      authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
-      queuedTurn: { conversationId: session.conversationId, turnId }, state: 'queued', owner: null, createdAt: now,
-      conversationId: session.conversationId };
-    await commit(append(current, entry));
-    // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
-    // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
-    noteAutomaticReply(session.conversationId, entry.text);
-    return { ...entry };
+    return withSessionMutationFence(sessionId, async session => {
+      const refusal = session.conversationId !== expectedConversationId ? 'conversation changed'
+        : session.activeTurnId ? 'a turn is running' : isChatBlocked(expectedConversationId) ? 'chat blocked'
+        : !stillOwed() ? 'obligation withdrawn' : null;
+      if (refusal) {
+        logInfo(`turn rotation: after-Stop Continue not filed: ${refusal}`);
+        return null;
+      }
+      const now = Date.now();
+      const entry: InputEntry = { id: randomUUID(), sessionId, text: rotationMessage(), mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
+        authoredSource: 'none', purpose: 'rotation', afterStop: true, transportIntent: 'browser',
+        queuedTurn: { conversationId: expectedConversationId, turnId }, state: 'queued', owner: null, createdAt: now,
+        conversationId: expectedConversationId };
+      rotationAuthorities.set(entry.id, stillOwed);
+      let published = false;
+      try {
+        if (!await commit(append(current, entry), { stillCurrent: () => stillOwed() && !isChatBlocked(expectedConversationId) })) {
+          logInfo('turn rotation: after-Stop Continue withdrawn during outbox save: obligation or permission changed');
+          return null;
+        }
+        published = true;
+      } finally { if (!published) rotationAuthorities.delete(entry.id); }
+      // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
+      // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
+      noteAutomaticReply(expectedConversationId, entry.text);
+      return { ...entry };
+    });
   });
 }
 
@@ -1691,6 +1763,10 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     // holds Goal until either the exact send receipt or a known pre-click abort.
     if (!row.recovery && row.completedTurnId && row.sessionId && conversationId)
       await consumeGoalReplyForInputNow(conversationId, row.sessionId, row.completedTurnId);
+    if (afterStopRotation(row) && !await afterStopCurrent(row)) {
+      logInfo('input ' + row.id + ': after-Stop Send not authorized: live obligation or conversation changed during save');
+      return false;
+    }
     return !row.recovery || await recoveryCurrent(row);
   });
 }
@@ -2691,9 +2767,9 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
         ? { ...entry, state: 'failed', error: (error as Error).message.slice(0, 200) } : row));
       throw error;
     }
-    // Preparation may await project and prompt reads. Recheck scheduled custody
-    // immediately before the durable browser claim so a newly active turn holds it.
-    if (entry.scheduled && !(await browserInputAllowed(entry))) return null;
+    // Preparation may await project and prompt reads. Recheck scheduled and
+    // after-Stop rotation custody immediately before the durable browser claim.
+    if ((entry.scheduled || (entry.purpose === 'rotation' && entry.afterStop)) && !(await browserInputAllowed(entry))) return null;
     await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
       state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization, completedTurnId: claimed.completedTurnId } : row),
       entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');
@@ -2701,7 +2777,11 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
       await consumeGoalReplyForInputNow(conversationId, entry.sessionId, completedTurnId);
     logInfo(`input ${id}: browser claimed after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
     const withoutMention = await imageRequestWithoutMention(entry, session, companion);
-    if (withoutMention) logInfo(`input ${id}: asks for an image, so it goes out without the Core mention`);
+    if (withoutMention) logInfo('input ' + id + ': asks for an image, so it goes out without the Core mention');
+    if (afterStopRotation(entry) && !await afterStopCurrent(entry)) {
+      logInfo('input ' + id + ': after-Stop claim not published: live obligation or conversation changed during save');
+      return null;
+    }
     return { ...combinedInput(claimed, companion), ...selection, text: claimed.deliveryText ?? claimed.text,
       ...(withoutMention ? { coreMention: false as const } : {}) };
   });
@@ -2926,7 +3006,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
 
 export function resetInputForTests(): void {
   ownSentStore = null; ownSentLoad = null; ownSentChain = Promise.resolve(); ownSentUnsaved = [];
-  if (ownSentPruneTimer) { clearInterval(ownSentPruneTimer); ownSentPruneTimer = null; } entries = null; chain = Promise.resolve(); offered.clear(); decisionWaiters.clear(); declinedRotations.clear(); slotWaits.clear(); }
+  if (ownSentPruneTimer) { clearInterval(ownSentPruneTimer); ownSentPruneTimer = null; } entries = null; chain = Promise.resolve(); offered.clear(); decisionWaiters.clear(); declinedRotations.clear(); slotWaits.clear(); rotationAuthorities.clear(); }
 
 export async function pausedBrowserHelpers(): Promise<Array<{ id: string; sourceSessionId: string }>> {
   return (await listInputs()).filter(row => row.purpose === 'decision' && row.state === 'cancelled' && row.cancelledByUser === true && !row.conversationId && row.decisionSourceSessionId)
