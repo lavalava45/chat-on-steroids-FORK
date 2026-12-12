@@ -74,7 +74,7 @@
       "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
       "priorTargeted": "prior 1 failed/2 passed; author main/stable each 7 failed/2 passed; 9/9 targeted and 660/660 adjacent, typecheck pass; strict receipts",
       "fullVerify": "queued exact-head Linux-x64 WSL2 verify",
-      "liveProof": "Chrome 158 actual full extension, isolated controlled legacy/native provider-page fixtures, no provider network; real publisher 2 tools 225343 bytes; both exact, Core dense/oversize/accessor refused, no getter execution, closed diagnostic reasons. nonvisual-schema-proof-M9IARd/receipt.json. No real enrolled provider refresh.",
+      "liveProof": "Chrome 158 actual full extension, isolated controlled legacy/native provider-page fixtures, no provider network; real publisher 2 tools 225343 bytes; both exact, Core dense/oversize/accessor refused, no getter execution, closed diagnostic reasons. nonvisual-schema-proof-M9IARd/receipt.json. Additional actual Electron publication/loopback bridge/refresh ledger and log proof after full 150000ms grace: foreign ID refused, closed diagnostic logged, arbitrary diagnostic not logged, exact local observation current, durable schema identity matched. nonvisual-schema-bridge-eP65eR/receipt.json. No real enrolled provider refresh.",
       "authorCi": "fork 48981228395 13/13 SUCCESS",
       "publication": "fork preflight only, full verify pending"
     },
@@ -419,6 +419,26 @@
           "server stopped"
         ]
       }
+    },
+    {
+      "path": "nonvisual-schema-bridge-eP65eR/receipt.json",
+      "sha256": "f05bd7c897e268fc2824f1827119187f1f4f63a45eb3e4fca843ba3c67e2c8ef",
+      "receipt": {
+        "head": "5a4b0fd184371316bc6290bef5fde356d2e93aef",
+        "windows": 0,
+        "scope": "Real production publication, authenticated local bridge route, refresh ledger and logger in Electron. Controlled local protocol inputs only; no enrolled provider card or external Refresh.",
+        "tools": 2,
+        "bytes": 225343,
+        "actualGraceMs": 150000,
+        "foreignFailureRefused": true,
+        "validDiagnosticAccepted": true,
+        "arbitraryDiagnosticNotLogged": true,
+        "exactLocalObservationCurrent": true,
+        "externalBrowserOpenIntentsSuppressed": 0,
+        "logs": [
+          "plugin refresh surface=plugins: schema read refused (schema_bound)"
+        ]
+      }
     }
   ],
   "wslResults": [
@@ -509,6 +529,18 @@
     {
       "path": "review-missing-AptsFG/receipt.json",
       "sha256": "1bc863892857f52b88ef19e7f36affbbe92c6e70d2388a5e994c2b7776f312b7"
+    },
+    {
+      "path": "verify-saved-queue-evidence.mjs",
+      "sha256": "e3abf08fc92cdfff3f8fa44859fbeae62ce5aa3693c1122b93a49f309068d511"
+    },
+    {
+      "path": "publish-verified-wsl-candidate.mjs",
+      "sha256": "1d0b0c80f758a5f7ab83b3aa21b961cedc90c5950baba2eb6cc80651597897bd"
+    },
+    {
+      "path": "continuation-wal-publication-receipt.json",
+      "sha256": "9fcdab454be429d4f1bbf3bc49600e3903ec41325b7c5cad55dae99c9f3481d0"
     }
   ],
   "mcpReview": {
