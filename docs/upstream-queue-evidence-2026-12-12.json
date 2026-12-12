@@ -4,7 +4,16 @@
   "stable": "7546c4337409f1f174e1ee95056b78eceb87b009",
   "scope": "Local FORK evidence register; no active profile data. Raw files are kept in migration/pr-preparation-20261212; hashes refer to those exact bytes.",
   "currentAuthorBase": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
-  "updatedWslResults": [],
+  "updatedWslResults": [
+    {
+      "name": "rotation-continue",
+      "head": "f78287121071382663d58a903bfbe7ee86590c84",
+      "exit": 0,
+      "clean": "yes",
+      "os": "Linux-x64-WSL2",
+      "node": "v22.23.5"
+    }
+  ],
   "candidates": [
     {
       "name": "fiber-sightings",
@@ -78,10 +87,10 @@
       "branch": "pr/rotation-continue-base-3f80881b",
       "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
       "priorTargeted": "Current author base 3f80881b: 15 named fail-first / 2 controls; 17/17 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
-      "fullVerify": "running exact updated-head Linux-x64 WSL2 verify",
+      "fullVerify": "PASS exact updated head f78287121, Linux x64 WSL2 Node22.23.5 CI retry1 workers2; 13387+10=13397 passed,219+24 skipped; exit0 clean",
       "liveProof": "Repeated on exact updated head: nonvisual-component-proof-0rrwlw/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
-      "authorCi": "fork 48997683842 dispatched on exact updated head",
-      "publication": "fork preflight only; current-head full verify and CI completion pending",
+      "authorCi": "fork 48997683842 attempt2; 10 success, 1 cancelled, 2 queued at last observation; no runner allocated to cancelled macOS jobs",
+      "publication": "not submitted: macOS CI incomplete",
       "preRebase": {
         "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
         "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
@@ -98,7 +107,7 @@
       "branch": "pr/large-schema-base-3f80881b",
       "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
       "priorTargeted": "Current author base 3f80881b: 7 named fail-first / 2 controls; 9/9 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
-      "fullVerify": "queued exact updated-head Linux-x64 WSL2 verify",
+      "fullVerify": "running exact updated-head Linux-x64 WSL2 verify",
       "liveProof": "Repeated on exact updated head: nonvisual-schema-proof-2KVssg/receipt.json + nonvisual-schema-bridge-iNqUb9/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
       "authorCi": "fork 48997693488 dispatched on exact updated head",
       "publication": "fork preflight only; current-head full verify and CI completion pending",
@@ -788,6 +797,14 @@
     {
       "path": "mcp-review-b25097bb0/full-verify-retry.stderr.log",
       "sha256": "d65cefb906ee7f79c1db0aef46f1c9b66cd10cb93ae96599a696934c0a29631c"
+    },
+    {
+      "path": "wsl-base-3f80881b-verify-rotation-continue.stdout.log",
+      "sha256": "6e1500e40f5b227c7bd0bb3d9ac45c9090aaa8ba51b09dbbd313d280dc847859"
+    },
+    {
+      "path": "wsl-base-3f80881b-verify-rotation-continue.stderr.log",
+      "sha256": "a762938367ff128ddcfb102fec94ce6d95902099d13ab0a2ba8e01e16351ab91"
     }
   ],
   "gateArtifacts": [
@@ -865,7 +882,7 @@
     },
     {
       "path": "check-base-3f80881b-publication.mjs",
-      "sha256": "be0d59d6e07520facc858ad4702be4522fcd5dcd2fa7e991b31e76db8e8530b9"
+      "sha256": "5cb2cea950d6491aa4e7969a0b66af9e0239453678640bd62e081cc6166aa6c6"
     }
   ],
   "mcpReview": {
