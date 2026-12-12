@@ -6,7 +6,7 @@ All have sole parent `8f7ea54d2`; local branches `pr/<name>-20261212`. Drafts an
 
 | Candidate | Head | State |
 |---|---|---|
-| fiber-sightings | `bcb3a72ec` | Prior targeted fail-first PASS |
+| fiber-sightings | `bcb3a72ec` | Node 22 fail-first on stable/main PASS; 190 focused PASS; initial full verify exit 1; isolated repeat of failing cases PASS on both revisions; controlled full-extension Chrome reproduction PASS; fork CI preflight and full verify repeat pending |
 | handoff-generation | `2696b46ac` | Prior targeted fail-first PASS |
 | continuation-wal | `d385a4cdb` | Prior targeted fail-first PASS |
 | mcp-retirement | `2d4c27df9` | Prior targeted fail-first PASS; long-wait explanation required |
@@ -14,7 +14,14 @@ All have sole parent `8f7ea54d2`; local branches `pr/<name>-20261212`. Drafts an
 | large-schema | `0adc25af1f` | Prior targeted fail-first PASS; contract/decision checklist open |
 | compaction-late-final | `8f90805c3` | Fresh independent fail-first not yet run |
 
-No new PR or push. Independent full verify and author CI remain pending for every candidate; all need genuine live proof. Do not treat integrated FORK tests as independent verification. User authorized submission only after applicable checks pass; no invented proof.
+No new upstream PR. Fiber alone was pushed to `origin/pr/fiber-sightings-20261212` for [preflight CI](https://github.com/lavalava45/chat-on-steroids-FORK/actions/runs/48966756574) on the exact candidate; no other candidate pushed. User authorized submission only after applicable checks pass. Do not treat integrated FORK tests as independent verification or an offline controlled reproduction as a naturally occurring provider conflict.
+
+### Fiber independent evidence (2026-12-12)
+
+- Windows x64, Node 22.23.5, Vitest 5.1.2; new regression fails on the original stable and upstream main Fiber implementation at the empty-sightings assertion. Candidate shell-compat and connector-identity: 190/190 PASS, no retry. Diff 24 lines, 3 files; no UI change or additional provider requests.
+- Full `npm run verify` with CI retry=1: exit 1, 13,382 PASS / 197 SKIP / 2 FAIL, 529 passed files / 16 skipped / 2 failed. `renderer-timeline.part1` immediate A→B→A and `bridge.test.ts` Loop show retry; exact upstream code/test files unchanged. Isolated affected tests (3 including deferred trace variant) PASS on upstream and candidate without retry. Cause of full-run instability not proven. CSS error printed by a passing renderer-state file is not a reported failing test. Native serial phase not reached. A fresh full verify with `VITEST_MAX_WORKERS=3` and CI retry=1 is in progress in the disposable worktree; no test changes.
+- Chrome 158.0.8127.108, actual full unpacked extension (32 files byte-verified), isolated profile and synthetic page, provider network blocked: baseline/candidate valid sightings 1/1, conflicting requests 0/0, conflicting sightings 1/0, recovered sightings 1/1. This is a controlled browser reproduction, not evidence of a natural provider incident. Temporary browser profiles removed. Local PR checklist returns zero findings, but that does not prove full verify or acceptance.
+- Receipts: `migration/pr-preparation-20261212/fiber-{before-*,adjacent-node22,full-verify-node22,full-verify-node22-workers3,upstream-*,candidate-*,full-extension-proof}*`. Updated draft retains unchecked full-verify and maintainer-edit gates. Current running FORK package `2.1.59-upstream-22825a1d3` verified by process path; not modified.
 
 GitHub CLI and remote refs checked on 2026-12-12. Official stable `v2.1.59` = `7546c4337`; latest main = `8f7ea54d2`.
 
