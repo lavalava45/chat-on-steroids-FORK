@@ -1,5 +1,39 @@
 # Обратный аудит COS-FORK: upstream как основной владелец
 
+## Актуальная проверка — 12.12.2026, официальный v2.1.59
+
+GitHub remote HEAD `8f7ea54d2` подтверждён через ls-remote; peeled release tag `7546c4337`. FORK до аудита `3651970fb`, интегрирован авторский `0b246a8b0`. Два последующих PR автора #2472/#2473 меняют sleeping-worker note и log redaction. `git merge-tree --write-tree HEAD upstream/main` без конфликтов; tree `fa24d5b06ad2f405fbc77a05852b0a5ff735ddd0`. В отдельном git archive snapshot (не worktree), Node 26.14.0, общие неизменённые зависимости, typecheck PASS и 196/196: logger-redact, runtime-gc, renderer-i18n-source, handoff-budget, plugin-refresh, plugin-refresh-evidence, plugin-refresh-late-custody, compaction-journal-repro. Полный verify не запускался на этом tree. Ранее полный verify `3b0b51249` с CI retry=1: 13823 PASS / 195 SKIP / 0 FAIL; это другая ревизия. Не переключать live COS по результату пробного merge.
+
+### Независимые PR: повторный fail-first на обеих авторских базах
+
+Для каждого кандидата создан merge tree с актуальным main и отдельно stable. В временную незарегистрированную копию оригинала перенесены только изменённые тесты, запущены выбранные регрессии; затем добавлены production/contract deltas того же merge tree, повторён тот же набор. Между кандидатами восстанавливались исходные файлы. Оба базовых набора дали одинаковые счётчики; все десять merge tree чистые. Строки вне test/ и translations включают AGENTS.md; размер от текущего upstream, не всей истории ветки.
+
+| Candidate | Exact local head | Non-test/non-locale / total lines | Before (FAIL/PASS) | After PASS | Readiness |
+|---|---|---:|---:|---:|---|
+| review/pr-fiber-sightings-20261208 | b18769ca4 | 9/24 | 1/0 | 1 | Highest; live proof, full verify |
+| review/pr-handoff-generation-20261208 | 05f107987 | 13/36 | 1/0 | 1 | Highest; live proof, full verify |
+| review/pr-continuation-wal-20261208 | e9d358886 | 80/130 | 1/0 | 1 | Highest; durability and old-data proof |
+| audit/pr-mcp-retirement-20261208 | 54fc290c9 | 58/377 | 2/7 | 9 | Highest; real HTTP fixture, full verify/live runtime receipt |
+| review/pr-rotation-continue-20261208 | 4b6c1acd5 | 102/222 | 4/1 | 5 | High; crash window remains documented |
+| audit/pr-large-schema-20261208 | 2726fa61c | 96/192 | 4/0 | 4 | High; authenticated HTTP and UTF-8 bounds, live provider proof |
+| audit/pr-project-entry-20261208 | a6f6007e7 | 23/56 | 1/0 | 1 | Medium-high; English native label not compliant until language-independent/non-English evidence |
+| audit/pr-goal-plan-scope-20261208 | 5751bd6d6 | 18/72 | 1/0 | 1 | Medium; instruction-string assertion, not provider behavior |
+| audit/pr-refresh-confirmation-20261208 | ab5fd6b3d | 90/219 | 3/0 | 3 | Medium; two behavioral assertions, one absent fingerprint API TypeError; not real native confirmation proof |
+| audit/pr-refresh-retry-20261208 | ee4478dc5 | 184/534 | 9/1 | 10 | Medium; recheck independently against newer maintenance/custody changes |
+| Total, per base | | | 27/9 | 36 | Targeted only |
+
+MCP pipelined HTTP regression alone now passes on both original and patched sources; the complete nine-case suite still reproduces both just-finished-response truncation cases (escalation false/true) on both upstream bases and passes 9/9 after the patch. Do not infer the whole patch is obsolete from the single green control. For the four review branches, prior broader focused results (182 / 914 / 1034 / 297) are from older bases, not re-executed full suites. No independent current full verify, live app proof, GitHub CI or publication. Author CONTRIBUTING.md requires latest stable reproduction, fail-first, edge cases, 12 locales, platforms, legacy/damaged state where applicable, logged decisions, bounded cost, live proof, UI before/after where relevant, <=600 non-test/non-locale lines, green verify, narrow contents, contract docs and correct dependency ordering.
+
+### Additional recent deltas and unresolved candidates
+
+Explicit-base three-way merge of individual commit (parent as merge base) onto `8f7ea54d2`: `7ee8fc983` late prior-question final, `06f75be5d` journal/attribution warning dedup, `0506964a3` opaque Goal overlay apply cleanly (108, 36, 30 total changed lines). Not independently tested in this new audit. The first is a strong next extraction; the overlay needs UI/live screenshots. `2e3a65754` queued Send ownership, `e740b740c` DIL capture, `0fb3c9a46` native quotation, `9355d3d5d` mounted editor, `c573f057d` Project draft reason, `2fe9223de` editor/custody, `d6b22af3e` stdio startup diagnostics, `56f551c1a` Refresh/brief normalization and `8738b39bd` maintenance Refresh have content conflicts as individual deltas; not ready independent PRs. Fork-only doc conflicts are separate from code conflicts. `d6b22af3e` is not in main; retain only as unintegrated candidate, re-evaluate privacy/i18n. #2347 MERGED on Dec 8; local Part B `895c49a59` conflicts in goal.ts, remote draft FORK #2 DIRTY. Do not resubmit Part A or umbrella #2296.
+
+### Canonical Git checkout
+
+Initial status: main `3651970fb`, modified ROADMAP.md (GOAL-02), 12 registered non-bare worktrees. Three archived dirty trees had experiment sources/tests; source snapshots stored in local archive refs `3f5eb3e4a`, `c5a9a527b`, `62ba47e1a` using temporary indexes, original HEAD/metadata/pointers retained, 17 generated matrix JSONs kept as separate hashed evidence. All eleven archived worktree registrations removed after path validation and exact dry-run; their files, ignored packages and evidence retained in place. Backup manifest `archive/source-worktrees-20261210/git-registration-backup-20261212-16931cc6/manifest.json`. GOAL-02 committed `a64bf63fa`. Final registered checkout count one (plus bare). No reset/clean, branch deletion, remote mutation, merge into main, build selection or active session/profile change.
+
+## Исторический аудит 08.12.2026
+
 Дата: 08.12.2026. Решение пользователя: максимальное соответствие оригиналу, минимальные точечные изменения вместо повторного исправления уже исправленного. Не переносить старые патчи автоматически; не заменять сотни строк авторского кода. Обязательное поведение и разрешения должны сохраниться.
 
 ## Контрольные точки

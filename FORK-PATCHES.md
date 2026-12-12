@@ -1,5 +1,13 @@
 # COS FORK — актуальные патчи
 
+**Контрольная точка 12.12.2026 — v2.1.59.** Исходники перед документированием: `a64bf63fa` (только ROADMAP поверх `3651970fb`); официальный релиз `7546c4337`, последний авторский main `8f7ea54d2` (#2472/#2473), интегрированный upstream `0b246a8b0`. Пробный merge всего FORK без конфликтов: typecheck PASS, 196/196 целевых тестов PASS. Полный verify объединённого дерева и live acceptance не выполнены. Последний полный verify `3b0b51249`: 13823 PASS / 195 SKIP / 0 FAIL с CI retry=1.
+
+- Единственное зарегистрированное рабочее дерево — `source/COS-FORK` (плюс bare `git/chat-on-steroids.git`). 11 архивных worktree сняты с регистрации без удаления файлов; незакоммиченные эксперименты сохранены в локальных archive refs `3f5eb3e4a`, `c5a9a527b`, `62ba47e1a`. Git metadata/pointers и manifest с 17 SHA-256 evidence находятся в `archive/source-worktrees-20261210/git-registration-backup-20261212-16931cc6`. GOAL-02 закоммичен отдельно `a64bf63fa`.
+- Десять независимых кандидатов чисто сливаются и со stable 2.1.59, и с последним main; на каждом 27 fail / 9 pass без соответствующего исправления, 36/36 pass после (только выбранные регрессии, не полный verify). Подробности и приоритеты: [upstream alignment audit](docs/upstream-alignment-audit.md), [PR tracker](docs/upstream-contributions-tracker.md). #2347 уже MERGED; не отправлять повторно. FORK #2 остаётся draft и конфликтует с текущим авторским goal.ts.
+- Следующие локальные коммиты, пригодные для отдельной проверки: `7ee8fc983` (late final), `06f75be5d` (warning dedup), `0506964a3` (opaque Goal status). Изолированное трёхстороннее применение их дельт чистое; отдельные свежие fail-first/verify/live gates не подтверждены. Полный branch с fork ancestry не является самостоятельным PR.
+
+Ниже — исторические контрольные точки и функциональный реестр; при расхождении использовать эту запись и фактические Git refs.
+
 **Граница upstream и FORK на 10.12.2026.** Официальный upstream — `upstream/main` и подтверждённая на GitHub ревизия `7546c4337`. Единственное рабочее дерево — `source/COS-FORK`, ветка `main`. Fast-forward до кода действующей portable `7ee8fc983` сохранил авторские коммиты и локальную историю. Сведения о более старых ревизиях ниже исторические.
 
 - Чистую реализацию смотри через `git show upstream/main:<путь>`. Локальные отличия смотри через `git diff 7546c4337..7ee8fc983 -- src extension test`. В этой паре FORK меняет 76 существующих файлов и добавляет 6 в `src` и `extension`. Изменения затрагивают в том числе Bridge, Recorder, Fiber и lifecycle браузера.

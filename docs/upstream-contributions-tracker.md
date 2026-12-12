@@ -1,4 +1,16 @@
-# Active upstream contributions — 2026-12-04
+# Upstream contributions — current check 2026-12-12
+
+GitHub CLI and remote refs checked on 2026-12-12. Official stable `v2.1.59` = `7546c4337`; latest main = `8f7ea54d2`.
+
+| PR | Current status / action |
+|---|---|
+| [#2347 A](https://github.com/totec448-spec/chat-on-steroids/pull/2347) | MERGED 2026-12-08 08:56:42 UTC; already an ancestor of FORK main. Do not resubmit. |
+| [#2296 umbrella](https://github.com/totec448-spec/chat-on-steroids/pull/2296) | OPEN, draft; do not revive the broad duplicate. |
+| [FORK #2 B](https://github.com/lavalava45/chat-on-steroids-FORK/pull/2) | OPEN, draft, remote head `e8b248993`, GitHub DIRTY. Prepared local head `895c49a59` conflicts with current upstream in goal.ts; re-extract the still-needed subset and verify before publication. |
+
+All ten independent local candidates merge without textual conflict on both stable and current main. Selected fresh fail-first tests on both bases: 27 failed / 9 passed before, 36 passed after. Highest-priority preparation: Fiber sightings, handoff generation, continuation WAL, MCP retirement; then rotation Continue and large schema. See [audit results](upstream-alignment-audit.md) for exact branches and limits. No new upstream PR or push. Each still needs current isolated full verify and maintainer-required live proof/checklist. Do not use integrated FORK verify as proof for an independent PR.
+
+## Historical tracker — 2026-12-04 (superseded status above)
 
 Checked on 2026-12-04 through live GitHub CLI, including the maintainer's latest comment, exact new PR head and line count. Of 27 submitted upstream PRs, 18 merged, seven closed without merge and two remain open.
 
