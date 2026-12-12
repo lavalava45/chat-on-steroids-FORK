@@ -49,7 +49,7 @@
       "fullVerify": "PASS exact review head Windows x64 Node22.23.5 CI retry1 workers2; 13383+34=13417 passed,197 skipped; exit0 clean",
       "liveProof": "PASS: actual built Electron app, isolated manual loopback MCP, real renderer IPC Disconnect; 0 chunks before disconnect, complete 47959-byte reply afterwards, RPC equality and disconnected state. Receipt queue-mcp-real-app-receipt.json.",
       "authorCi": "fork 48987698363 13/13 SUCCESS",
-      "publication": "OPEN #2476 updated to review head, new upstream checks pending; all three CodeRabbit comments answered",
+      "publication": "OPEN #2476 ready on review head; upstream 19/19 SUCCESS, three superseded CANCELLED checks; all three CodeRabbit comments answered",
       "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2476",
       "reviewHead": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
       "reviewCi": "48987698363",
