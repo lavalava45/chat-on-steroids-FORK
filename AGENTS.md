@@ -4231,7 +4231,13 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    `turn_end`, exactly one nonempty final. That outranks the mounted Fiber shape, which can
    lose the terminal when ChatGPT remounts a long answer under another assistant id. A second
    generation for the same user message (Retry/regenerate) fails closed; never pick the
-   newest final. After #1205 resolves the native GPT-6 `dil` reference to its
+   newest final. Late assistant messages can be excluded from the handoff interval only
+   when the exact recorded response generation and its opening question both predate
+   the handoff anchor and the exact opening question belongs to the same conversation.
+   Assistant ownership follows its recorded response generation, not an invented chat field.
+   Legacy unscoped questions prove ownership only in a single-chat session; after a rebind unscoped ownership stays
+   ambiguous. The bridge logs the number excluded and the ownership reason without text.
+   Unknown or same-question ownership stays in the ambiguity check. After #1205 resolves the native GPT-6 `dil` reference to its
    `fallbackMarkdown`, large stable finals can still have more than 120k of
    rendered HTML. The page attaches a bounded (256k), escaped visible-text
    rendering only with a unique, exact native/Fiber/selection message owner;
