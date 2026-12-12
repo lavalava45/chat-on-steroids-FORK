@@ -1,5 +1,7 @@
 # COS FORK — актуальные патчи
 
+**12.12.2026 — current integration:** runtime `22825a1d3` includes upstream `8f7ea54d2` and prior agreed FORK changes, with both excluded Stop integrations still absent. Source/build-current `2a6162c9` includes regenerated notices. Selected local-test package, full verify not green: 13791 PASS / 195 SKIP / 1 FAIL, isolated rotation 30/30 and native 33/33 PASS. Seven independent PR candidates prepared; see [tracker](docs/upstream-contributions-tracker.md). Running package unchanged. See [BUILD-MAP](docs/BUILD-MAP.md) for actual status.
+
 **Контрольная точка 12.12.2026 — v2.1.59.** Исходники перед документированием: `a64bf63fa` (только ROADMAP поверх `3651970fb`); официальный релиз `7546c4337`, последний авторский main `8f7ea54d2` (#2472/#2473), интегрированный upstream `0b246a8b0`. Пробный merge всего FORK без конфликтов: typecheck PASS, 196/196 целевых тестов PASS. Полный verify объединённого дерева и live acceptance не выполнены. Последний полный verify `3b0b51249`: 13823 PASS / 195 SKIP / 0 FAIL с CI retry=1.
 
 - Единственное зарегистрированное рабочее дерево — `source/COS-FORK` (плюс bare `git/chat-on-steroids.git`). 11 архивных worktree сняты с регистрации без удаления файлов; незакоммиченные эксперименты сохранены в локальных archive refs `3f5eb3e4a`, `c5a9a527b`, `62ba47e1a`. Git metadata/pointers и manifest с 17 SHA-256 evidence находятся в `archive/source-worktrees-20261210/git-registration-backup-20261212-16931cc6`. GOAL-02 закоммичен отдельно `a64bf63fa`.

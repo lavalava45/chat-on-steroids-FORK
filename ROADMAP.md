@@ -1,5 +1,7 @@
 # COS FORK — Roadmap
 
+**12.12.2026 update (REL-01 / REL-03 / UP-01):** latest integration `22825a1d3` full verify exit 1: after-Stop rotation row not filed within wait at `bridge-turn-rotation.test.ts:433`; retry null active turn at line 133. Isolated entire file 30/30 PASS, native serial 33/33 PASS; root cause unproven. Investigate fixture isolation/retry and after-Stop custody without weakening tests or authorization. Local-test package selected, no live acceptance yet. Seven independent PR branches prepared, independent full verify/author CI and genuine live evidence still required. See FORK-CHANGELOG, BUILD-MAP and PR tracker.
+
 Последняя сверка: 06.12.2026 (Israel). Реализованный код Compact & Resume и исправлений verify: `fa4bcd1151a429ab437d39d2ecf0925e296de84a`. Исходная ревизия расследования `9676c449`. Это дорожная карта собственного FORK, а не обещание сроков, журнал текущего процесса или список всех upstream-функций.
 
 Связанные документы: [реестр FORK-патчей](FORK-PATCHES.md), [история FORK](FORK-CHANGELOG.md), [карта сборок](docs/BUILD-MAP.md), [upstream PR](docs/upstream-contributions-tracker.md), [Computer Use](docs/computer-use-overhaul-plan.md), [авторский changelog](CHANGELOG.md).

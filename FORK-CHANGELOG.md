@@ -1,5 +1,12 @@
 # COS FORK — Changelog
 
+## 2026-12-12 — Upstream integration and local-test package
+
+- Integrated upstream `8f7ea54d2` in `22825a1d3` without conflicts; prior FORK ancestry and both optional Stop exclusions retained. Regenerated dependency notices only in `2a6162c9`; `verify:notices` PASS (102 packages, 7 catalog entries, 882 native archives/patches).
+- Full `npm run verify` (CI retry=1) exit 1: 13,791 passed, 195 skipped, 1 failed, 541 passed files, 16 skipped, 1 failed. `bridge-turn-rotation.test.ts:433` after-Stop row missing; retry at line 133 null active turn. Whole file subsequently 30/30 PASS without retry, native serial computer/MCP shutdown 33/33 PASS. Cause not established; REL-01 remains open. No test weakened. Log `migration/verify-upstream-22825a1d3.log`.
+- Windows x64 package `releases/testing/2.1.59-upstream-22825a1d3`, extension `3d04f81bc804`, native smoke PASS before/after relocation using isolated APPDATA/LOCALAPPDATA; 358 compiled files, 33 extension files and all 316 package hashes matched. Selected for local acceptance only despite non-green full verify; build/current `2a6162c9` (runtime code `22825a1d3`), running `ea33da4f5` remains rollback. Previous green package `3b0b51249` preserved. Both launcher Describe checks PASS, backup gate required. No active app/profile/extension/session changes. Old unrelated packages not deleted without protected-path inventory.
+- Seven independent single-commit PR branches prepared on exact upstream `8f7ea54d2`: see tracker. No remote publication, no independent full verify or live proof claimed; author CI pending.
+
 Журнал **наших** подтверждённых изменений, отдельно от upstream [CHANGELOG.md](CHANGELOG.md). [ROADMAP.md](ROADMAP.md) — задачи и критерии; [FORK-PATCHES.md](FORK-PATCHES.md) — актуальный состав патчей; [BUILD-MAP](docs/BUILD-MAP.md) — пакет/выбор/фактический запуск. Не переписывать авторскую историю.
 
 Записывать дату, ревизию, изменение, проверку (команда/набор, результат), связь с roadmap, остаточный блокер. Различать локально проверенный код, собранный пакет и живую приёмку. Если работа частична, фиксировать проверенную часть и оставлять открытый критерий в roadmap. План, queued, чтение, запущенная команда или неподтверждённая подпись не являются выполненной задачей. При добавлении записей использовать обратную хронологию.

@@ -1,5 +1,21 @@
 # Upstream contributions — current check 2026-12-12
 
+## 2026-12-12 — Seven exact-base independent PR candidates
+
+All have sole parent `8f7ea54d2`; local branches `pr/<name>-20261212`. Drafts and checklist receipts in `migration/pr-preparation-20261212`.
+
+| Candidate | Head | State |
+|---|---|---|
+| fiber-sightings | `bcb3a72ec` | Prior targeted fail-first PASS |
+| handoff-generation | `2696b46ac` | Prior targeted fail-first PASS |
+| continuation-wal | `d385a4cdb` | Prior targeted fail-first PASS |
+| mcp-retirement | `2d4c27df9` | Prior targeted fail-first PASS; long-wait explanation required |
+| rotation-continue | `0ab11003a` | Prior targeted fail-first PASS |
+| large-schema | `0adc25af1f` | Prior targeted fail-first PASS; contract/decision checklist open |
+| compaction-late-final | `8f90805c3` | Fresh independent fail-first not yet run |
+
+No new PR or push. Independent full verify and author CI remain pending for every candidate; all need genuine live proof. Do not treat integrated FORK tests as independent verification. User authorized submission only after applicable checks pass; no invented proof.
+
 GitHub CLI and remote refs checked on 2026-12-12. Official stable `v2.1.59` = `7546c4337`; latest main = `8f7ea54d2`.
 
 | PR | Current status / action |
