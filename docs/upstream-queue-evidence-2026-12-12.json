@@ -34,10 +34,11 @@
       "branch": "pr/continuation-wal-20261212",
       "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
       "priorTargeted": "Node 22.23.5, both stable and main: 1 failed/2 passed each; 3/3 targeted and 1018/1018 adjacent passed; typecheck exit 0",
-      "fullVerify": "running exact-head Linux-x64 WSL2 full verify",
+      "fullVerify": "Independent full npm run verify PASS on Linux x64 WSL2, Node 22.23.5, two workers, CI retry 1: 13370 + 6 passed (13376 total), 219 + 24 skipped, exit 0, clean checkout.",
       "liveProof": "Actual Electron production durable store/continuation on real disk, two acknowledged dispatches, abrupt process termination and fresh process restore; both dispatched-unresolved with askedAt, duplicate dispatch refused; nonvisual-component-proof-DQbyay/receipt.json. No provider.",
       "authorCi": "fork CI 48975152106 13/13 success",
-      "publication": "fork preflight and real isolated Electron/disk restart proof complete; exact-head full verify in progress"
+      "publication": "OPEN #2479, ready; upstream checks not yet verified",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2479"
     },
     {
       "name": "mcp-retirement",
@@ -61,7 +62,7 @@
       "branch": "pr/rotation-revoke-20261212",
       "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
       "priorTargeted": "prior 7 failed; exact author main/stable each 15 failed/2 passed; 17/17 targeted and 326/326 adjacent, typecheck pass; strict receipts",
-      "fullVerify": "queued exact-head Linux-x64 WSL2 verify",
+      "fullVerify": "running exact-head Linux-x64 WSL2 verify",
       "liveProof": "Actual Electron production durable queue and process restart: known revoked before grant not_sent; crash before reply or after reply unconfirmed, no replay, queue released, authored preserved, wrong receipt refused, exact local late ACK accepted only in after-reply scenario. Controlled protocol inputs; no provider Send. nonvisual-component-proof-DQbyay/receipt.json",
       "authorCi": "fork 48982221223 13/13 SUCCESS",
       "publication": "fork preflight only, full verify pending"
@@ -428,6 +429,14 @@
       "clean": "yes",
       "os": "Linux-x64-WSL2",
       "node": "v22.23.5"
+    },
+    {
+      "name": "continuation-wal",
+      "head": "d385a4cdb27216f41a48d307ff7aed0f7b418de4",
+      "exit": 0,
+      "clean": "yes",
+      "os": "Linux-x64-WSL2",
+      "node": "v22.23.5"
     }
   ],
   "fullVerifyArtifacts": [
@@ -453,6 +462,14 @@
     },
     {
       "path": "wsl-verify-handoff-generation.stderr.log",
+      "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
+    },
+    {
+      "path": "wsl-verify-continuation-wal.stdout.log",
+      "sha256": "5a0042eaef3f0ba9c3fcec9d2de5ef366451682d01d5b3e2efc89a98683ad26d"
+    },
+    {
+      "path": "wsl-verify-continuation-wal.stderr.log",
       "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
     }
   ],
