@@ -37,24 +37,30 @@
       "fullVerify": "Independent full npm run verify PASS on Linux x64 WSL2, Node 22.23.5, two workers, CI retry 1: 13370 + 6 passed (13376 total), 219 + 24 skipped, exit 0, clean checkout.",
       "liveProof": "Actual Electron production durable store/continuation on real disk, two acknowledged dispatches, abrupt process termination and fresh process restore; both dispatched-unresolved with askedAt, duplicate dispatch refused; nonvisual-component-proof-DQbyay/receipt.json. No provider.",
       "authorCi": "fork CI 48975152106 13/13 success",
-      "publication": "OPEN #2479, ready; upstream checks not yet verified",
+      "publication": "OPEN #2479 ready; upstream 19/19 SUCCESS; no inline review findings at last check",
       "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2479"
     },
     {
       "name": "mcp-retirement",
-      "head": "2d4c27df975ba7d46c0625e7cdeebe48cb4dbcba",
+      "head": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
       "branch": "pr/mcp-retirement-20261212",
       "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
-      "priorTargeted": "Node 22.23.5, both stable and main: 2 failed/1 passed each; 3/3 targeted and 9/9 adjacent passed; typecheck exit 0",
-      "fullVerify": "PASS exact head Windows x64 Node22.23.5 CI retry1 workers2; 13383+33=13416 passed,197 skipped; exit0",
+      "priorTargeted": "4 expected named fail-first on each author base, 10/10 candidate, typecheck PASS, exact escalation mutation failed",
+      "fullVerify": "PASS exact review head Windows x64 Node22.23.5 CI retry1 workers2; 13383+34=13417 passed,197 skipped; exit0 clean",
       "liveProof": "PASS: actual built Electron app, isolated manual loopback MCP, real renderer IPC Disconnect; 0 chunks before disconnect, complete 47959-byte reply afterwards, RPC equality and disconnected state. Receipt queue-mcp-real-app-receipt.json.",
-      "authorCi": "48972260595 13/13 success",
-      "publication": "OPEN #2476 ready for review; upstream 19/19; three CodeRabbit findings being addressed in local descendant b25097bb0",
+      "authorCi": "fork 48987698363 13/13 SUCCESS",
+      "publication": "OPEN #2476 updated to review head, new upstream checks pending; all three CodeRabbit comments answered",
       "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2476",
       "reviewHead": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
       "reviewCi": "48987698363",
-      "reviewVerification": "both stable and main 4 named fail-first assertions; 10/10 candidate; typecheck PASS; mutation without closeAllConnections fails exact drain timeout; fork CI 48987698363 13/13 SUCCESS; full verify in progress",
-      "reviewLiveProof": "nonvisual-mcp-review-proof-eRvcdU/receipt.json: actual isolated Electron MCP server; full 48142-byte reply deep equal, late request refused, open peer closed at ordinary deadline, all four real app log lines; windows=0"
+      "reviewVerification": "PASS full verify, focused, fail-first, mutation, typecheck, exact review-head fork CI and local real MCP proof",
+      "reviewLiveProof": "nonvisual-mcp-review-proof-eRvcdU/receipt.json: actual isolated Electron MCP server; full 48142-byte reply deep equal, late request refused, open peer closed at ordinary deadline, all four real app log lines; windows=0",
+      "originalHead": "2d4c27df975ba7d46c0625e7cdeebe48cb4dbcba",
+      "reviewReplies": [
+        "https://github.com/totec448-spec/chat-on-steroids/pull/2476#discussion_r4899309688",
+        "https://github.com/totec448-spec/chat-on-steroids/pull/2476#discussion_r4899309889",
+        "https://github.com/totec448-spec/chat-on-steroids/pull/2476#discussion_r4899310010"
+      ]
     },
     {
       "name": "rotation-continue",
@@ -491,6 +497,18 @@
     {
       "path": "wsl-verify-continuation-wal.stderr.log",
       "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
+    },
+    {
+      "path": "mcp-review-b25097bb0/full-verify-retry-receipt.json",
+      "sha256": "2ed2a2622c7894ae4c9060f3888ce5df595e6abef634bce91af876873802633b"
+    },
+    {
+      "path": "mcp-review-b25097bb0/full-verify-retry.stdout.log",
+      "sha256": "52d4012ebf8cd150c88f9d84d39aa3c6179922b8d9d0f556b8397b988b39ccd6"
+    },
+    {
+      "path": "mcp-review-b25097bb0/full-verify-retry.stderr.log",
+      "sha256": "d65cefb906ee7f79c1db0aef46f1c9b66cd10cb93ae96599a696934c0a29631c"
     }
   ],
   "gateArtifacts": [
@@ -541,6 +559,10 @@
     {
       "path": "continuation-wal-publication-receipt.json",
       "sha256": "9fcdab454be429d4f1bbf3bc49600e3903ec41325b7c5cad55dae99c9f3481d0"
+    },
+    {
+      "path": "mcp-review-final-checklist-2.json",
+      "sha256": "f8c6add1a0f7ad320d614f36f3ea39e756924d89b1c4d83137409544fd1d261f"
     }
   ],
   "mcpReview": {
@@ -639,7 +661,16 @@
         }
       ]
     },
-    "fullVerify": "pending"
+    "fullVerify": {
+      "head": "b25097bb00a2f1204e7e64411f0a7d2db6d5f65c",
+      "exit": 0,
+      "signal": null,
+      "clean": true,
+      "os": "Windows x64",
+      "node": "v22.23.5",
+      "workers": 2,
+      "retry": 1
+    }
   },
   "gateSelfTests": "18/18 passed after exact sorted candidate gate correction"
 }
