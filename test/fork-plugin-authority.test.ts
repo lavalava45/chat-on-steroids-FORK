@@ -1,0 +1,136 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { makeTempDir, removeTempDir, faultGate } from './helpers.js';
+import * as durable from '../src/main/durable.js';
+import * as store from '../src/main/session/store.js';
+import * as bridge from '../src/main/bridge.js';
+import * as recorder from '../src/main/session/recorder.js';
+import { setChatBlocked, resetBlockedChatsForTests } from '../src/main/session/blocked-chats.js';
+import { Client } from '@modelcontextprotocol/client';
+import { PluginManager } from '../src/main/plugins/manager.js';
+afterEach(() => { vi.restoreAllMocks(); });
+
+describe('fork plugin durable authority', () => {
+  it('does not require native turn proof for Photoshop dispatch with the optional Host Stop integration excluded', async () => {
+    const dir = await makeTempDir('clf-plugin-request-turn-');
+    durable.initDurableStore(dir);
+    const manager = new PluginManager();
+    await manager.initialize(dir);
+    const entry = path.join(dir, 'server.cjs');
+    const tool = 'photoshop_guard_cycle_auto';
+    await fs.writeFile(entry, `const readline=require('node:readline');readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;const result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'Fixture',version:'1'}}:m.method==='tools/list'?{tools:[{name:'${tool}',inputSchema:{type:'object'}}]}:m.method==='tools/call'?{content:[{type:'text',text:'ok'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
+    try {
+      await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+      const conversationId = 'conversation-aaaaaaaaa';
+      const proof = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue(null);
+      const controls = vi.spyOn(bridge, 'sessionControlsFor');
+      const upstream = vi.spyOn(Client.prototype, 'callTool');
+      const result = await manager.call(tool, {}, undefined, undefined, conversationId, 'current-request');
+      expect(result.isError).not.toBe(true);
+      expect(upstream).toHaveBeenCalledOnce();
+      expect(upstream.mock.calls[0]![0]._meta).toEqual({ 'paintpilot/review-context': conversationId });
+      expect(proof).not.toHaveBeenCalled();
+      expect(controls).not.toHaveBeenCalled();
+    } finally { await manager.close(); durable.resetDurableForTests(); await removeTempDir(dir); }
+  });
+
+  it('still refuses Photoshop dispatch for an explicitly blocked conversation without Host Stop integration', async () => {
+    const dir = await makeTempDir('clf-plugin-durable-stop-block-');
+    durable.initDurableStore(dir);
+    store.initSessionStore(dir);
+    const manager = new PluginManager();
+    await manager.initialize(dir);
+    const entry = path.join(dir, 'server.cjs');
+    const tool = 'photoshop_guard_cycle_auto';
+    await fs.writeFile(entry, `const readline=require('node:readline');readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;const result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'Fixture',version:'1'}}:m.method==='tools/list'?{tools:[{name:'${tool}',inputSchema:{type:'object'}}]}:m.method==='tools/call'?{content:[{type:'text',text:'ok'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
+    try {
+      await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+      const conversationId = 'conversation-durable-stop-block';
+      const session = await store.createSession({ title: 'isolated authority fixture', conversationId });
+      const turnId = 'turn-current';
+      await store.appendEvent(session.id, { time: Date.now(), source: 'extension', kind: 'turn_start', turnId });
+      // The durable Block registry, manager admission and MCP provider are real.
+      vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue(turnId);
+      vi.spyOn(bridge, 'sessionControlsFor').mockResolvedValue({ conversationId, activeTurnId: turnId, blocked: '' } as never);
+      const upstream = vi.spyOn(Client.prototype, 'callTool');
+      const call = () => manager.call(tool, {}, undefined, undefined, conversationId, 'current-request');
+      expect((await call()).isError).not.toBe(true);
+      expect(upstream).toHaveBeenCalledOnce();
+      upstream.mockClear();
+      setChatBlocked(conversationId, true);
+      await durable.flushDurable();
+      expect(JSON.stringify(await call())).toContain('CHAT_BLOCKED');
+      expect(upstream).not.toHaveBeenCalled();
+      setChatBlocked(conversationId, false);
+      expect((await call()).isError).not.toBe(true);
+      expect(upstream).toHaveBeenCalledOnce();
+    } finally {
+      await manager.close();
+      resetBlockedChatsForTests();
+      store.resetSessionStoreForTests();
+      store.unsetSessionRootForTests();
+      await durable.flushDurable();
+      durable.resetDurableForTests();
+      await removeTempDir(dir);
+    }
+  });
+
+  it('keeps the last accepted publication limits if an earlier overlapping write fails', async () => {
+    const dir = await makeTempDir('clf-publication-race-');
+    durable.initDurableStore(dir);
+    const manager = new PluginManager();
+    await manager.initialize(dir);
+    const before = manager.snapshot().publicationLimits;
+    const first = { maxTools: 12, schemaBytes: 8000 };
+    const second = { maxTools: 22, schemaBytes: 16000 };
+    const gate = faultGate();
+    const rename = fs.rename.bind(fs);
+    let failed = false;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (!failed && path.basename(String(to)) === 'plugin-publication-limits.json') {
+        failed = true; await gate.hold(); throw new Error('injected publication write failure');
+      }
+      return rename(from, to);
+    });
+    const a = manager.configurePublicationLimits(first).then(() => 'accepted', () => 'refused');
+    let b: ReturnType<PluginManager['configurePublicationLimits']> | undefined;
+    try {
+      await gate.entered;
+      b = manager.configurePublicationLimits(second);
+      const pending = manager.snapshot().publicationLimits;
+      gate.release();
+      expect(await a).toBe('refused');
+      expect((await b).publicationLimits).toEqual(second);
+      expect(manager.snapshot().publicationLimits).toEqual(second);
+      expect(await durable.readDurable('plugin-publication-limits')).toEqual(second);
+      expect(pending).toEqual(before);
+    } finally {
+      gate.release(); await Promise.allSettled([a, b]); spy.mockRestore();
+      await manager.close(); durable.resetDurableForTests(); await removeTempDir(dir);
+    }
+  });
+
+  it('does not persist a rejected publication limit through a later durable retry', async () => {
+    const dir = await makeTempDir('clf-publication-retry-');
+    durable.initDurableStore(dir);
+    const manager = new PluginManager();
+    await manager.initialize(dir);
+    const before = manager.snapshot().publicationLimits;
+    const rename = fs.rename.bind(fs);
+    let failed = false;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (!failed && path.basename(String(to)) === 'plugin-publication-limits.json') {
+        failed = true; throw new Error('injected publication write failure');
+      }
+      return rename(from, to);
+    });
+    try {
+      await expect(manager.configurePublicationLimits({ maxTools: 12, schemaBytes: 8000 })).rejects.toThrow();
+      expect(manager.snapshot().publicationLimits).toEqual(before);
+      spy.mockRestore(); await durable.flushDurable();
+      expect(await durable.readDurable('plugin-publication-limits')).toEqual(before);
+    } finally { spy.mockRestore(); await manager.close(); durable.resetDurableForTests(); await removeTempDir(dir); }
+  });
+
+});

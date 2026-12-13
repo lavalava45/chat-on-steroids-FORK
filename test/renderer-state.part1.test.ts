@@ -427,6 +427,22 @@ it('offers a System theme that follows the operating system, also when it change
   expect(w.document.documentElement.dataset.theme).toBe('dark');
 });
 
+it('loads existing chats under their local project without calling retired mirror APIs', async () => {
+  const { project, session } = projectSidebarFixture();
+  const mirror = vi.fn(async () => { throw new Error('Retired mirror API'); });
+  const mounted = await mountChat({}, [], {
+    listProjects: async () => ({ ok: true, data: [project] }),
+    listSessions: async () => ({ ok: true, data: { sessions: [{ ...session,
+      chatgptProjectId: 'g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', chatgptProjectObservedAt: 1
+    }], activeId: null, pressure: [], blocked: [] } }),
+    listChatGptProjects: mirror, listChatGptProjectChats: mirror
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector(`#projectList [data-id="${session.id}"]`)).not.toBeNull());
+  expect(doc.querySelector('#chatgptProjectsSection')).toBeNull();
+  expect(mirror).not.toHaveBeenCalled();
+});
+
 it('starts project groups collapsed and deliberately expands the project selected for a new chat', async () => {
   const { project, session } = projectSidebarFixture();
   const mounted = await mountChat({}, [], {
@@ -1970,14 +1986,28 @@ it('keeps a quick Disconnecting on screen long enough to read, then shows the re
   const mounted = await mountChat({ hasApiKey: true });
   const doc = mounted.window.document;
   const title = () => doc.getElementById('connectionPopoverTitle')!.textContent;
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'connected' } });
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnecting' } });
-  expect(title()).toBe('Disconnecting');
-  // Over in a blink: the window still says Disconnecting for a moment.
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnected' } });
-  expect(title()).toBe('Disconnecting');
-  await waitFor(() => expect(title()).toBe('Not connected'), { timeout: 2500 });
-  expect(doc.getElementById('sidebarConnectionLabel')!.textContent).toBe('Connect');
+  // The renderer uses Date.now and window timers. Real wall-clock paint time
+  // on a loaded release runner can exceed the entire 1100ms hold.
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const w = mounted.window, originalSet = w.setTimeout, originalClear = w.clearTimeout;
+  w.setTimeout = setTimeout as unknown as typeof w.setTimeout;
+  w.clearTimeout = clearTimeout as unknown as typeof w.clearTimeout;
+  try {
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'connected' } });
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnecting' } });
+    expect(title()).toBe('Disconnecting');
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnected' } });
+    expect(title()).toBe('Disconnecting');
+    vi.advanceTimersByTime(1099);
+    expect(title()).toBe('Disconnecting');
+    vi.advanceTimersByTime(1);
+    expect(title()).toBe('Not connected');
+    expect(doc.getElementById('sidebarConnectionLabel')!.textContent).toBe('Connect');
+  } finally {
+    vi.clearAllTimers();
+    w.setTimeout = originalSet; w.clearTimeout = originalClear;
+    vi.useRealTimers();
+  }
 });
 
 it('keeps the Settings footer action visible while settings are open', async () => {
@@ -2309,6 +2339,25 @@ it('shows startup bind errors in the existing Setup status and clears them after
   expect(status.textContent).toContain('Browser bridge could not start: port 8767: EADDRINUSE');
   mounted.push({ ...mounted.state, bridge: { running: true, port: 8768, paired: false, present: false, error: null } });
   expect(status.textContent).toContain('8768'); expect(status.textContent).not.toContain('EADDRINUSE');
+});
+
+it('saves the independent turn identity trace switch and reflects a later Off state', async () => {
+  const calls: any[] = [];
+  const mounted = await mountChat({}, [], { saveSettings: (patch: any) => {
+    calls.push(structuredClone(patch));
+    return Promise.resolve({ ok: true, data: { ...mounted.state, config: { ...mounted.state.config, ...structuredClone(patch) } } });
+  } });
+  const w = mounted.window;
+  const control = w.document.getElementById('traceStopTurns') as HTMLInputElement;
+  expect(control.checked).toBe(false);
+  control.checked = true;
+  control.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await waitFor(() => expect(calls[0]?.ui.traceStopTurns).toBe(true));
+  await settle();
+  expect((w.document.getElementById('developerMode') as HTMLInputElement).checked).toBe(false);
+  control.checked = false;
+  control.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await waitFor(() => expect(calls[1]?.ui.traceStopTurns).toBe(false));
 });
 
 it('keeps a switch the person changed while its save is pending, even after focus moved and an older state arrived', async () => {

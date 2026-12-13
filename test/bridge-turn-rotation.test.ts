@@ -33,7 +33,7 @@ vi.mock('../src/main/browser.js', async (importOriginal) => ({
 const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { APP_VERSION, BRIDGE_PROTOCOL } = await import('../src/main/version.js');
 const { initSecretsPath, setSecret } = await import('../src/main/secrets.js');
-const { resetBridgeForTests, setRotationHoldForTests, shutdownBridge, startBridge, sessionInputActivity, stopSessionTurn } = await import('../src/main/bridge.js');
+const { resetBridgeForTests, setBrowserPairingApprover, setRotationHoldForTests, shutdownBridge, startBridge, sessionInputActivity, stopSessionTurn } = await import('../src/main/bridge.js');
 const { resetBrowserStartupForTests } = await import('../src/main/browser-startup.js');
 const { getSession } = await import('../src/main/session/store.js');
 const durable = await import('../src/main/durable.js');
@@ -163,6 +163,10 @@ afterAll(async () => {
 
 beforeEach(async () => {
   resetBridgeForTests();
+  // The fork requires explicit trusted-UI approval before a browser can pair.
+  // These turn-rotation scenarios exercise an already approved extension; refusal
+  // and consent races have their own coverage in bridge.test.ts.
+  setBrowserPairingApprover(async () => true);
   resetRecorderForTests();
   resetInputForTests();
   resetTurnRotationForTests(); resetOwedContinuesForTests();

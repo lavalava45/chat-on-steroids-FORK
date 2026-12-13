@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "Este chat está bloqueado na app Chat On Steroids: as chamadas de ferramenta são recusadas e Goal, Loop e a compactação automática ficam desativados. Para o libertar, abra o menu ⋯ deste chat na barra lateral da app e escolha “Libertar chat”."
   },
+  "content_manual_plugins_button": {
+    "message": "Plugins em mensagens manuais desta conversa"
+  },
+  "content_manual_plugins_off": {
+    "message": "Ativar Plugins para mensagens manuais desta conversa. O token ficará visível no rascunho. Nenhuma mensagem será enviada."
+  },
+  "content_manual_plugins_on": {
+    "message": "Plugins está ativo nesta conversa. Os novos rascunhos manuais recebem um token visível. Clique para desativar; pode remover um token existente."
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "A aplicação Plugins deste computador ainda não foi confirmada no ChatGPT. Escolha-a no menu @ ou aguarde a lista de aplicações."
+  },
   "content_chat_still_opening": {
     "message": "este chat ainda está a abrir — tente novamente"
   },
@@ -1210,6 +1222,9 @@
   },
   "content_goal_error_nothing_to_open_with": {
     "message": "O auxiliar não produziu uma mensagem inicial. Especifique melhor a tarefa e tente novamente."
+  },
+  "content_goal_error_goal_awaiting_user": {
+    "message": "Goal aguarda uma ação que só pode ser realizada por si. Não foi enviada nenhuma mensagem de seguimento; o objetivo não foi marcado como concluído."
   },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "O auxiliar diz que o objetivo foi atingido, mas isso não foi verificado. Não foi enviada nenhuma mensagem de seguimento. Verifique a conversa e continue se ainda houver trabalho."

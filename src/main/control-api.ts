@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import path from 'node:path';
 import {
   CONTROL_API_ACTION_ROUTES,
@@ -21,6 +21,7 @@ import { logInfo, logWarn, redact } from './logger.js';
 import { inFlightMcpRequests, inFlightToolCalls, runningToolCalls, runningToolSnapshot, settlingToolCalls } from './mcp/call-context.js';
 import { redactSecretText } from './redaction.js';
 import { pluginManager } from './plugins/manager.js';
+import { SURFACES } from './mcp/surfaces.js';
 import { updateStatus } from './update.js';
 import { APP_VERSION } from './version.js';
 import { closeEventStreams, eventStreamSession, serveEventStream } from './control-stream.js';
@@ -43,7 +44,7 @@ import { serveWorkerRead } from './control-workers.js';
  *     the Host must be this listener's own loopback address (no DNS rebinding)
  *   · reads are GET only with no request body, under a rate cap charged after authentication
  *   · actions (POST) need a second switch, `controlApi.allowActions`. Without it every action
- *     route answers the same refusal before any body is read. With it, a small JSON body is
+ *     route answers the same refusal without parsing or retaining the body. With it, a small JSON body is
  *     read under a byte cap and a timeout, and actions run one at a time under a lower rate cap
  *
  * It owns no fact. Every response is a projection of an existing owner, built with an allowlist
@@ -86,7 +87,8 @@ export function setReadDeadlineForTests(ms?: number): void {
 }
 
 let directory: string | null = null;
-let server: http.Server | null = null;
+type ControlListener = http.Server & { beginDrain: () => void };
+let server: ControlListener | null = null;
 let shutdownRequested = false;
 let lifecycle: Promise<void> = Promise.resolve();
 const recentRequests: number[] = [];
@@ -145,14 +147,60 @@ async function startOnce(): Promise<void> {
   if (shutdownRequested || server) return;
   if (!directory) throw new Error('The control API path was not initialised.');
   const token = randomBytes(32).toString('base64url');
+  const sockets = new Map<Socket, Set<http.ServerResponse>>();
+  const retiring = new WeakSet<Socket>();
+  let stopping = false;
   const onRequest = (req: http.IncomingMessage, res: http.ServerResponse): void => {
-    handle(req, res, token, instance).catch((error: Error) => {
+    const socket = req.socket;
+    // A Connection: close response may still be draining. No later request
+    // on that transport may acquire authority to perform an action.
+    if (retiring.has(socket)) return;
+    const responses = sockets.get(socket)!;
+    responses.add(res);
+    const release = (): void => {
+      responses.delete(res);
+      if (stopping && responses.size === 0 && !socket.destroyed) socket.destroySoon();
+    };
+    res.once('finish', release);
+    res.once('close', release);
+    handle(req, res, token, instance, stopping).catch((error: Error) => {
       logWarn(`control API request failed: ${redact(error.message)}`);
       if (!res.headersSent) reply(res, 500, { error: 'internal_error' });
       else res.destroy();
     });
   };
-  const instance = http.createServer(onRequest);
+  const instance = Object.assign(http.createServer(onRequest), { beginDrain: () => { stopping = true; } });
+  instance.on('connection', (socket) => {
+    sockets.set(socket, new Set());
+    socket.once('close', () => sockets.delete(socket));
+    // Node's HTTP Connection: close calls destroySoon(), which destroys the
+    // socket as soon as its writes finish, before a Windows peer may have read
+    // them. Half-close instead, allowing the peer to receive the complete HTTP
+    // response and close its side. A stalled peer still has a bounded lifetime.
+    socket.destroySoon = () => {
+      if (retiring.has(socket) || socket.destroyed || socket.writableEnded) return;
+      retiring.add(socket);
+      // Give the peer a bounded receive window after the final HTTP write on
+      // Windows, including the final chunk of an SSE response. Do not rely on
+      // writableFinished as proof that the peer received the response.
+      const halfClose = setTimeout(() => {
+        if (!socket.destroyed) socket.end();
+      }, process.platform === 'win32' ? 100 : 0);
+      const force = setTimeout(() => socket.destroy(), DRAIN_MS);
+      halfClose.unref();
+      force.unref();
+      socket.once('close', () => { clearTimeout(halfClose); clearTimeout(force); });
+    };
+    if (stopping) socket.destroy();
+  });
+  // server.close() itself calls closeIdleConnections(). The default destroys
+  // even a socket whose final HTTP bytes have only just reached the kernel.
+  // Track admitted responses and half-close idle connections instead.
+  instance.closeIdleConnections = () => {
+    for (const [socket, responses] of sockets) {
+      if (responses.size === 0) socket.destroySoon();
+    }
+  };
   // Without a listener Node answers `Expect: 100-continue` before any check runs. With one, the
   // handler decides, and only an action that passed every check before its body is invited to send it.
   instance.on('checkContinue', onRequest);
@@ -189,6 +237,7 @@ async function startOnce(): Promise<void> {
 async function stopOnce(): Promise<void> {
   const instance = server;
   server = null;
+  instance?.beginDrain();
   recentRequests.length = 0;
   recentActions.length = 0;
   await removeFiles();
@@ -199,7 +248,8 @@ async function stopOnce(): Promise<void> {
   logInfo('control API stopped');
 }
 
-function drain(instance: http.Server): Promise<void> {
+function drain(instance: ControlListener): Promise<void> {
+  instance.beginDrain();
   return new Promise((resolve) => {
     const force = setTimeout(() => instance.closeAllConnections(), DRAIN_MS);
     force.unref();
@@ -213,13 +263,45 @@ function drain(instance: http.Server): Promise<void> {
 
 function reply(res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   const text = JSON.stringify(body);
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(Buffer.byteLength(text)),
-    'cache-control': 'no-store',
-    ...headers
-  });
-  res.end(text);
+  const send = (): void => {
+    if (res.destroyed || res.writableEnded) return;
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(Buffer.byteLength(text)),
+      'cache-control': 'no-store',
+      ...headers
+    });
+    res.end(text);
+  };
+  // A rejection can happen before Node has read a request's already-sent body.
+  // Closing that TCP connection with unread bytes can turn a valid 403/415/429
+  // response into ECONNRESET on Windows. Discard at most one small declared
+  // payload, without parsing it or allowing it to reach an action handler.
+  // Never wait for a huge, chunked, Expect/Continue or deliberately stalled
+  // upload: the refusal must remain bounded and fail closed.
+  const req = res.req;
+  const declared = req?.headers['content-length'];
+  const length = declared === undefined ? NaN : Number(declared);
+  if (!req || req.readableEnded || req.destroyed || req.headers.expect ||
+      req.headers['transfer-encoding'] !== undefined ||
+      !Number.isSafeInteger(length) || length <= 0 || length > 8 * 1024) {
+    send();
+    return;
+  }
+  let finished = false;
+  const finish = (): void => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    req.off('end', finish);
+    req.off('aborted', finish);
+    send();
+  };
+  const timer = setTimeout(finish, 75);
+  timer.unref?.();
+  req.once('end', finish);
+  req.once('aborted', finish);
+  req.resume();
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -245,6 +327,8 @@ function actionRateLimited(now = Date.now()): boolean {
 
 /** One answer for every action route, id and body, so a refusal reveals nothing about any of them. */
 function refuseActions(res: http.ServerResponse): void {
+  // The authorization decision is complete. No body content enters an action handler.
+  // reply() can discard a tiny already-sent payload for reliable HTTP delivery.
   reply(res, 403, { error: 'actions_disabled' }, { connection: 'close' });
 }
 
@@ -361,7 +445,7 @@ async function handleAction(req: http.IncomingMessage, res: http.ServerResponse,
   }
 }
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse, token: string, instance: http.Server): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, token: string, instance: http.Server, stopping: boolean): Promise<void> {
   // Never answer a browser, not even with an error body it could learn from.
   if (req.headers.origin !== undefined) return reply(res, 403, { error: 'origin_forbidden' });
   const port = (instance.address() as AddressInfo | null)?.port;
@@ -373,6 +457,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
   if (!header.startsWith('Bearer ') || !safeEqual(header.slice(7), token)) {
     return reply(res, 401, { error: 'unauthorized' });
   }
+  if (stopping) return reply(res, 503, { error: 'shutting_down' }, { connection: 'close' });
   // A target that is not plain origin-form is refused before it is parsed, so that no spelling of a
   // path (a backslash, a leading `//`) can reach a route the checks below would treat differently.
   const target = req.url ?? '/';
@@ -552,9 +637,15 @@ export function projectStatus(sources: StatusSources): ControlApiStatus {
       inFlight: sources.toolCalls.inFlight,
       inFlightMcpRequests: sources.toolCalls.inFlightMcpRequests,
       active: sources.toolCalls.active.slice(0, 100).map(call => ({
-        name: call.name === null ? null : redactSecretText(call.name).slice(0, 200),
+        name: typeof call.name === 'string' ? redactSecretText(call.name).slice(0, 200) : null,
         startedAt: call.startedAt,
-        conversationId: call.conversationId
+        conversationId: call.conversationId,
+        ...(call.surface ? { surface: call.surface } : {}),
+        ...(call.pluginId ? { pluginId: call.pluginId } : {}),
+        ...(typeof call.name === 'string' && call.name && call.name.length <= 200 && redactSecretText(call.name) === call.name &&
+          ((call.surface === 'core' || call.surface === 'desktop') && !call.pluginId && SURFACES[call.surface].tools.includes(call.name)
+           || call.surface === 'plugins' && plugins.plugins.some(plugin => plugin.id === call.pluginId && plugin.tools.some(tool => tool.name === call.name)))
+          ? { ownerVerified: true } : {})
       }))
     }
   };

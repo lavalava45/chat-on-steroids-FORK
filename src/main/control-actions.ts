@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { serveWorkerAction } from './control-workers.js';
 import { resolveChatModel } from '../shared/chat-models.js';
-import type { ControlApiCancelResult, ControlApiSendResult, ControlApiStopResult } from '../shared/control-api.js';
+import type { ControlApiAutomationResult, ControlApiCancelResult, ControlApiSendResult, ControlApiStopResult } from '../shared/control-api.js';
 import { REASONING_EFFORTS } from '../shared/session.js';
 import type { ReasoningEffort } from '../shared/session.js';
 import { getChatModels } from './chat-models.js';
-import { stopSessionTurn } from './bridge.js';
+import { setSessionAutomation, stopSessionTurn } from './bridge.js';
 import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
@@ -15,6 +15,7 @@ import type { InputArgs, InputEntry } from './session/input.js';
 import { getProject } from './projects.js';
 import { readSession } from './session/read-model.js';
 import { cancelDesktopInput, sendDesktopInput } from './session/start-input.js';
+import { pluginManager } from './plugins/manager.js';
 
 /**
  * The action routes of the local control API: send a message to an existing chat or start a new
@@ -67,14 +68,21 @@ const cancelBody = z.object({ dismissUnconfirmed: z.boolean().optional() }).stri
 
 // Stop names the exact answer it ends (`live.activeTurnId`), so a late request never stops a newer one.
 const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
+const automationBody = z.object({
+  conversationId: z.string().min(1).max(256),
+  mode: z.enum(['off', 'goal', 'loop'])
+}).strict();
 
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
+const AUTOMATION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/automation$/;
+const PLUGIN_MAINTENANCE_ROUTE = /^\/v1\/plugins\/([0-9a-f-]{36})\/maintenance$/;
+const maintenanceBody = z.object({ operation: lowerUuid, phase: z.enum(['hold', 'stop', 'start', 'release', 'status']), requestId: lowerUuid }).strict();
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
   return route === '/v1/inputs' || /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack)$/.test(route) ||
-    /^\/v1\/sessions\/[^/]+\/stop$/.test(route);
+    /^\/v1\/sessions\/[^/]+\/(stop|automation)$/.test(route) || /^\/v1\/plugins\/[^/]+\/maintenance$/.test(route);
 }
 
 export interface ActionReply {
@@ -290,6 +298,38 @@ async function stop(sessionId: string, rawBody: unknown): Promise<ActionReply> {
   return { status: 202, body: reply };
 }
 
+/** Same durable switch as the renderer. Never supplies a new objective or a new chat. */
+async function automation(sessionId: string, rawBody: unknown): Promise<ActionReply> {
+  const body = parse(automationBody, rawBody);
+  const session = await readSession(sessionId);
+  if (!session) throw new RequestError(404, 'session_not_found');
+  await controllable(sessionId);
+  if (!session.conversationId) throw new RequestError(409, 'no_chat');
+  if (session.conversationId !== body.conversationId) throw new RequestError(409, 'conversation_changed');
+  if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  let controls: SessionControlsView;
+  try {
+    controls = await setSessionAutomation(sessionId, body.mode, undefined, 'the control API',
+      { conversationId: body.conversationId, allowed: actionsAllowed });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : '';
+    if (reason === 'actions_disabled') throw new RequestError(403, reason);
+    if (reason === 'worker_goal_disabled') throw new RequestError(409, 'session_not_controllable');
+    if (reason === 'session_not_recorded') throw new RequestError(409, 'no_chat');
+    if (reason === 'conversation_superseded' || reason === 'conversation_changed' ||
+        reason === 'chat_blocked' || reason === 'stop_pending' || reason === 'goal_objective_pending')
+      throw new RequestError(409, reason);
+    if (reason.startsWith('Goal controls changed while saving') || reason.startsWith('Goal controls kept changing'))
+      throw new RequestError(409, 'automation_changed');
+    throw error;
+  }
+  if (controls.conversationId !== body.conversationId) throw new RequestError(409, 'conversation_changed');
+  if (controls.automation !== body.mode) throw new RequestError(409, 'automation_changed');
+  logInfo('control API: session ' + sessionId + ' automation ' + body.mode);
+  const reply: ControlApiAutomationResult = { conversationId: controls.conversationId, live: projectLive(controls) };
+  return { status: 200, body: reply };
+}
+
 /** Undefined when the method and path are not an action. */
 export async function serveAction(method: string, route: string, body: unknown): Promise<ActionReply | undefined> {
   if (method !== 'POST') return undefined;
@@ -302,5 +342,20 @@ export async function serveAction(method: string, route: string, body: unknown):
   if (match) return cancel(match[1]!, body);
   const stopMatch = STOP_ROUTE.exec(route);
   if (stopMatch) return stop(stopMatch[1]!, body);
+  const automationMatch = AUTOMATION_ROUTE.exec(route);
+  if (automationMatch) return automation(automationMatch[1]!, body);
+  const maintenanceMatch = PLUGIN_MAINTENANCE_ROUTE.exec(route);
+  if (maintenanceMatch) {
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+    const request = parse(maintenanceBody, body);
+    try {
+      return { status: 200, body: await pluginManager.maintenanceStep(maintenanceMatch[1]!, request.operation, request.phase, request.requestId) };
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      if (code === 'Plugin not found') throw new RequestError(404, 'plugin_not_found');
+      if (/^plugin_maintenance_[a-z_]+$/.test(code)) throw new RequestError(409, code);
+      throw error;
+    }
+  }
   return undefined;
 }

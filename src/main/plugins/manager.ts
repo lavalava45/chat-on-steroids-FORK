@@ -6,19 +6,23 @@ import { Client, ProtocolError, SdkError, SdkErrorCode, SdkHttpError, Streamable
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { getMcpConfigForManifest, McpbStoredManifestSchema } from './mcpb-manifest.js';
 import { getSecret, setSecret, clearSecret } from '../secrets.js';
-import { readDurable, writeDurableNow } from '../durable.js';
+import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
 import { setEnvValue } from '../env.js';
 import { redactCredentialText } from '../redaction.js';
-import type { PluginConfigPatch, PluginInstallRequest, PluginSnapshot, PluginView } from '../../shared/plugins.js';
+import type { PluginConfigPatch, PluginInstallRequest, PluginSnapshot, PluginView, PluginPublicationLimits } from '../../shared/plugins.js';
 import { DEFAULT_PLUGIN_LONGEST_CALL_SECONDS, MAX_PLUGIN_LONGEST_CALL_SECONDS } from '../../shared/plugins.js';
 import { installSource, pluginEnvironment, resolveGithub, stopInstallers, type InstalledLaunch } from './installer.js';
 import { terminateProcessTree } from '../exec.js';
 import { pluginCatalog, reviewedPluginLicense } from './catalog.js';
 import sharp from 'sharp';
 import { hasRasterSignature } from '../fsops.js';
-import { pluginExposure } from './exposure.js';
+import { pluginExposure, DEFAULT_PLUGIN_EXPOSURE_LIMITS } from './exposure.js';
 import { logInfo, logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
+import { withRetainedResultGuidance } from './retained-results.js';
+import { BLOCKED_CHAT_REFUSAL, isChatBlocked } from '../session/blocked-chats.js';
+import { paintPilotReviewMetadata } from './paintpilot-review.js';
+import { currentCall, runningToolSnapshot } from '../mcp/call-context.js';
 
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
@@ -27,6 +31,11 @@ import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
  * leaves the plugin in an error state until the user restarts it. Starts run in the background.
  */
 export const STDIO_START_TIMEOUT_MS = 60_000;
+
+type MaintenancePhase = 'held' | 'stopping' | 'stopped' | 'starting' | 'started' | 'releasing';
+type MaintenanceAction = 'hold' | 'stop' | 'start' | 'release' | 'status';
+type MaintenanceReply = { id: string; operation: string; phase: MaintenancePhase | 'released'; status: RecordEntry['status']; enabled: boolean };
+type MaintenanceTransaction = { requests: Map<string, { action: MaintenanceAction; result?: Promise<MaintenanceReply> }>; statusRequests: number; released?: MaintenanceReply };
 
 const REMOTE_RETRY_FIRST_MS = 10_000;
 const REMOTE_RETRY_MAX_MS = 300_000;
@@ -83,6 +92,11 @@ interface Live {
   oauth?: PluginOAuth;
   retryBlocked?: boolean;
 }
+export interface PluginCallProgress {
+  progress: number;
+  total?: number;
+  message?: string;
+}
 
 function validLongestCallSeconds(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_PLUGIN_LONGEST_CALL_SECONDS;
@@ -135,13 +149,32 @@ export class PluginManager {
   private secretValues = new Set<string>();
   private revision = 0;
   private exposureCache: ReturnType<typeof pluginExposure> | null = null;
+  private publicationLimits: PluginPublicationLimits = { ...DEFAULT_PLUGIN_EXPOSURE_LIMITS };
   private closing = false;
   private connecting = new Map<Client, StdioClientTransport | undefined>();
+  private sessionOwners = new Map<string, string>();
+  // Local administrative hold on one installation, never on a chat. A crash
+  // after stop leaves the existing durable enabled policy off until verified.
+  private maintenance = new Map<string, { operation: string; phase: MaintenancePhase }>();
+  private maintenanceTransitions = new Map<string, Promise<unknown>>();
+  // Retain request and release evidence for the host lifetime. Never evict a
+  // completed ID and accidentally admit a delayed hold again. Bound admission,
+  // not recovery of an already admitted transaction.
+  private maintenanceReceipts = new Map<string, MaintenanceTransaction>();
+
+  /** Only the committed local-session rebind may move a warm plugin owner. */
+  rebindSessionOwners(from: string, to: string): void {
+    if (!from || !to || from === to) return;
+    for (const [id, owner] of this.sessionOwners) if (owner === from) this.sessionOwners.set(id, to);
+  }
   private authenticating = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   onChanged(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
+  /** The runtime catalog may change during an exact administrative hold. Do
+   * not ask ChatGPT to enroll that temporary contract as a stable revision. */
+  publicationMaintenanceActive(): boolean { return this.maintenance.size > 0; }
   private changed(): void {
     this.exposureCache = null;
     this.revision++;
@@ -157,7 +190,159 @@ export class PluginManager {
   private async save(): Promise<void> {
     // Catalog/configuration mutations are observable while their durable write awaits.
     this.exposureCache = null;
-    await writeDurableNow('plugins', this.records);
+    await writeDurableNow('plugins', this.records.map(row => {
+      const phase = this.maintenance.get(row.id)?.phase;
+      return phase && phase !== 'held' && phase !== 'releasing' ? { ...row, enabled: false } : row;
+    }));
+  }
+  private assertNotMaintained(id: string): void {
+    if (this.maintenance.has(id)) throw new Error('plugin_maintenance_held');
+  }
+  private assertMaintenanceIdle(id: string): void {
+    const row = this.row(id);
+    if (this.closing || this.starting.has(id) || this.authenticating.has(id) || this.queues.has(id)
+      || (this.live.get(id)?.users ?? 0) !== 0 || [...(this.retired.get(id) ?? [])].some(live => live.users !== 0))
+      throw new Error('plugin_maintenance_busy');
+    for (const call of runningToolSnapshot()) {
+      const name = call.name;
+      if (typeof name !== 'string' || !name || row.catalog.some(tool => tool.name === name)) throw new Error('plugin_maintenance_ambiguous_call');
+      if ((call.surface === 'core' || call.surface === 'desktop') && !call.pluginId && SURFACES[call.surface].tools.includes(name)) continue;
+      if (call.surface === 'plugins' && call.pluginId && call.pluginId !== id
+        && this.records.some(other => other.id === call.pluginId && other.catalog.some(tool => tool.name === name))) continue;
+      throw new Error('plugin_maintenance_ambiguous_call');
+    }
+  }
+  /** Reuse the existing connection owner and durable enable policy. Only the
+   * authenticated local Control API calls this, with an exact transaction ID.
+   * The external installer verifies the native host before stop and after start. */
+  async maintenanceStep(id: string, operation: string, action: MaintenanceAction, requestId: string): Promise<MaintenanceReply> {
+    const key = `${id}:${operation}`;
+    let transaction = this.maintenanceReceipts.get(key);
+    const previous = transaction?.requests.get(requestId);
+    if (previous && previous.action !== action) throw new Error('plugin_maintenance_request_conflict');
+    if (action === 'status') {
+      const hold = this.maintenance.get(id);
+      if (!transaction || (!transaction.released && hold?.operation !== operation))
+        throw new Error('plugin_maintenance_operation_not_found');
+      // Status is a live observation, not a cached transition result. Bind its
+      // UUID to read-only use and keep a separate bounded observation budget.
+      if (!previous) {
+        if (transaction.statusRequests >= 64) throw new Error('plugin_maintenance_request_capacity');
+        transaction.requests.set(requestId, { action });
+        transaction.statusRequests++;
+      }
+      if (transaction.released) return transaction.released;
+      const row = this.row(id);
+      return { id, operation, phase: hold!.phase, status: row.status, enabled: row.enabled };
+    }
+    if (previous) return previous.result!;
+    if (!transaction) {
+      if (action !== 'hold') throw new Error('plugin_maintenance_owner_mismatch');
+      // Admission is synchronous: validate, acquire and publish the receipt
+      // without an await or queued gap. Rejected, never-admitted IDs consume no
+      // receipt slots, even when many callers try while another hold exists.
+      const row = this.row(id);
+      if (row.source.kind !== 'command') throw new Error('plugin_maintenance_command_required');
+      if (this.maintenance.has(id)) throw new Error('plugin_maintenance_held');
+      this.assertMaintenanceIdle(id);
+      if (row.enabled ? row.status !== 'ready' : row.status !== 'disabled') throw new Error('plugin_maintenance_busy');
+      if (this.maintenanceReceipts.size >= 4096) throw new Error('plugin_maintenance_receipt_capacity');
+      const phase = row.enabled ? 'held' : 'stopped';
+      const reply: MaintenanceReply = { id, operation, phase, status: row.status, enabled: row.enabled };
+      transaction = { requests: new Map([[requestId, { action, result: Promise.resolve(reply) }]]), statusRequests: 0 };
+      this.maintenanceReceipts.set(key, transaction);
+      this.maintenance.set(id, { operation, phase });
+      this.changed();
+      return reply;
+    }
+    // Leave room for recovery/release rather than letting a flood of new
+    // request IDs exhaust an active transaction's ability to finish.
+    if (transaction.requests.size - transaction.statusRequests >= (action === 'release' ? 68 : 64)) throw new Error('plugin_maintenance_request_capacity');
+    if (transaction.released) {
+      if (action !== 'release') throw new Error('plugin_maintenance_already_released');
+      transaction.requests.set(requestId, { action, result: Promise.resolve(transaction.released) });
+      return transaction.released;
+    }
+    const receipt = transaction;
+    const result = (this.maintenanceTransitions.get(id) ?? Promise.resolve()).then(() => {
+      if (receipt.released) {
+        if (action === 'release') return receipt.released;
+        throw new Error('plugin_maintenance_already_released');
+      }
+      return this.executeMaintenanceStep(id, operation, action, receipt);
+    });
+    receipt.requests.set(requestId, { action, result });
+    const settled = result.catch(() => undefined);
+    this.maintenanceTransitions.set(id, settled);
+    void settled.finally(() => { if (this.maintenanceTransitions.get(id) === settled) this.maintenanceTransitions.delete(id); });
+    return result;
+  }
+  private async executeMaintenanceStep(id: string, operation: string, action: Exclude<MaintenanceAction, 'status'>, receipt: MaintenanceTransaction): Promise<MaintenanceReply> {
+    const row = this.row(id);
+    if (row.source.kind !== 'command') throw new Error('plugin_maintenance_command_required');
+    let hold = this.maintenance.get(id);
+    if (action === 'hold') {
+      // Only maintenanceStep can admit a new hold. An already admitted
+      // operation may observe its own hold but can never reacquire it here.
+      if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_owner_mismatch');
+      return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
+    }
+    if (!hold || hold.operation !== operation) throw new Error('plugin_maintenance_owner_mismatch');
+    if (action === 'stop') {
+      if (hold.phase !== 'stopped') {
+        if (!['held', 'started', 'stopping'].includes(hold.phase)) throw new Error('plugin_maintenance_phase');
+        this.assertMaintenanceIdle(id);
+        hold.phase = 'stopping';
+        row.enabled = false;
+        this.changed();
+        // No reconnect can be admitted while this exact hold is present.
+        await this.save();
+        await this.disconnect(row);
+        hold.phase = 'stopped';
+        this.changed();
+      }
+    } else if (action === 'start') {
+      if (hold.phase !== 'started') {
+        if (hold.phase !== 'stopped') throw new Error('plugin_maintenance_phase');
+        this.assertMaintenanceIdle(id);
+        hold.phase = 'starting';
+        row.enabled = true;
+        await this.connect(row);
+        if (row.status !== 'ready') {
+          row.enabled = false;
+          await this.disconnect(row);
+          await this.save();
+          hold.phase = 'stopped';
+          this.changed();
+          throw new Error('plugin_maintenance_start_failed');
+        }
+        hold.phase = 'started';
+      }
+    } else if (action === 'release') {
+      if (hold.phase === 'started') {
+        const live = this.live.get(id);
+        if (row.status !== 'ready' || !row.enabled || !live || this.closing) throw new Error('plugin_maintenance_start_failed');
+        hold.phase = 'releasing';
+        try {
+          await this.save();
+          // A transport may close during the durable enable write. Do not
+          // acknowledge release of a candidate that is no longer the verified
+          // live generation. Restore the fenced disabled policy first.
+          if (this.closing || row.status !== 'ready' || !row.enabled || this.live.get(id) !== live)
+            throw new Error('plugin_maintenance_start_failed');
+        } catch (error) {
+          hold.phase = 'started';
+          await this.save();
+          throw error;
+        }
+      } else if (hold.phase !== 'held' && hold.phase !== 'stopped') throw new Error('plugin_maintenance_phase');
+      const released: MaintenanceReply = { id, operation, phase: 'released', status: row.status, enabled: row.enabled };
+      receipt.released = released;
+      this.maintenance.delete(id);
+      this.changed();
+      return released;
+    }
+    return { id, operation, phase: hold.phase, status: row.status, enabled: row.enabled };
   }
   private cancelReconnect(id: string, reason?: string): void {
     const pending = this.reconnects.get(id);
@@ -190,12 +375,18 @@ export class PluginManager {
     this.root = path.join(userDataDir, 'plugins');
     this.closing = false;
     await fs.mkdir(this.root, { recursive: true });
+    const savedLimits = await readDurable<PluginPublicationLimits>('plugin-publication-limits');
+    this.publicationLimits = this.validPublicationLimits(savedLimits)
+      ? savedLimits : { ...DEFAULT_PLUGIN_EXPOSURE_LIMITS };
     const stored = await readDurable<RecordEntry[]>('plugins');
     this.records = Array.isArray(stored) && stored.length <= 24
       ? stored.filter(p => this.validRecord(p)).map(p => {
         const { tools: _legacyTools, ...record } = p as RecordEntry & { tools?: unknown };
         const catalog = this.validCatalog(record.catalog);
-        return { ...record, catalog, longestCallSeconds: validLongestCallSeconds(record.longestCallSeconds) ? record.longestCallSeconds : DEFAULT_PLUGIN_LONGEST_CALL_SECONDS, status: record.enabled ? 'connecting' : 'disabled' };
+        return { ...record, catalog,
+          sessionScope: record.sessionScope === 'conversation' ? 'conversation' : 'shared',
+          longestCallSeconds: validLongestCallSeconds(record.longestCallSeconds) ? record.longestCallSeconds : DEFAULT_PLUGIN_LONGEST_CALL_SECONDS,
+          status: record.enabled ? 'connecting' : 'disabled' };
       })
       : [];
     this.changed();
@@ -207,7 +398,28 @@ export class PluginManager {
     return this.exposureCache ??= pluginExposure(this.records.map(row => ({
       id: row.id, name: row.name, enabled: row.enabled && !['error', 'needs-auth', 'authenticating'].includes(row.status) && (row.source.auth !== 'oauth' || this.live.has(row.id)),
       tools: row.catalog, disabledTools: row.disabledTools,
-    })));
+    })), this.publicationLimits);
+  }
+  private validPublicationLimits(limits: unknown): limits is PluginPublicationLimits {
+    if (!limits || typeof limits !== 'object') return false;
+    const row = limits as Record<string, unknown>;
+    return Number.isSafeInteger(row.maxTools) && Number(row.maxTools) >= 1 && Number(row.maxTools) <= PLUGIN_DISCOVERY_MAX_TOOLS
+      && Number.isSafeInteger(row.schemaBytes) && Number(row.schemaBytes) >= 4096 && Number(row.schemaBytes) <= PLUGIN_DISCOVERY_MAX_BYTES;
+  }
+  async configurePublicationLimits(limits: PluginPublicationLimits): Promise<PluginSnapshot> {
+    if (!this.validPublicationLimits(limits)) throw new Error('Publication limits must be 1–2048 tools and 4096–8388608 schema bytes.');
+    const next = { ...limits };
+    return this.serial('publication-limits', async () => {
+      try { await writeDurableNow('plugin-publication-limits', next); }
+      catch (error) {
+        // Supersede the rejected generation, including its automatic disk retry.
+        writeDurableSoon('plugin-publication-limits', this.publicationLimits);
+        throw error;
+      }
+      this.publicationLimits = next;
+      this.changed();
+      return this.snapshot();
+    });
   }
   /** Remote plugin addresses, so the app's proxy can leave the ones the system reaches directly alone. */
   remoteEndpoints(): string[] {
@@ -218,6 +430,7 @@ export class PluginManager {
     return structuredClone({
       catalog: pluginCatalog,
       schemaRevision: this.revision,
+      publicationLimits: this.publicationLimits,
       plugins: this.records.map(({ directory: _, launch: __, disabledTools, catalog, ...row }) => ({
         ...row,
         license: reviewedPluginLicense({ ...row.source, version: row.version }, row.license),
@@ -232,7 +445,10 @@ export class PluginManager {
   }
   private validCatalog(value: unknown): Tool[] {
     try {
-      if (!Array.isArray(value) || value.length > 256 || Buffer.byteLength(JSON.stringify(value)) > 1000000) return [];
+      // Must accept everything discover() admitted, including REA's >1 MiB
+      // catalog, or a healthy server silently loses its tools on COS restart.
+      if (!Array.isArray(value) || value.length > PLUGIN_DISCOVERY_MAX_TOOLS
+        || Buffer.byteLength(JSON.stringify(value)) > PLUGIN_DISCOVERY_MAX_BYTES) return [];
       const tools = value.map(tool => ToolSchema.parse(tool));
       return new Set(tools.map(tool => tool.name)).size === tools.length ? tools : [];
     } catch { return []; }
@@ -395,6 +611,7 @@ export class PluginManager {
           source,
           config: request.config ?? {},
           longestCallSeconds: callLimit,
+          sessionScope: request.sessionScope === 'conversation' ? 'conversation' : 'shared',
           credentialKeys: [],
           version: launch.version,
           license: launch.license,
@@ -436,15 +653,26 @@ export class PluginManager {
     });
   }
   configure(id: string, patch: PluginConfigPatch): Promise<PluginSnapshot> {
-    const limitOnly = patch.longestCallSeconds !== undefined && patch.source === undefined && patch.config === undefined && patch.credentials === undefined && patch.name === undefined;
+    this.assertNotMaintained(id);
+    const limitOnly = (patch.longestCallSeconds !== undefined || patch.sessionScope !== undefined)
+      && patch.source === undefined && patch.config === undefined && patch.credentials === undefined && patch.name === undefined;
     if (!limitOnly) this.authenticating.get(id)?.controller.abort();
     return this.serial(id, async () => {
       const row = this.row(id);
       const callLimit = patch.longestCallSeconds === undefined ? undefined : longestCallSeconds(patch.longestCallSeconds);
       if (limitOnly) {
+        // Do not retroactively grant a still-running stateful server to a new
+        // principal, or silently discard a prepared investigation. Ownership
+        // changes require an explicit disable/enable (new server lifetime).
+        if (patch.sessionScope !== undefined && patch.sessionScope !== row.sessionScope
+          && this.live.has(row.id))
+          throw new Error('Disable this plugin before changing live session ownership, then enable it again. Its current session is preserved until you choose to disconnect.');
         const previous = row.longestCallSeconds;
-        row.longestCallSeconds = callLimit!;
-        try { await this.save(); } catch (error) { row.longestCallSeconds = previous; throw error; }
+        const previousScope = row.sessionScope;
+        if (callLimit !== undefined) row.longestCallSeconds = callLimit;
+        if (patch.sessionScope !== undefined) row.sessionScope = patch.sessionScope;
+        try { await this.save(); }
+        catch (error) { row.longestCallSeconds = previous; row.sessionScope = previousScope; throw error; }
         this.changed();
         return this.snapshot();
       }
@@ -455,7 +683,8 @@ export class PluginManager {
       const oldKeys = [...row.credentialKeys],
         oldConfig = row.config,
         oldName = row.name,
-        oldCallLimit = row.longestCallSeconds;
+        oldCallLimit = row.longestCallSeconds,
+        oldScope = row.sessionScope;
       const oldSecrets = await this.credentials(row);
       try {
         await this.storeCredentials(row, patch.credentials);
@@ -465,6 +694,7 @@ export class PluginManager {
           await this.disconnect(row);
           row.config = patch.config ?? row.config;
           if (callLimit !== undefined) row.longestCallSeconds = callLimit;
+          if (patch.sessionScope !== undefined) row.sessionScope = patch.sessionScope;
           if (patch.name) row.name = patch.name.slice(0, 100);
           await this.save();
           if (row.enabled) await this.connect(row);
@@ -476,6 +706,7 @@ export class PluginManager {
         row.config = oldConfig;
         row.name = oldName;
         row.longestCallSeconds = oldCallLimit;
+        row.sessionScope = oldScope;
         await this.disconnect(row);
         if (row.enabled) await this.connect(row);
         throw e;
@@ -485,6 +716,7 @@ export class PluginManager {
     });
   }
   restart(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     this.authenticating.get(id)?.controller.abort();
     this.cancelReconnect(id, 'manual restart');
     this.starting.get(id)?.controller.abort();
@@ -497,6 +729,7 @@ export class PluginManager {
     });
   }
   update(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     this.authenticating.get(id)?.controller.abort();
     return this.serial(id, async () => {
       const row = this.row(id);
@@ -546,6 +779,7 @@ export class PluginManager {
     await removePluginFolder(old.directory).catch(() => undefined);
   }
   setEnabled(id: string, enabled: boolean): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     // The record is the live policy authority, including while lifecycle work is queued.
     row.enabled = enabled;
@@ -564,6 +798,7 @@ export class PluginManager {
     });
   }
   setToolEnabled(id: string, name: string, enabled: boolean): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     if (!row.catalog.some((t) => t.name === name)) throw new Error('Tool not found');
     row.disabledTools = row.disabledTools.filter((n) => n !== name);
@@ -576,6 +811,7 @@ export class PluginManager {
     });
   }
   uninstall(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     this.cancelReconnect(id, 'uninstalled');
     row.enabled = false;
@@ -606,6 +842,7 @@ export class PluginManager {
   }
   private async disconnect(row: RecordEntry, preserveReconnect = false): Promise<void> {
     if (!preserveReconnect) this.cancelReconnect(row.id, row.enabled ? 'connection replaced' : 'disabled');
+    this.sessionOwners.delete(row.id);
     this.authenticating.get(row.id)?.controller.abort();
     this.starting.get(row.id)?.controller.abort();
     const live = this.live.get(row.id);
@@ -619,6 +856,7 @@ export class PluginManager {
   }
   /** Explicit UI action, returning immediately; no other lifecycle path opens a browser. */
   async authenticate(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     if (this.closing || !row.enabled || row.source.kind !== 'remote' || row.source.auth !== 'oauth') throw new Error('Enable an OAuth remote plugin before signing in.');
     if (this.authenticating.has(id)) return this.snapshot();
@@ -655,6 +893,7 @@ export class PluginManager {
     return this.snapshot();
   }
   async cancelAuthentication(id: string): Promise<PluginSnapshot> {
+    this.assertNotMaintained(id);
     const row = this.row(id);
     this.authenticating.get(id)?.controller.abort();
     this.authenticating.delete(id);
@@ -976,7 +1215,9 @@ export class PluginManager {
   }
   tools(): Tool[] { return [...this.exposure().tools]; }
   async call(name: string, args: Record<string, unknown> = {},
-    onOutcome?: (outcome: 'tool_rejected' | 'tool_execution_error') => void): Promise<CallToolResult> {
+    onOutcome?: (outcome: 'tool_rejected' | 'tool_execution_error') => void,
+    onProgress?: (progress: PluginCallProgress) => void,
+    conversationId?: string | null, requestId?: string | null): Promise<CallToolResult> {
     // The invocation owner knows whether a tool failed or was never admitted.
     // Keep this internal evidence out of the upstream MCP result/content contract.
     const errorResult = (text: string, outcome: 'tool_rejected' | 'tool_execution_error' = 'tool_execution_error'): CallToolResult => {
@@ -984,6 +1225,9 @@ export class PluginManager {
       return this.redactResult({ isError: true, content: [{ type: 'text', text }] });
     };
     const refused = (reason: string) => errorResult(`${reason} This call was not dispatched.`, 'tool_rejected');
+    if (isChatBlocked(conversationId)) return refused(BLOCKED_CHAT_REFUSAL);
+    if (this.records.some(row => this.maintenance.has(row.id) && row.catalog.some(tool => tool.name === name)))
+      return refused('PLUGIN_MAINTENANCE: this plugin is being updated.');
     let startupFailed = false;
     let acquired: { row: RecordEntry; live: Live; tool: Tool } | undefined;
     try {
@@ -991,7 +1235,7 @@ export class PluginManager {
         if (this.closing) return;
         const owner = this.exposure().owners.get(name);
         const row = this.records.find(row => row.id === owner && row.enabled);
-        if (!row) return;
+        if (!row || this.maintenance.has(row.id)) return;
         let live = this.live.get(row.id);
         if (!live) { await this.connect(row); live = this.live.get(row.id); startupFailed = !live && row.enabled && row.status === 'error'; }
         // Discovery/configuration may have changed the exact declaration during startup.
@@ -1041,15 +1285,45 @@ export class PluginManager {
       return refused(reason);
     }
     const { row, live, tool } = acquired;
+    const admittedCall = currentCall();
+    if (admittedCall?.surface === 'plugins' && admittedCall.tool === name) admittedCall.pluginId = row.id;
     try {
+      // Host Stop integration is intentionally excluded from this FORK build.
+      // Preserve ordinary exact-chat Block and plugin ownership at dispatch.
+      if (isChatBlocked(conversationId)) return refused(BLOCKED_CHAT_REFUSAL);
+      if (this.closing || this.maintenance.has(row.id) || !row.enabled || this.live.get(row.id) !== live || this.exposure().owners.get(name) !== row.id)
+        return refused('PLUGIN_UNAVAILABLE: plugin ownership or publication changed before dispatch.');
+      if (row.sessionScope === 'conversation') {
+        // Binding is to the proven caller supplied by the bridge, never a
+        // model-authored claim. Preserve ownership across timeouts and errors;
+        // a different chat cannot accidentally reuse a warm native target.
+        if (!conversationId) return refused('PLUGIN_SESSION_UNATTRIBUTED: This stateful plugin requires a verified chat identity.');
+        const owner = this.sessionOwners.get(row.id);
+        if (owner && owner !== conversationId)
+          return refused('PLUGIN_SESSION_OWNED: Another chat owns this live plugin session. Finish its investigation, then Restart the plugin explicitly to rebind. No call was dispatched.');
+        if (!owner) this.sessionOwners.set(row.id, conversationId);
+      }
       // Supply our bounded discovery result: SDK validates output against it without
       // rediscovery or the modern header-mismatch retry path for ambiguous mutations.
       const callTimeout = row.longestCallSeconds * 1000;
-      const result = await live.client.callTool({ name: tool.name, arguments: args }, {
+      const metadata = paintPilotReviewMetadata(tool.name, conversationId, requestId);
+      const result = await live.client.callTool({ name: tool.name, arguments: args,
+        ...(metadata ? { _meta: metadata } : {}) }, {
         timeout: callTimeout, maxTotalTimeout: callTimeout, resetTimeoutOnProgress: true,
         // SDK 2.1.0 resets its sole timer on progress; maxTotalTimeout is checked
         // only on progress. An independent signal enforces the absolute deadline.
-        signal: AbortSignal.timeout(callTimeout), onprogress: () => {}, toolDefinition: tool,
+        signal: AbortSignal.timeout(callTimeout),
+        onprogress: event => {
+          // Forward truthful upstream phases/elapsed-time. A progress counter is
+          // not a percentage; never fabricate a total or reset the absolute cap.
+          if (this.live.get(row.id) !== live || this.closing) return;
+          if (typeof event.progress !== 'number' || !Number.isFinite(event.progress)) return;
+          try { onProgress?.({ progress: event.progress,
+            ...(typeof event.total === 'number' && Number.isFinite(event.total) ? { total: event.total } : {}),
+            ...(typeof event.message === 'string' ? { message: String(this.redact(event.message)).slice(0, 800) } : {}),
+          }); } catch { /* Rendering progress must not interrupt the provider. */ }
+        },
+        toolDefinition: tool,
       });
       if (Buffer.byteLength(JSON.stringify(result)) > 16 * 1024 * 1024)
         return errorResult('PLUGIN_RESULT_TOO_LARGE: Result exceeds 16 MiB. Request a smaller result.');
@@ -1068,7 +1342,7 @@ export class PluginManager {
             return errorResult('PLUGIN_IMAGE_INVALID: Image MIME type does not match its decoded content.');
         }
       if (result.isError) onOutcome?.('tool_execution_error');
-      return this.redactResult(result);
+      return this.redactResult(withRetainedResultGuidance(result));
     } catch (error) {
       // A JSON-RPC error response proves the server is still speaking MCP. Treat it
       // as a tool execution failure, not as a broken transport that needs restart.
@@ -1078,7 +1352,8 @@ export class PluginManager {
         return errorResult(`PLUGIN_TOOL_ERROR: ${error.message}`);
       // An SDK request deadline/abort cancels only this call. The transport
       // remains usable; actual disconnects are handled by client.onclose.
-      if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
+      if ((error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
+        || (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)))
         return errorResult('PLUGIN_CALL_TIMEOUT: The call timed out or was cancelled. The operation may have completed; inspect its state before retrying. CoS did not retry.');
       // A failed/ambiguous call must not leave a broken process running idle.
       if (this.live.get(row.id) === live && this.records.includes(row)) {

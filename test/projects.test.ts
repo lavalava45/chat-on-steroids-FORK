@@ -6,8 +6,16 @@ import { randomUUID } from 'node:crypto';
 import { bindBrowserInputProject, claimBrowserInput, enqueueInput, listInputs, pendingBrowserInputs, resetInputForTests } from '../src/main/session/input.js';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } from '../src/main/durable.js';
-import { createSession, getSession, initSessionStore, moveSessionProject, rebindSession, resetSessionStoreForTests, setSessionOrigin } from '../src/main/session/store.js';
-import { addProject, armProjectCreate, assignSessionProject, bindChatToLinkedProject, claimProjectCreate, completeProjectCreate, failProjectCreate, getProject, getSessionProject, inheritSessionProject, listProjects, markProjectGone, moveChatToProject, moveChatWithGroup, pendingProjectCreates, PROJECT_CREATE_ARMED_MS, PROJECT_CREATE_CLAIM_MS, projectWorkspace, removeProject, retryProjectCreate, sessionSecretsShieldOff, setProjectColor, setProjectSecretsShieldOff } from '../src/main/projects.js';
+import { createSession, getSession, initSessionStore, rebindSession, resetSessionStoreForTests, setSessionOrigin, moveSessionProject } from '../src/main/session/store.js';
+import {
+  addProject, armProjectCreate, assignSessionProject, bindChatToLinkedProject, claimProjectCreate,
+  completeProjectCreate, failProjectCreate, getProject, getSessionProject,
+  hasRestrictedProjectPermissions, inheritSessionProject, listProjects, markProjectGone,
+  moveChatToProject, moveChatWithGroup, pendingProjectCreates, PROJECT_CREATE_ARMED_MS,
+  PROJECT_CREATE_CLAIM_MS, projectPermissionMode, projectWorkspace, removeProject,
+  retryProjectCreate, setProjectColor, setProjectPermissionMode, setProjectSecretsShieldOff,
+  sessionSecretsShieldOff
+} from '../src/main/projects.js';
 import { validateNewRoot } from '../src/main/sandbox.js';
 import { resetWorkspaces, setWorkspaceFor } from '../src/main/workspace.js';
 import { onLog } from '../src/main/logger.js';
@@ -146,6 +154,26 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('never lets 
   await flushDurable();
   resetDurableForTests(); initDurableStore(directory);
   expect((await listProjects())[0]).toEqual(project);
+});
+
+it('persists a restrict-only Read + Plugins project policy and restores inheritance cleanly', async () => {
+  const project = await addProject(path.join(approved, 'first'));
+  expect(await projectPermissionMode(project.id)).toBe('inherit');
+  expect(await hasRestrictedProjectPermissions()).toBe(false);
+
+  const restricted = await setProjectPermissionMode(project.id, 'read-plus-plugins');
+  expect(restricted).toEqual({ ...project, permissionMode: 'read-plus-plugins' });
+  expect(await projectPermissionMode(project.id)).toBe('read-plus-plugins');
+  expect(await hasRestrictedProjectPermissions()).toBe(true);
+
+  resetDurableForTests(); initDurableStore(directory);
+  expect(await listProjects()).toEqual([restricted]);
+  expect(await projectPermissionMode(project.id)).toBe('read-plus-plugins');
+
+  expect(await setProjectPermissionMode(project.id, 'inherit')).toEqual(project);
+  expect(await projectPermissionMode(project.id)).toBe('inherit');
+  expect(await hasRestrictedProjectPermissions()).toBe(false);
+  await expect(setProjectPermissionMode(project.id, 'write-everything' as any)).rejects.toThrow();
 });
 
 it('resolves a native picker alias to the approved identity without granting outside aliases', async () => {

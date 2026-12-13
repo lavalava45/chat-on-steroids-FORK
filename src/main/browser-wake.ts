@@ -1,11 +1,14 @@
-/** Wake-only transport. Durable HTTP claims remain the sole delivery authority. */
+/** Wake transport plus bounded manual-resync receipts. Durable HTTP claims remain the sole delivery authority. */
 import type http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { logInfo } from './logger.js';
 
 const subscribers = new Set<(topic: string) => void>();
 /** The CoS browser's own copy of the extension, or the one in the person's browser. */
 export type WakeHost = 'cos' | 'browser';
+export type ChatResyncDetail = { tabId: number; conversationId: string; reason: string };
+export type ChatResyncResult = { browsers: number; responded: number; tabs: number; confirmed: number; details?: ChatResyncDetail[] };
 export function wakeBrowserWork(topic: 'wake' | 'browser-control' = 'wake'): void {
   for (const wake of subscribers) wake(topic);
 }
@@ -20,7 +23,7 @@ export function wakeActivityWork(conversationId?: string): void {
 export function attachBrowserWake(server: http.Server, allowed: (request: http.IncomingMessage) => boolean,
   authenticate: (token: string) => Promise<boolean>, changed: () => void = () => undefined,
   options: { quietReconnectMs?: number; summaryMs?: number } = {}): {
-    connected(host?: WakeHost): boolean; revoke(): void; dispose(): void;
+    connected(host?: WakeHost): boolean; resync(host: WakeHost): Promise<ChatResyncResult>; revoke(): void; dispose(): void;
   } {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false });
   const authorized = new Map<WebSocket, number>();
@@ -92,6 +95,33 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
     // Only a reconnect starts the pattern; a second channel opening alongside leaves it as it is.
     if (close) { entry.quiet = true; entry.saidAt = now; }
   };
+  // One explicit, bounded user request per host. Receipts are counts only, tied to the
+  // exact authenticated sockets and nonce; they grant no delivery authority.
+  const resyncFlights = new Map<WakeHost, { id: string; waiting: Set<WebSocket>; reported: Map<WebSocket, Set<number>>; result: ChatResyncResult; finish: () => void; promise: Promise<ChatResyncResult> }>();
+  const resyncFor = (client: WebSocket) => {
+    const host = hosts.get(client);
+    return host ? resyncFlights.get(host) : undefined;
+  };
+  const resync = (host: WakeHost): Promise<ChatResyncResult> => {
+    const active = resyncFlights.get(host);
+    if (active) return active.promise;
+    const waiting = new Set([...authorized].filter(([client, seen]) => client.readyState === WebSocket.OPEN &&
+      client.bufferedAmount < 1024 && Date.now() - seen <= 45000 && hosts.get(client) === host).map(([client]) => client));
+    const result: ChatResyncResult = { browsers: waiting.size, responded: 0, tabs: 0, confirmed: 0 };
+    if (!waiting.size) return Promise.resolve(result);
+    const id = randomUUID();
+    let resolve!: (value: ChatResyncResult) => void;
+    const promise = new Promise<ChatResyncResult>(done => { resolve = done; });
+    const finish = () => {
+      if (resyncFlights.get(host)?.id !== id) return;
+      clearTimeout(timer); resyncFlights.delete(host); resolve({ ...result });
+    };
+    const timer = setTimeout(finish, 12_000);
+    timer.unref?.();
+    resyncFlights.set(host, { id, waiting, reported: new Map(), result, finish, promise });
+    for (const client of waiting) client.send('chat-resync-v2:' + id);
+    return promise;
+  };
   let epoch = 0;
   const upgrade = (request: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
     const url = new URL(request.url ?? '', 'http://127.0.0.1');
@@ -115,6 +145,8 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
           } else browserClosed(named(client));
           changed();
         }
+        const sync = resyncFor(client);
+        if (sync?.waiting.delete(client) && sync.waiting.size === 0) sync.finish();
         hosts.delete(client);
         dropped.delete(client);
       });
@@ -123,7 +155,31 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
         const message = bytes.toString();
         if (authorized.has(client)) {
           if (message === 'pong') authorized.set(client, Date.now());
-          else client.terminate();
+          else {
+            const detail = /^chat-resync-detail:([a-f0-9-]{36}):([0-9]{1,12}):([a-z0-9-]{8,64}):(confirmed|discarded|frozen|loading|wrong-document|bridge-unavailable|no-session|fiber-unavailable|journal-pending|recorder-error|recorder-unavailable|deadline)$/i.exec(message);
+            if (detail) {
+              const sync = resyncFor(client);
+              if (!sync || sync.id !== detail[1] || !sync.waiting.has(client)) return;
+              const reported = sync.reported.get(client) ?? new Set<number>();
+              sync.reported.set(client, reported);
+              const tabId = Number(detail[2]);
+              if (reported.size >= 64 || reported.has(tabId)) return;
+              reported.add(tabId);
+              (sync.result.details ??= []).push({ tabId, conversationId: detail[3]!, reason: detail[4]! });
+              return;
+            }
+            const receipt = /^chat-resync(?:-v2)?:([a-f0-9-]{36}):(unavailable|[0-9]{1,5}:[0-9]{1,5})$/i.exec(message);
+            if (!receipt) { client.terminate(); return; }
+            const sync = resyncFor(client);
+            if (!sync || sync.id !== receipt[1] || !sync.waiting.has(client)) return;
+            if (receipt[2] !== 'unavailable') {
+              const [tabs, confirmed] = receipt[2]!.split(':').map(Number) as [number, number];
+              if (confirmed > tabs || confirmed > 64) { client.terminate(); return; }
+              sync.result.responded++; sync.result.tabs += tabs; sync.result.confirmed += confirmed;
+            }
+            sync.waiting.delete(client);
+            if (!sync.waiting.size) sync.finish();
+          }
           return;
         }
         if (authenticating) { client.terminate(); return; }
@@ -161,13 +217,14 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
   heartbeat.unref();
   const revoke = () => {
     epoch++;
+    for (const flight of resyncFlights.values()) flight.finish();
     const had = authorized.size > 0;
     for (const client of sockets.clients) client.terminate();
     authorized.clear();
     if (had) changed();
   };
   return { connected: (host?: WakeHost) => [...authorized].some(([client, seen]) => client.readyState === WebSocket.OPEN &&
-    client.bufferedAmount < 1024 && Date.now() - seen <= 45000 && (host === undefined || hosts.get(client) === host)), revoke, dispose() {
+    client.bufferedAmount < 1024 && Date.now() - seen <= 45000 && (host === undefined || hosts.get(client) === host)), resync, revoke, dispose() {
     subscribers.delete(wake); clearInterval(heartbeat); server.off('upgrade', upgrade); revoke(); sockets.close();
     for (const entry of churn.values()) {
       for (const close of entry.pending) clearTimeout(close.timer);

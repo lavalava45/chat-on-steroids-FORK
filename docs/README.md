@@ -13,6 +13,12 @@ Start with **[Setup and reference](setup.md)**. It covers installing, connecting
 | [Release notes](release-notes/) | What changed in each version, in plain words |
 | [Changelog](../CHANGELOG.md) | The same, in one file |
 
+## Local FORK maintenance
+
+- [Current source, patch and build map](BUILD-MAP.md)
+- [Active patch registry](../FORK-PATCHES.md) and [upstream contributions](upstream-contributions-tracker.md)
+- [Native browser Queue and After Goal](browser-native-queue-after-goal.md)
+
 ## For contributors
 
 - [Contributing](../CONTRIBUTING.md) and the [architecture notes](../AGENTS.md)

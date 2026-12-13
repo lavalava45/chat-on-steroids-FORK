@@ -9,7 +9,7 @@ import { requestSessionFinishGoal, setFinishNotifier } from './session/finish.js
  */
 
 import path from 'node:path';
-import { app, Notification, BrowserWindow, ipcMain, Menu, Tray, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, screen, session } from 'electron';
+import { app, dialog, Notification, ipcMain, BrowserWindow, Menu, Tray, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, screen, session } from 'electron';
 import { createKeepAwake, installKeepAwake } from './keep-awake.js';
 import { getConfig, initConfigPath, loadConfig } from './config.js';
 import { initConnectorProofPath, loadConnectorProof, notePluginInstalled } from './connector-proof.js';
@@ -45,7 +45,7 @@ import { mainText, mainTextTranslations, onMainTextsChange, restoreMainTextTrans
 import { isMainText } from '../shared/main-texts.js';
 import { executableFingerprint, initKeychainNotice } from './keychain-notice.js';
 import { pluginManager } from './plugins/manager.js';
-import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
+import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserPairingApprover, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
@@ -409,6 +409,24 @@ setConnectionLossNotifier(surface => {
 });
 
 setBrowserWorkArea(() => screen.getPrimaryDisplay().workArea);
+setBrowserPairingApprover(async (origin, reconnect) => {
+  const options: Electron.MessageBoxOptions = {
+    type: 'warning',
+    title: 'Browser extension access',
+    message: reconnect ? 'Reconnect the browser extension?' : 'Allow a browser extension to connect?',
+    detail: `A local client requests a Chat On Steroids browser credential.\n\nOrigin: ${origin ?? 'not provided'}\n\nOnly allow if you initiated this connection. For a Chrome extension, compare its ID in chrome://extensions. Access includes recorded ChatGPT activity and pending browser messages. Disconnect revokes the credential.`,
+    // The host's security prompt must be understandable in the selected
+    // language. Both labels are already part of the native text catalog.
+    buttons: [mainText('Deny'), mainText('Go ahead')],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  };
+  const result = window && !window.isDestroyed() && window.isVisible()
+    ? await dialog.showMessageBox(window, options)
+    : await dialog.showMessageBox(options);
+  return result.response === 1;
+});
 
 // Electron promises `second-instance` only after its own `ready`, not after our async startup.
 // Until CSP/permission handlers and IPC are installed below, a re-launch is only a focus request
@@ -838,7 +856,8 @@ void app.whenReady().then(async () => {
   // have to finish publishing the prime transfer that was frozen in that snapshot.
   setContinuationRecoveryHooks({
     repairPrimeTransfer: repairPrimeConversationAfterRecovery,
-    hasPrimeFleet: primeFleetIn
+    hasPrimeFleet: primeFleetIn,
+    movePluginOwners: (from, to) => pluginManager.rebindSessionOwners(from, to)
   });
   const savedContinuations = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
   if (windowActivation.isDisabled()) return;

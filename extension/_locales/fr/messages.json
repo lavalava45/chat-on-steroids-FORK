@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "Ce chat est bloqué dans l’application Chat On Steroids : ses appels d’outils sont refusés et Goal, Loop ainsi que le compactage automatique sont désactivés. Pour le débloquer, ouvrez le menu ⋯ de ce chat dans la barre latérale de l’application et choisissez « Débloquer le chat »."
   },
+  "content_manual_plugins_button": {
+    "message": "Plugins pour les messages manuels de ce chat"
+  },
+  "content_manual_plugins_off": {
+    "message": "Activer Plugins pour les messages manuels de ce chat. Le jeton sera visible dans le brouillon. Aucun message ne sera envoyé."
+  },
+  "content_manual_plugins_on": {
+    "message": "Plugins est activé pour ce chat. Les nouveaux brouillons manuels reçoivent un jeton visible. Cliquez pour désactiver ; un jeton déjà inséré peut être supprimé."
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "ChatGPT n’a pas confirmé l’application Plugins de cet ordinateur. Choisissez-la dans le menu @ ou attendez la liste."
+  },
   "content_chat_still_opening": {
     "message": "ce chat est encore en cours d’ouverture — réessayez"
   },
@@ -1210,6 +1222,9 @@
   },
   "content_goal_error_nothing_to_open_with": {
     "message": "L’assistant n’a pas produit de message d’ouverture. Rendez la tâche plus précise et réessayez."
+  },
+  "content_goal_error_goal_awaiting_user": {
+    "message": "Goal attend une action que vous seul pouvez effectuer. Aucun message de suivi n’a été envoyé ; l’objectif n’est pas marqué comme terminé."
   },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "L’assistant indique que l’objectif est atteint, mais cela n’a pas été vérifié. Aucun message de suivi n’a été envoyé. Vérifiez la conversation et poursuivez s’il reste du travail."

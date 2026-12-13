@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createSession, flushSessions, initSessionStore, resetSessionStoreForTests } from '../src/main/session/store.js';
-import { briefShortfall, prepareHandoff, resumeBootstrapMatches, resumeBootstrapText } from '../src/main/session/handoff.js';
+import { HandoffBudgetError, briefShortfall, prepareHandoff, resumeBootstrapMatches, resumeBootstrapText } from '../src/main/session/handoff.js';
 import { MAX_CHATGPT_MESSAGE_CHARS } from '../src/shared/user-prompt.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
@@ -33,8 +33,20 @@ function hasBalancedCodeFences(text: string): boolean {
   return open === null;
 }
 
-describe('section-aware handoff budgeting and brief hygiene', () => {
-  it('preserves critical middle sections when large bulk sections exceed the replacement budget', async () => {
+// Upstream #2446 trims selected sections. The fork's CMP-05 contract instead
+// refuses incomplete transfer: keep the upstream pathological input fixtures,
+// and check that a separately fitting complete brief is carried byte for byte.
+async function completeOrRefuse(sessionId: string, oversized: string, fitting: string) {
+  expect(resumeBootstrapText(oversized).length).toBeGreaterThan(MAX_CHATGPT_MESSAGE_CHARS);
+  await expect(prepareHandoff({ sessionId, text: oversized })).rejects.toBeInstanceOf(HandoffBudgetError);
+  const handoff = await prepareHandoff({ sessionId, text: fitting });
+  expect(handoff.text).toBe(fitting);
+  expect(handoff.notes).toEqual([]);
+  return handoff;
+}
+
+describe('complete handoff budgeting and brief hygiene', () => {
+  it('refuses oversized bulk sections and preserves every critical middle section of a fitting brief', async () => {
     const session = await createSession({ conversationId: 'budget-sections' });
     const doneBulk = Array.from({ length: 700 }, (_, i) => `- Completed migration step ${i + 1} for module alpha-${i + 1}.ts`).join('\n');
     const filesBulk = Array.from({ length: 900 }, (_, i) => `- src/generated/module-${i + 1}.ts: updated helper signatures and exports`).join('\n');
@@ -50,7 +62,9 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     ].join('\n\n');
 
     expect(text.length).toBeGreaterThan(MAX_CHATGPT_MESSAGE_CHARS);
-    const handoff = await prepareHandoff({ sessionId: session.id, text });
+    const fitting = text.replace(doneBulk, doneBulk.split('\n').slice(0, 50).join('\n'))
+      .replace(filesBulk, filesBulk.split('\n').slice(0, 50).join('\n'));
+    const handoff = await completeOrRefuse(session.id, text, fitting);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
@@ -60,12 +74,11 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     expect(handoff.text).toContain('FAILED_UNRESOLVED_CRITICAL_MARKER');
     expect(handoff.text).toContain('Add single-flight lock in src/auth/rotate.ts.');
     expect(handoff.text).toContain('Do not revert the v1 token fallback.');
-    expect(handoff.text).toContain('left out');
-    expect(handoff.notes.some((note) => /trimmed|budget/i.test(note))).toBe(true);
+    expect(handoff.text).not.toContain('left out');
     expect(resumeBootstrapMatches(bootstrap, handoff.text)).toBe(true);
   });
 
-  it('handles non-English markdown headings without breaking code fences when trimming', async () => {
+  it('preserves non-English headings and complete code fences or refuses the oversized brief', async () => {
     const session = await createSession({ conversationId: 'budget-i18n' });
     const longCode = '```ts\n' + Array.from({ length: 1_400 }, (_, i) => `export const valor_${i} = "datos-de-prueba-${i}";`).join('\n') + '\n```';
     const longJapanese = Array.from({ length: 1_200 }, (_, i) => `- 変更ファイル ${i + 1}: src/ja/file_${i + 1}.ts を更新済み`).join('\n');
@@ -79,7 +92,9 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     ].join('\n\n');
 
     expect(text.length).toBeGreaterThan(MAX_CHATGPT_MESSAGE_CHARS);
-    const handoff = await prepareHandoff({ sessionId: session.id, text });
+    const fitting = text.replace(longCode, longCode.split('\n').slice(0, 100).join('\n') + '\n```')
+      .replace(longJapanese, longJapanese.split('\n').slice(0, 100).join('\n'));
+    const handoff = await completeOrRefuse(session.id, text, fitting);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
@@ -87,10 +102,10 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     expect(handoff.text).toContain('## SIGUIENTE');
     expect(handoff.text).toContain('## NO HACER');
     expect(hasBalancedCodeFences(handoff.text)).toBe(true);
-    expect(handoff.text).toContain('left out');
+    expect(handoff.text).not.toContain('left out');
   });
 
-  it('keeps fenced code blocks balanced even when trimming unstructured prose', async () => {
+  it('refuses oversized unstructured prose rather than cutting fenced code', async () => {
     const session = await createSession({ conversationId: 'budget-unstructured-fence' });
     const prefix = 'TASK — Fix parser crash on large fixtures.\n\n```ts\n';
     const codeBody = Array.from({ length: 1_200 }, (_, i) => `const line_${i} = "sample payload entry ${i} for parser";`).join('\n');
@@ -98,7 +113,8 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     const text = prefix + codeBody + proseTail;
 
     expect(text.length).toBeGreaterThan(MAX_CHATGPT_MESSAGE_CHARS);
-    const handoff = await prepareHandoff({ sessionId: session.id, text });
+    const fitting = prefix + codeBody.split('\n').slice(0, 100).join('\n') + '\n```\n\nNEXT — Verify with vitest.';
+    const handoff = await completeOrRefuse(session.id, text, fitting);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
@@ -123,6 +139,22 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     expect(resumeBootstrapMatches(resumeBootstrapText(handoff.text), handoff.text)).toBe(true);
   });
 
+  it('normalizes two consecutive leading analysis blocks to the exact validated and stored brief', async () => {
+    const session = await createSession({ conversationId: 'budget-two-analysis' });
+    const scratchpads = '<analysis>First scratchpad.</analysis>\r\n\r\n<analysis>Second scratchpad.</analysis>\n\n';
+    const body = 'TASK — preserve the full user specification. '.repeat(30) + '\nNEXT — retain literal <analysis> tags in the brief.';
+    expect(briefShortfall(scratchpads + body, 50_000)).toBeNull();
+    const handoff = await prepareHandoff({ sessionId: session.id, text: scratchpads + body, sourceTokens: 50_000 });
+    expect(handoff.text).toBe(body);
+    expect(resumeBootstrapMatches(resumeBootstrapText(handoff.text), body)).toBe(true);
+    expect(briefShortfall(scratchpads, 50_000)).toMatch(/nothing/i);
+    await expect(prepareHandoff({ sessionId: session.id, text: scratchpads, sourceTokens: 50_000 })).rejects.toThrow(/nothing|empty/i);
+    await expect(prepareHandoff({ sessionId: session.id, text: scratchpads + 'TASK', sourceTokens: 50_000 })).rejects.toThrow(/only 4 characters/i);
+    await expect(prepareHandoff({ sessionId: session.id, text: scratchpads + body.repeat(100) })).rejects.toBeInstanceOf(HandoffBudgetError);
+    const literal = '<analysis>\n' + body;
+    expect((await prepareHandoff({ sessionId: session.id, text: scratchpads + literal })).text).toBe(literal);
+  });
+
   it('refuses a response that contains only an <analysis> scratchpad and no brief', async () => {
     const session = await createSession({ conversationId: 'budget-analysis-only' });
     const onlyScratchpad = `<analysis>\n${'Thinking through the session history. '.repeat(20)}\n</analysis>`;
@@ -138,7 +170,7 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     expect(handoff.text).toBe(unclosed);
   });
 
-  it('keeps CRLF fenced code blocks balanced when trimming unstructured prose', async () => {
+  it('preserves CRLF fenced code exactly rather than trimming oversized prose', async () => {
     const session = await createSession({ conversationId: 'budget-crlf-fence' });
     const prefix = 'TASK — Fix parser crash on Windows CRLF fixtures.\r\n\r\n```ts\r\n';
     const codeBody = Array.from({ length: 1_200 }, (_, i) => `const line_${i} = "sample payload entry ${i} for parser";`).join('\r\n');
@@ -146,7 +178,8 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     const text = prefix + codeBody + proseTail;
 
     expect(text.length).toBeGreaterThan(MAX_CHATGPT_MESSAGE_CHARS);
-    const handoff = await prepareHandoff({ sessionId: session.id, text });
+    const fitting = prefix + codeBody.split('\r\n').slice(0, 100).join('\r\n') + '\r\n```\r\n\r\nNEXT — Verify with vitest.';
+    const handoff = await completeOrRefuse(session.id, text, fitting);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
@@ -155,7 +188,7 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     expect(hasBalancedCodeFences(handoff.text)).toBe(true);
   });
 
-  it('absorbs the entire excess from bulk sections without trimming critical sections when bulk capacity is sufficient', async () => {
+  it('does not discard any bulk details even if trimming them could preserve critical sections', async () => {
     const session = await createSession({ conversationId: 'budget-bulk-capacity' });
     const task = `TASK\n${'Original goal requirement. '.repeat(38).trim()}`;
     const done = `DONE\n${'Completed bulk migration item for archive record.\n'.repeat(1_200).trim()}`;
@@ -166,7 +199,9 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     const text = [task, done, currentState, files, next, doNot].join('\n\n');
 
     expect(text.length).toBeGreaterThan(120_000);
-    const handoff = await prepareHandoff({ sessionId: session.id, text });
+    const fitting = [task, done.split('\n').slice(0, 50).join('\n'), currentState,
+      files.split('\n').slice(0, 50).join('\n'), next, doNot].join('\n\n');
+    const handoff = await completeOrRefuse(session.id, text, fitting);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
@@ -174,22 +209,23 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
     expect(handoff.text).toContain(currentState);
     expect(handoff.text).toContain(next);
     expect(handoff.text).toContain(doNot);
-    expect(handoff.notes.some((note) => /\(DONE, FILES\)/.test(note))).toBe(true);
+    expect(handoff.notes).toEqual([]);
   });
 
-  it('keeps long fence delimiters intact when fence overhead exceeds the initial pad', async () => {
+  it('refuses an oversized long fence and keeps the full fitting delimiter intact', async () => {
     const session = await createSession({ conversationId: 'budget-long-fence' });
     const fence = '`'.repeat(20);
     const text = `${fence}\n${'x'.repeat(38_263)}\n${'x'.repeat(70_000)}\n${fence}\n${'p'.repeat(57_406)}`;
 
-    const handoff = await prepareHandoff({ sessionId: session.id, text });
+    const fitting = `${fence}\n${'x'.repeat(38_263)}\n${'x'.repeat(10_000)}\n${fence}\n${'p'.repeat(20_000)}`;
+    const handoff = await completeOrRefuse(session.id, text, fitting);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
     expect(hasBalancedCodeFences(handoff.text)).toBe(true);
   });
 
-  it('keeps fences balanced even when a section contains 300-backtick fences wider than the initial pad', async () => {
+  it('preserves 300-backtick fences in a complete fitting brief and refuses excess', async () => {
     const session = await createSession({ conversationId: 'budget-300-fence' });
     const fence = '`'.repeat(300);
     const section = [
@@ -205,7 +241,8 @@ describe('section-aware handoff budgeting and brief hygiene', () => {
       pad('# DO NOT', 24_828, 'z')
     ].join('\n\n');
 
-    const handoff = await prepareHandoff({ sessionId: session.id, text });
+    const fitting = [pad('# TASK', 40_000, 't'), section, pad('# NEXT', 25_000, 'n'), pad('# DO NOT', 24_828, 'z')].join('\n\n');
+    const handoff = await completeOrRefuse(session.id, text, fitting);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);

@@ -93,6 +93,20 @@ const removeRoot = (payload: unknown): Promise<any> => handlers.get('roots:remov
 const sessionEvents = (payload: unknown): Promise<any> => handlers.get('sessions:events')!(null, payload) as Promise<any>;
 const sessionList = (): Promise<any> => handlers.get('sessions:list')!(null, undefined) as Promise<any>;
 
+it('saves turn tracing independently and preserves it through an unrelated stale settings save', async () => {
+  const before = getConfig();
+  try {
+    const base = await saveConfig({ ...before, ui: { ...before.ui, traceStopTurns: false } });
+    expect(await save({ ...base, ui: { ...base.ui, traceStopTurns: true } }, base)).toMatchObject({ ok: true });
+    expect(getConfig().ui.traceStopTurns).toBe(true);
+    expect(await save({ ...base, ui: { ...base.ui, developerMode: true } }, base)).toMatchObject({ ok: true });
+    expect(getConfig().ui.traceStopTurns).toBe(true);
+    const enabled = getConfig();
+    expect(await save({ ...enabled, ui: { ...enabled.ui, traceStopTurns: false } }, enabled)).toMatchObject({ ok: true });
+    expect(getConfig().ui.traceStopTurns).toBe(false);
+  } finally { await saveConfig(before); }
+});
+
 it('saves "Chats working at once" from Settings and refuses a value outside 0–10 (#1694)', async () => {
   const before = getConfig();
   try {

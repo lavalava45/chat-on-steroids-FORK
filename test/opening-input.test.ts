@@ -290,7 +290,7 @@ it.each([
   { automation: 'goal' as const, project: false },
   { automation: 'off' as const, project: true },
   { automation: 'goal' as const, project: true }
-])('restores an ordinary first input and never replays an uncertain Send (%j)', async ({ automation, project }) => {
+])('restores an ordinary first input independently of After Goal and never replays an uncertain Send (%j)', async ({ automation, project }) => {
   let projectId: string | undefined;
   if (project) {
     const folder = path.join(directory, 'local-project');
@@ -306,6 +306,7 @@ it.each([
   const restored = (await listInputs()).find(entry => entry.id === row.id)!;
   expect(restored).toMatchObject({ id: row.id, sessionId: row.id, opening: true,
     mode: 'auto', state: 'queued', owner: null, conversationId: null, transportIntent: 'browser', automation });
+  expect(restored.afterGoal).toBeUndefined();
   expect(restored.offeredAt).toBeUndefined();
   expect(restored.sendAuthorizedAt).toBeUndefined();
   expect(await pendingBrowserInputs()).toEqual([{ id: row.id, conversationId: null }]);

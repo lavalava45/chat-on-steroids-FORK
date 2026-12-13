@@ -89,12 +89,12 @@ function fixture() {
   doc.addEventListener('keydown', event => { if (event.key === 'Escape') doc.querySelector('[data-model-picker-view]')?.remove(); });
   win.eval(fiberSource); win.eval(domSource);
   let serial = 0;
-  const ask = (source = 'clf-fiber-ask') => new Promise<any>((resolve, reject) => {
+  const ask = (source = 'clf-fiber-ask', traceShellRequests = false) => new Promise<any>((resolve, reject) => {
     const nonce = `shell-${++serial}`, expected = source.replace('-ask', '-reply');
     const timer = setTimeout(() => { win.removeEventListener('message', receive as any); reject(new Error('Missing helper reply')); }, 2500);
     const receive = (event: MessageEvent) => { if (event.data?.source !== expected || event.data.nonce !== nonce) return;
       clearTimeout(timer); win.removeEventListener('message', receive as any); resolve(event.data); };
-    win.addEventListener('message', receive as any); win.postMessage({ source, nonce }, win.location.origin);
+    win.addEventListener('message', receive as any); win.postMessage({ source, nonce, traceShellRequests }, win.location.origin);
   });
   return { api: (win as any).CLF_DOM, doc, win, entry, row, top, props, versions, selections, trigger, actions, queries, ask, chain };
 }
@@ -892,7 +892,16 @@ it('reads request metadata only for the mounted shell message ids in the exact n
     [CALL]: { id: CALL, message },
     [OTHER]: { id: OTHER, message: { ...message, id: OTHER, metadata: { request_id: 'wfr_UNSELECTED' } } }
   } } } });
-  const turn = (await f.ask()).turns[0];
+  const ordinary = await f.ask();
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = ordinary.turns[0];
+  expect(ordinary.shellRequestTraces).toBeUndefined();
+  expect(traced.turns).toEqual(ordinary.turns);
+  expect(traced.shellRequestTraces).toEqual([expect.objectContaining({
+    result: 'ok', live: expect.stringMatching(/^absent-/), mapping: 'cache', selected: f.entry.turn.messageIds.length, currentPath: 0,
+    pathResult: 'no-live-mapping', requests: 1
+  })]);
+  expect(JSON.stringify(traced.shellRequestTraces)).not.toContain('NEVER_COPY');
   expect(turn.requests).toEqual([{ requestId: OTHER, messageId: CALL, createTime: 1700000000 }]);
   expect(turn.calls[0]).toMatchObject({ messageId: CALL, requestId: OTHER, answered: false });
   expect(JSON.stringify(turn)).not.toContain('NEVER_COPY');
@@ -937,6 +946,33 @@ function liveShellMapping(f: ReturnType<typeof fixture>, compiler = false) {
   return { mapping, owner, thought, preamble, snapshot };
 }
 
+it.each(['absent', 'missing-id', 'foreign-snapshot'] as const)(
+  'diagnoses missing shell opening evidence without importing the snapshot request (%s)', async scenario => {
+    const f = fixture(), { snapshot } = liveShellMapping(f, true);
+    const [opening] = f.entry.turn.items;
+    if (scenario === 'missing-id') {
+      delete opening.messageId;
+      delete opening.serverMessageId;
+    } else {
+      f.entry.turn.items.shift();
+    }
+    f.entry.turn.messageIds = [];
+    if (scenario === 'foreign-snapshot') {
+      const snapshotTurn = snapshot.renderedTurns[0];
+      if (!snapshotTurn) throw new Error('Expected the fixture to contain its rendered turn');
+      snapshotTurn.turn = { ...f.entry.turn };
+    }
+    const ordinary = await f.ask();
+    const traced = await f.ask('clf-fiber-ask', true);
+    expect(ordinary.shellRequestTraces).toBeUndefined();
+    expect(traced.turns).toEqual(ordinary.turns);
+    expect(traced.turns[0].requests).toEqual([]);
+    const reason = scenario === 'missing-id' ? 'opening-id-missing-exact'
+      : scenario === 'absent' ? 'opening-item-missing-exact' : 'opening-item-missing';
+    expect(traced.shellRequestTraces[0]).toMatchObject({ live: reason, requests: 0 });
+  }
+);
+
 it.each([false, true])('captures live shell request metadata and public activity before a history query exists (compiler=%s)', async compiler => {
   const f = fixture(), { thought, preamble } = liveShellMapping(f, compiler);
   const turn = (await f.ask()).turns[0];
@@ -951,6 +987,83 @@ it.each([false, true])('captures live shell request metadata and public activity
     conversationId: THREAD, calls: expect.arrayContaining([expect.objectContaining({ requestId: OTHER })]) })));
   expect(r.events()).toContainEqual(expect.objectContaining({ kind: 'page_tool', messageId: thought, text: 'Inspecting the project' }));
   (f.win as any).__CLF_CONTENT_RECORDER__.stop();
+});
+
+it('reports split live shell values without combining their authority', async () => {
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  owner.updateQueue.memoCache.data = [[
+    { data: snapshot.renderedConversation }, { state: { renderedTurns: snapshot.renderedTurns } }
+  ]];
+  const reply = await f.ask('clf-fiber-ask', true);
+  expect(reply.shellRequestTraces[0]).toMatchObject({
+    live: 'shape-map-data-d-turns-state', requests: 0
+  });
+  expect(reply.turns[0].requests).toEqual([]);
+  expect((await f.ask()).turns).toEqual(reply.turns);
+});
+
+it.each(['row', 'table', 'conflict'] as const)('checks exact snapshots beyond the old memo cache shape limit (%s)', async kind => {
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  const competitor = { ...snapshot, renderedConversation: {
+    ...snapshot.renderedConversation, mapping: { ...snapshot.renderedConversation.mapping }
+  } };
+  owner.updateQueue.memoCache.data = kind === 'table'
+    ? [...Array.from({ length: 32 }, () => []), [snapshot]]
+    : [[...new Array(1025), kind === 'conflict' ? competitor : snapshot], ...(kind === 'conflict' ? [[snapshot]] : [])];
+  const response = await f.ask('clf-fiber-ask', true);
+  if (kind === 'conflict') {
+    expect(response.turns[0].requests).toEqual([]);
+    expect(response.shellRequestTraces[0].live).toBe('multiple-mappings');
+  } else {
+    expect(response.turns[0].requests).toContainEqual(expect.objectContaining({ requestId: OTHER }));
+    expect(response.shellRequestTraces[0].live).toBe('found');
+  }
+});
+
+it('keeps the longest shell shape label visible through the logger', async () => {
+  const { redact } = await import('../src/main/logger.js');
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  owner.updateQueue.memoCache.data = [[
+    { snapshot: { renderedConversation: snapshot.renderedConversation } },
+    { snapshot: { renderedTurns: snapshot.renderedTurns } }
+  ], new Array(1025)];
+  const reply = await f.ask('clf-fiber-ask', true);
+  const label = reply.shellRequestTraces[0].live;
+  expect(label).toBe('shape-map-snapshot-c-turns-snapshot-lim');
+  expect(label.length).toBeLessThanOrEqual(39);
+  expect(redact(`live=${label}`)).toBe(`live=${label}`);
+});
+
+it.each(['unique', 'conflict', 'candidate-limit', 'slot-limit'] as const)('keeps shell request ownership exact past a large memo cache (%s)', async scenario => {
+  const f = fixture(), { owner, snapshot } = liveShellMapping(f, true);
+  const noise = Array.from({ length: 3 }, () => Array.from({ length: 1024 }, (_, index) =>
+    index % 2 === 0 ? index : { irrelevant: index }));
+  const competitor = { ...snapshot, renderedConversation: {
+    ...snapshot.renderedConversation, mapping: { ...snapshot.renderedConversation.mapping }
+  } };
+  const candidates = Array.from({ length: 1024 }, () => ({
+    renderedConversation: snapshot.renderedConversation, renderedTurns: [{ id: OTHER, turn: {} }]
+  }));
+  owner.updateQueue.memoCache.data = [scenario === 'unique' ? [] : [snapshot], ...noise, ...(scenario === 'candidate-limit'
+    ? [candidates, candidates.map(value => ({ ...value }))]
+    : [[scenario === 'conflict' ? competitor : snapshot]])];
+  if (scenario === 'slot-limit') {
+    const fullCache = { memoCache: { data: Array.from({ length: 32 }, () => noise[0]) } };
+    for (let index = 0; index < 4; index++) {
+      owner.return = { memoizedProps: { conversationId: THREAD }, updateQueue: fullCache, return: owner.return };
+    }
+  }
+
+  const reply = await f.ask('clf-fiber-ask', true);
+  const trace = reply.shellRequestTraces[0];
+  if (scenario === 'unique') {
+    expect(reply.turns[0].requests).toContainEqual(expect.objectContaining({ requestId: OTHER }));
+    expect(trace).toMatchObject({ result: 'ok', live: 'found', mapping: 'live' });
+  } else {
+    expect(reply.turns[0].requests).toEqual([]);
+    expect(trace).toMatchObject({ result: 'live-mapping-rejected',
+      live: scenario === 'conflict' ? 'multiple-mappings' : 'inspection-budget' });
+  }
 });
 
 // React keeps the host's original Fiber pointer across commits. The current root
@@ -1086,7 +1199,7 @@ it.each(['live', 'history', 'wrong-recipient', 'unselected', 'duplicate'])
     expect(JSON.stringify(result)).not.toContain('Execution code');
   });
 
-it.each(['foreign-owner', 'missing-user', 'wrong-user', 'two-mappings', 'getter', 'duplicate-selected-id'])('does not borrow live shell metadata from %s', async kind => {
+it.each(['foreign-owner', 'missing-user', 'wrong-user', 'two-mappings', 'getter', 'duplicate-selected-id', 'cloned-turn'])('does not borrow live shell metadata from %s', async kind => {
   const f = fixture(), { mapping, owner, snapshot } = liveShellMapping(f);
   if (kind === 'foreign-owner') owner.memoizedProps.conversationId = OTHER;
   if (kind === 'missing-user') delete mapping[USER];
@@ -1096,8 +1209,18 @@ it.each(['foreign-owner', 'missing-user', 'wrong-user', 'two-mappings', 'getter'
   } } } }, next: null };
   if (kind === 'getter') Object.defineProperty(mapping, USER, { get() { throw Error('not a published value'); } });
   if (kind === 'duplicate-selected-id') f.entry.turn.messageIds.push(CALL);
-  const turn = (await f.ask()).turns[0];
+  if (kind === 'cloned-turn') snapshot.renderedTurns[0]!.turn = { ...f.entry.turn };
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = traced.turns[0];
   expect(turn).toBeDefined(); expect(turn.requests).toEqual([]); expect(turn.activities).toEqual([]);
+  if (kind === 'two-mappings') expect(traced.shellRequestTraces).toEqual([
+    expect.objectContaining({ result: 'live-mapping-rejected', live: 'multiple-mappings', requests: 0 })
+  ]);
+  const absentReason: Record<string, string> = {
+    'cloned-turn': 'absent-turn-identity-unproven',
+    'missing-user': 'absent-opening-user-unproven'
+  };
+  if (absentReason[kind]) expect(traced.shellRequestTraces[0]).toMatchObject({ live: absentReason[kind], requests: 0 });
 });
 
 it.each(['final', 'preamble', 'tools-only'])('places recorded shell tools after their user and beside the exact native response (%s)', async state => {
@@ -1185,8 +1308,12 @@ it('uses the same exact call before and after history hydration and refuses a co
   const after = (await f.ask()).turns[0];
   expect(after.calls).toEqual(before.calls); expect(after.activities).toEqual(before.activities);
   cached.message.metadata.request_id = 'wfr_conflicting_history';
-  const disputed = (await f.ask()).turns[0];
+  const traced = await f.ask('clf-fiber-ask', true);
+  const disputed = traced.turns[0];
   expect(disputed.requests).toEqual([]); expect(disputed.calls[0].requestId).toBeNull();
+  expect(traced.shellRequestTraces).toEqual([expect.objectContaining({
+    result: 'live-cache-request-id-mismatch', live: 'found', mapping: 'live', requests: 0
+  })]);
   expect(mapping[CALL].message.metadata.request_id).toBe(OTHER);
 });
 
@@ -1239,9 +1366,13 @@ it.each(['unselected-source', 'wrong-tool', 'wrong-server', 'wrong-role', 'confl
   if (scenario === 'wrong-role') mapping[CALL].message.author.role = 'user';
   if (scenario === 'conflicting-request') mapping[resultId].message.metadata.request_id = 'wfr_conflicting_result';
   if (scenario === 'duplicate-source') f.entry.turn.items[1].items.push({ ...step, callId: OTHER });
-  const turn = (await f.ask()).turns[0];
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = traced.turns[0];
   expect(turn.calls.every((call: any) => call.requestId === null)).toBe(true);
   expect(turn.requests.some((request: any) => request.requestId === OTHER)).toBe(false);
+  if (scenario === 'conflicting-request') expect(traced.shellRequestTraces).toEqual([
+    expect.objectContaining({ result: 'invocation-result-request-id-mismatch', mapping: 'cache', requests: 0 })
+  ]);
 });
 it.each(['duplicate-cache', 'conflicting-conversation', 'duplicate-id', 'unavailable-cache'])('keeps the transcript without ambiguous optional request metadata (%s)', async kind => {
   const f = fixture();
@@ -1253,8 +1384,12 @@ it.each(['duplicate-cache', 'conflicting-conversation', 'duplicate-id', 'unavail
   if (kind === 'conflicting-conversation') query.state.data.conversation_id = OTHER;
   if (kind === 'duplicate-id') f.entry.turn.messageIds.push(CALL);
   if (kind === 'unavailable-cache') f.top.memoizedProps.client.getQueryCache = () => { throw new Error('retired'); };
-  const turn = (await f.ask()).turns[0];
+  const traced = await f.ask('clf-fiber-ask', true);
+  const turn = traced.turns[0];
   expect(turn.requests).toEqual([]); expect(turn.messages).toHaveLength(2); expect(turn.endMessageId).toBeNull();
+  if (kind === 'unavailable-cache') expect(traced.shellRequestTraces).toEqual([
+    expect.objectContaining({ result: 'no-mapping', live: expect.stringMatching(/^absent-/), mapping: 'absent', requests: 0 })
+  ]);
 });
 it('recognizes the shell recipient spelling without admitting similarly named connectors', async () => {
   const f = fixture(), step = f.entry.turn.items[1].items[1];
@@ -2011,6 +2146,104 @@ it('sends a marked shell handoff once and captures its exact completed brief ins
   expect(submitted).toEqual([prompt]); expect(summaries).toEqual([brief]);
   (f.win as any).__CLF_CONTENT_RECORDER__.stop();
 }, 10000);
+
+it.each(['exact', 'foreign-parent', 'foreign-current', 'duplicate-reference', 'missing-mapping'] as const)(
+  'separates a merged DIL handoff from the previous public reply (%s)', async scenario => {
+    const f = fixture();
+    const { mapping, snapshot, owner } = liveShellMapping(f);
+    f.entry.turn.items[1].items.find((item: any) => item.type === 'mcp-tool-call').completed = true;
+    const token = '0123456789abcdef0123456789abcdef';
+    const anchor = '99999999-1111-4111-8111-000000000081';
+    const final = '99999999-1111-4111-8111-000000000082';
+    const prompt = `[[CLF-HANDOFF:${token}]]\n\nWrite the brief.`;
+    const oldText = 'Previous answer, not the brief.';
+    const brief = 'TASK: preserve the changes. NEXT: verify the remaining work.';
+    const item = f.entry.turn.items[2];
+    item.completed = true;
+    item.content = `::chatgpt-content-reference{index="0" source_message_id="${ANSWER}"}\n::chatgpt-content-reference{index="0" source_message_id="${final}"}`;
+    item.contentReferences = [
+      { type: 'dil', source_message_id: ANSWER, model_dil_v2: { fallbackMarkdown: oldText } },
+      { type: 'dil', source_message_id: final, model_dil_v2: { fallbackMarkdown: brief } }
+    ];
+    if (scenario === 'duplicate-reference') item.contentReferences.push(item.contentReferences[1]);
+    f.entry.turn.items.push({ type: 'user-message', messageId: anchor, serverMessageId: anchor, message: prompt });
+    f.entry.turn.messageIds.push(anchor, final);
+    f.entry.turn.status = 'complete';
+    mapping[anchor] = { id: anchor, parent: ANSWER, message: { id: anchor, author: { role: 'user' },
+      content: { content_type: 'text', parts: [prompt] }, metadata: {} } };
+    mapping[final] = { id: final, parent: scenario === 'foreign-parent' ? ANSWER : anchor,
+      message: { id: final, author: { role: 'assistant' }, channel: 'final', end_turn: true,
+        status: 'finished_successfully', content: { content_type: 'text', parts: [brief] }, metadata: {} } };
+    snapshot.renderedConversation.current_node = scenario === 'foreign-current' ? ANSWER : final;
+    if (scenario === 'missing-mapping') owner.memoizedState = null;
+    const block = f.doc.querySelector('[data-content-search-unit-key$=":assistant"] [data-markdown-text-style]')!;
+    block.innerHTML = `<div data-dil-source-message-id="${ANSWER}">${oldText}</div><div data-dil-source-message-id="${final}">${brief}</div>`;
+    const userSlot = f.doc.createElement('div');
+    userSlot.setAttribute('data-content-search-unit-key', `${TURN}:3:user`);
+    userSlot.innerHTML = '<div data-user-message-bubble><div class="whitespace-pre-wrap"></div></div>';
+    userSlot.querySelector('.whitespace-pre-wrap')!.textContent = prompt;
+    block.parentElement!.after(userSlot);
+    const turn = (await f.ask()).turns[0];
+    if (scenario === 'exact') {
+      expect(turn.endMessageId).toBe(final);
+      expect(turn.messages).toContainEqual(expect.objectContaining({ rawMessageId: final, rawText: brief, stable: true }));
+    } else {
+      expect(turn.endMessageId).toBeNull();
+      expect(turn.messages.some((m: any) => m.rawMessageId === final)).toBe(false);
+    }
+    expect(turn.messages.find((m: any) => m.rawMessageId === ANSWER)).toMatchObject({ rawText: oldText });
+    expect(turn.messages.find((m: any) => m.rawMessageId === ANSWER).renderedHtml).not.toContain(brief);
+    const summaries: string[] = [];
+    const r = await recorder(f, { compact: m => {
+      if (typeof m.summary === 'string') summaries.push(m.summary);
+      return { ok: true, data: { bound: true, job: { stage: 'opening', busy: true } } };
+    } });
+    await r.hook.refreshFiber(); r.hook.observe(); await r.hook.flush();
+    if (scenario === 'exact') await vi.waitFor(() => expect(summaries).toEqual([brief]));
+    else expect(summaries).toEqual([]);
+    (f.win as any).__CLF_CONTENT_RECORDER__.stop();
+  });
+
+it.each(['before-latest-question', 'after-latest-question'] as const)(
+  'does not reuse a shell final across two handoff questions (%s)', async scenario => {
+    const f = fixture();
+    const first = '0123456789abcdef0123456789abcdef';
+    const second = 'abcdef0123456789abcdef0123456789';
+    const later = '99999999-1111-4111-8111-000000000083';
+    const prompt = (token: string) => `[[CLF-HANDOFF:${token}]]\n\nWrite the brief.`;
+    f.entry.turn.items[0].message = prompt(first);
+    f.doc.querySelector('[data-user-message-bubble] .whitespace-pre-wrap')!.textContent = prompt(first);
+    f.entry.turn.items[1].items.find((item: any) => item.type === 'mcp-tool-call').completed = true;
+    f.entry.turn.items[2].completed = true;
+    f.entry.turn.status = 'complete';
+    const user = { type: 'user-message', messageId: later, serverMessageId: later, message: prompt(second) };
+    const userSlot = f.doc.createElement('div');
+    userSlot.innerHTML = '<div data-user-message-bubble><div class="whitespace-pre-wrap"></div></div>';
+    userSlot.querySelector('.whitespace-pre-wrap')!.textContent = prompt(second);
+    const answerSlot = f.doc.querySelector('[data-content-search-unit-key$=":assistant"]')!;
+    if (scenario === 'before-latest-question') {
+      f.entry.turn.items.push(user);
+      f.entry.turn.messageIds.push(later);
+      userSlot.setAttribute('data-content-search-unit-key', `${TURN}:3:user`);
+      answerSlot.after(userSlot);
+    } else {
+      f.entry.turn.items.splice(2, 0, user);
+      f.entry.turn.messageIds.splice(2, 0, later);
+      userSlot.setAttribute('data-content-search-unit-key', `${TURN}:2:user`);
+      answerSlot.setAttribute('data-content-search-unit-key', `${TURN}:3:assistant`);
+      answerSlot.before(userSlot);
+    }
+    const summaries: any[] = [];
+    const r = await recorder(f, { compact: m => {
+      if (typeof m.summary === 'string') summaries.push({ token: m.token, text: m.summary });
+      return { ok: true, data: { bound: true, job: { stage: 'opening', busy: true } } };
+    } });
+    await r.hook.refreshFiber(); r.hook.observe(); await r.hook.flush();
+    if (scenario === 'after-latest-question')
+      await vi.waitFor(() => expect(summaries).toEqual([{ token: second, text: 'Answer' }]));
+    else expect(summaries).toEqual([]);
+    (f.win as any).__CLF_CONTENT_RECORDER__.stop();
+  });
 
 it.each(['streaming', 'cancelled', 'conflicting-conversation'])('does not promote an unproven shell final identity: %s', async scenario => {
   const f = fixture();

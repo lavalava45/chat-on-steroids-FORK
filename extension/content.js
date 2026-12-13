@@ -806,6 +806,8 @@
   let job = null;
   /** Local tool calls the app still has running. Only ever a hint from /activity. */
   let pendingTools = 0;
+  /** Subset whose owner is proved to be this exact chat; unknown calls have a separate bridge deadline. */
+  let pendingOwnTools = 0;
   let operationProgress = null;
   let pressedAt = 0;
   let localError = '';
@@ -1005,6 +1007,9 @@
       : event.data.name === 'Chat On Steroids Core' ? [{ name: event.data.name, path: valid(event.data.path) }] : [];
     corePluginList = event.data.pluginList === true;
     reportCorePlugin();
+    // The Plugins button can become available only after system hints arrive.
+    // A Core status change is not required to repaint the manual draft control.
+    renderManualPlugins();
   });
   // The same list is the app's proof that this install's plugin exists in this account, so Setup
   // can call it done without a test message. Told once per state: the list comes again on every
@@ -1059,14 +1064,37 @@
         (proven.length ? !proven.includes(knownOwnCore.path) : !ownNamesKnown || knownOwnCore.name !== own)) return null;
     return { path: knownOwnCore.path, name: knownOwnCore.name };
   }
-  /** This page's unique proven Plugins app; configured names are only a first-enrollment fallback. */
+  /**
+   * Select only this installation's Plugins app. Upstream proven-ID matching
+   * survives a ChatGPT rename; the fork also supports verified identities on
+   * pages that never load system hints and refuses ambiguous IDs.
+   */
   function currentPluginsMention() {
-    const proven = CLF_DOM.connectorApps().filter(app => app.surface === 'plugins').map(app => `app://${app.appId}`);
-    const matches = proven.length
-      ? coreCandidates.filter(entry => entry.path && proven.includes(entry.path))
-      : ownNamesKnown ? coreCandidates.filter(entry => entry.name === CLF_DOM.connectorNames()[2]) : [];
-    const match = matches.length === 1 ? matches[0] : null;
-    return match?.path ? { path: match.path, name: match.name } : null;
+    const own = CLF_DOM.connectorNames()[2];
+    const proven = CLF_DOM.connectorApps().filter(app => app.surface === 'plugins');
+    const otherNames = ownNamesKnown ? CLF_DOM.connectorNames().slice(0, 2) : [];
+    // Proven IDs outrank names. A foreign app taking our former name cannot
+    // hijack the selected Plugins surface.
+    const byId = coreCandidates.filter(entry => entry.path && !otherNames.includes(entry.name) &&
+      proven.some(app => 'app://' + app.appId === entry.path));
+    if (byId.length === 1) return { path: byId[0].path, name: byId[0].name };
+    if (byId.length > 1) return null;
+    // A proven App ID needs no configured name; the provider can publish its
+    // app list before this installation's names arrive on a newly loaded tab.
+    if (!ownNamesKnown) return null;
+    // Some pages never request native system_hints. With no complete page list,
+    // a unique Plugins ID actually served by this installation can still
+    // supply the opt-in chip, never a guessed app or a Core/Desktop identity.
+    const learned = proven.filter(app => app.name === own);
+    if (!corePluginList && learned.length === 1 &&
+        !coreCandidates.some(entry => entry.path === 'app://' + learned[0].appId) &&
+        !otherNames.includes(own) && !coreCandidates.some(entry => entry.name === own)) {
+      return { path: 'app://' + learned[0].appId, name: own };
+    }
+    // Name-only matching is for first enrollment before an ID is proven.
+    if (proven.length || otherNames.includes(own)) return null;
+    const named = coreCandidates.filter(entry => entry.name === own);
+    return named.length === 1 && named[0].path ? { path: named[0].path, name: named[0].name } : null;
   }
   /**
    * Whether ordinary app-owned prompts carry the Core mention (ui.mentionCore).
@@ -1074,13 +1102,12 @@
    * Some accounts attach an app to a chat only when a message mentions it (#861), so the mention
    * stays on by default. On others ChatGPT reads it as "use this app now" and opens a plain
    * question with a probe call (#952); those users can switch it off. Workers and
-   * Continue recovery, Goal and Loop always keep Core; only ordinary user's prompts
-   * may select Plugins by explicit opt-in.
+   * Continue recovery and Goal/Loop automation always keep Core.
    * Goal's decision helper never gets an app token: it must not use tools.
    */
   let mentionCore = true;
   // Explicit opt-in: prefer Plugins instead of Core on ordinary COS-managed sends.
-  // Goal, Loop, workers and recovery still need Core. A missing/ambiguous Plugins identity is
+  // Workers, Goal/Loop automation and recovery still need Core. A missing/ambiguous Plugins identity is
   // never replaced with another computer's app or an invented app id.
   let mentionPlugins = false;
   function sendSubmittedText(stillCurrent, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null,
@@ -2064,6 +2091,7 @@
     since = 0;
     job = null;
     pendingTools = 0;
+    pendingOwnTools = 0;
     operationProgress = null;
     // An SPA move into another identified chat leaves this document facing a full transcript
     // it has never seen, exactly as a reload does. Until the app has said which of those user
@@ -3915,6 +3943,18 @@
    * whole turn, so without this the same request would be re-sent on every poll.
    */
   const callsReported = new Map();
+  const stopTurnTraces = new Map();
+  let stopTurnTraceSelector = '';
+  const lastFiberScanTraces = new Map();
+  const lastShellRequestTraces = new Map();
+  function setStopTurnTraceSelector(value) {
+    const next = typeof value === 'string' ? value : '';
+    if (next === stopTurnTraceSelector) return;
+    stopTurnTraceSelector = next;
+    stopTurnTraces.clear();
+    lastFiberScanTraces.clear();
+    lastShellRequestTraces.clear();
+  }
   const sightingsReported = new Set();
   /** Exact request ids the app has ACKed as owned by a concrete conversation. */
   const requestOwnersConfirmed = new Map();
@@ -4515,6 +4555,8 @@
   function askFiber() {
     if (fiberAsking) return fiberAsking;
     const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const traceShellRequests = Boolean(conversationId &&
+      (stopTurnTraceSelector === '1' || stopTurnTraceSelector === conversationId));
     fiberAsking = new Promise((resolve) => {
       let done = false;
       const finish = (rows) => {
@@ -4541,7 +4583,9 @@
             if (turn) turns.push(turn);
           }
         }
-        if (!Array.isArray(data.rows)) return finish({ rows: new Map(), turns, scanToken: data.scanToken });
+        const shellRequestTraces = traceShellRequests && Array.isArray(data.shellRequestTraces)
+          ? data.shellRequestTraces.slice(-16) : [];
+        if (!Array.isArray(data.rows)) return finish({ rows: new Map(), turns, scanToken: data.scanToken, shellRequestTraces });
         const rows = new Map();
         for (const raw of data.rows.slice(0, FIBER_MAX_ROWS)) {
           const row = readDescriptor(raw);
@@ -4551,12 +4595,13 @@
           else rows.set(row.index, row);
         }
         for (const [index, row] of rows) if (row === null) rows.delete(index);
-        finish({ rows, turns, scanToken: data.scanToken });
+        finish({ rows, turns, scanToken: data.scanToken, shellRequestTraces });
       };
       window.addEventListener('message', onMessage);
       setTimeout(() => finish(null), FIBER_TIMEOUT_MS);
       try {
-        window.postMessage({ source: FIBER_ASK, nonce, apps: CLF_DOM.connectorNames(), appIds: CLF_DOM.connectorApps() }, location.origin);
+        window.postMessage({ source: FIBER_ASK, nonce, apps: CLF_DOM.connectorNames(), appIds: CLF_DOM.connectorApps(),
+          ...(traceShellRequests ? { traceShellRequests: true } : {}) }, location.origin);
       } catch {
         finish(null);
       }
@@ -4751,12 +4796,27 @@
     // evidence under the old id is how the first turn of chat B was durably filed into chat
     // A. A fresh, never-bound composer still scans normally because `conversationId` is null.
     const routeConversation = CLF_DOM.conversationId();
-    if (conversationId && routeConversation !== conversationId) return false;
+    const askedConversation = conversationId;
+    const askedEpoch = epoch;
+    const startedGenerating = generating;
+    const traceScan = (phase, answer = null, owned = false, local = null, activeIndex = -1) => {
+      if (!alive || !askedConversation || conversationId !== askedConversation || epoch !== askedEpoch ||
+          (stopTurnTraceSelector !== '1' && stopTurnTraceSelector !== askedConversation)) return;
+      const fiberScan = `${phase} generating=${Number(generating)} startedGenerating=${Number(startedGenerating)} ` +
+        `turns=${answer?.turns.length ?? 'none'} ownedPageTurn=${Number(owned)} ` +
+        `activeLocalTurnId=${local || 'none'} activeTurnIndex=${activeIndex}`;
+      const signature = `${askedConversation}/${askedEpoch}/${fiberScan}`;
+      if (lastFiberScanTraces.get(phase) === signature) return;
+      lastFiberScanTraces.set(phase, signature);
+      emit({ kind: 'request_trace', fiberScan });
+    };
+    if (askedConversation && routeConversation !== askedConversation) {
+      traceScan('route-mismatch');
+      return false;
+    }
     // The page-context round-trip can settle after ChatGPT navigates this tab. Capture the
     // logical chat before crossing that async boundary so an answer read from chat A can
     // never be emitted under chat B's conversation id.
-    const askedEpoch = epoch;
-    const askedConversation = conversationId;
     // A page-model scan belongs to the generation that requested it, not to whichever one is
     // current when its asynchronous reply returns. Live 2026-08-31: an old final answered after
     // a follow-up had opened the next generation; reading mutable `generating`/`turnId` below
@@ -4776,6 +4836,7 @@
       const repair = await repairFiberReader();
       if (repair && repair.ok === true) answer = await askFiber();
       if (answer === null) {
+        traceScan('helper-unavailable');
         if (!alive || epoch !== askedEpoch || conversationId !== askedConversation ||
             (askedConversation && CLF_DOM.conversationId() !== askedConversation)) return false;
         // `unknown_message` is compatibility with an older service worker during extension
@@ -4795,7 +4856,22 @@
     // The route can move before observe() has had a chance to update our local conversation
     // state. Epoch/conversation checks alone therefore are not enough: in that window they
     // still both say A while the Fiber tree already belongs to B.
-    if (askedConversation && CLF_DOM.conversationId() !== askedConversation) return false;
+    if (askedConversation && CLF_DOM.conversationId() !== askedConversation) {
+      traceScan('route-changed', answer);
+      return false;
+    }
+    for (const trace of (stopTurnTraceSelector === '1' || stopTurnTraceSelector === askedConversation) ? answer.shellRequestTraces : []) {
+      if (!trace || typeof trace.turnId !== 'string' || !/^[a-z0-9_-]{1,80}$/i.test(trace.turnId) ||
+          ![trace.result, trace.live, trace.mapping, trace.pathResult].every(value => typeof value === 'string' && /^[a-z-]{1,65}$/.test(value)) ||
+          ![trace.selected, trace.currentPath, trace.requests].every(value => Number.isInteger(value) && value >= -1 && value <= 9999)) continue;
+      const shellRequestTrace = `pageTurn=${trace.turnId} result=${trace.result} live=${trace.live} mapping=${trace.mapping} ` +
+        `selected=${trace.selected} currentPath=${trace.currentPath} pathResult=${trace.pathResult} requests=${trace.requests}`;
+      const key = `${askedConversation}/${askedEpoch}/${trace.turnId}`;
+      if (lastShellRequestTraces.get(key) === shellRequestTrace) continue;
+      lastShellRequestTraces.set(key, shellRequestTrace);
+      if (lastShellRequestTraces.size > 64) lastShellRequestTraces.delete(lastShellRequestTraces.keys().next().value);
+      emit({ kind: 'request_trace', shellRequestTrace });
+    }
     const concreteConversation = (value) =>
       typeof value === 'string' && /^[0-9a-f-]{8,64}$/i.test(value) ? value : null;
     // Capture the one page turn this document owns before filtering by Fiber's own conversation
@@ -4822,6 +4898,8 @@
       const candidates = answer.turns.filter(turn => turn.turnId === ownedPageTurnId);
       if (candidates.length === 1) ownedPageTurn = candidates[0];
     }
+    traceScan('helper-replied', answer, Boolean(ownedPageTurn), exactOwner?.localTurnId,
+      ownedPageTurn && exactOwner?.localTurnId ? answer.turns.indexOf(ownedPageTurn) : -1);
     // A destination Resume has a second exact owner that is even more fundamental than this
     // document's local generation: the *durably accepted* continuation marker and the answer
     // turn it opened. Resolve and commit that relation before filtering foreign Fiber ids. The
@@ -4844,7 +4922,10 @@
         const reconciliation = presentationOnly ? null : reconcileContinuationMarkers([resumeEntry]);
         if (reconciliation) await reconciliation;
         if (epoch !== askedEpoch || conversationId !== askedConversation) return false;
-        if (askedConversation && CLF_DOM.conversationId() !== askedConversation) return false;
+        if (askedConversation && CLF_DOM.conversationId() !== askedConversation) {
+          traceScan('route-changed', answer, Boolean(ownedPageTurn), exactOwner?.localTurnId);
+          return false;
+        }
         if (reconciledContinuations.get(resumeProof) === 'committed') committedResumeOwner = resumeEntry[1];
       }
     }
@@ -4923,7 +5004,10 @@
     // observation. A previously recorded request id can resolve settledTurnOwner() and make an
     // old final look activeNow/Goal-eligible even though no generation is open. Stop after the
     // same route/epoch-validated Fiber snapshot has updated presentation identity.
-    if (presentationOnly) return true;
+    if (presentationOnly) {
+      traceScan('presentation-only', answer, Boolean(ownedPageTurn), exactOwner?.localTurnId);
+      return true;
+    }
     CLF_DOM.presentUserPrompts?.(message => userMessageSource(message)?.text ?? null);
     for (const check of pageViewChecks) void check();
     completeDesktopDecision();
@@ -4950,6 +5034,7 @@
     }
     const activeTurnIndex =
       ownedPageTurn && activeLocalTurnId ? answer.turns.indexOf(ownedPageTurn) : -1;
+    traceScan(answer.turns.length ? 'readable' : 'empty', answer, Boolean(ownedPageTurn), activeLocalTurnId, activeTurnIndex);
     if (askedConversation) {
       // Ownership evidence is no longer gated on `activeTurnIndex`.
       //
@@ -5055,6 +5140,25 @@
         callsReported.set(key, { signature, answered: Boolean(call.answered) });
         return true;
       });
+      // Diagnostic metadata only. Report bare ids too, before an api_tool row is visible.
+      if ((stopTurnTraceSelector === '1' || stopTurnTraceSelector === askedConversation) &&
+          generating && (turn === ownedPageTurn || index === answer.turns.length - 1)) {
+        const traces = [];
+        const sending = new Set(fresh.map(call => call.requestId));
+        for (const call of [...(turn.calls || []), ...(turn.requests || [])]) {
+          const requestId = call?.requestId;
+          if (traces.length === 16) break;
+          if (!requestId) continue;
+          const local = turn === ownedPageTurn ? activeLocalTurnId : null;
+          const wire = sending.has(requestId) ? (index === activeTurnIndex ? 'named' : 'unnamed') : 'not-emitted';
+          const path = `stop-turn/page-${turn.turnId ? 'named' : 'unnamed'}/local-${local || 'none'}/wire-${wire}`;
+          if (stopTurnTraces.get(requestId) === path) continue;
+          stopTurnTraces.set(requestId, path);
+          if (stopTurnTraces.size > 256) stopTurnTraces.delete(stopTurnTraces.keys().next().value);
+          traces.push({ requestId, path });
+        }
+        if (traces.length) emit({ kind: 'request_trace', traces });
+      }
       if (fresh.length > 0) {
         // Same rule as the turn's messages below: an adopted document's first view of the turn is
         // history, not new work. After a reload every existing call is new to this document, and
@@ -7384,6 +7488,7 @@
       context = readContext(reply.data.context) || context;
       if (typeof reply.data.followOutput === 'boolean') followOutput = reply.data.followOutput;
       if (typeof reply.data.mentionCore === 'boolean') mentionCore = reply.data.mentionCore;
+      setStopTurnTraceSelector(reply.data.stopTurnTrace);
       if (typeof reply.data.mentionPlugins === 'boolean') mentionPlugins = reply.data.mentionPlugins;
       if (reply.data.goal && typeof reply.data.goal === 'object') {
         goalConfig = {
@@ -7621,6 +7726,7 @@
       job = data.job || null;
       operationProgress = data.progress || null;
       pendingTools = Number.isFinite(Number(data.pendingTools)) ? Number(data.pendingTools) : 0;
+      pendingOwnTools = Number.isFinite(Number(data.pendingOwnTools)) ? Number(data.pendingOwnTools) : pendingTools;
       // The durable response can arrive after boot's empty/refused activity
       // reply. Until this document has owned a turn, exact question proof may
       // still restore it through this same feed, even after native completion.
@@ -7650,6 +7756,7 @@
       context = readContext(data.context);
       if (typeof data.followOutput === 'boolean') followOutput = data.followOutput;
       if (typeof data.mentionCore === 'boolean') mentionCore = data.mentionCore;
+      setStopTurnTraceSelector(data.stopTurnTrace);
       if (typeof data.mentionPlugins === 'boolean') mentionPlugins = data.mentionPlugins;
       // The goal loop's settings and, while one is running, the draft itself: its stage, the
       // text OpenRouter has streamed so far, and — once it is `ready` — the message to type.
@@ -8408,6 +8515,437 @@
   }
 
   let control = null;
+  // One request identity per unchanged draft. A timed-out HTTP response must never
+  // turn the next click into a second, independently deliverable queued message.
+  let queueRequest = null;
+  let queueSending = false;
+  let browserQueue = { chat: '', count: 0, items: [] };
+  let browserQueueFetchedAt = 0;
+  let browserQueueFetching = false;
+  let browserQueueOpen = false;
+  let browserQueueBusy = false;
+  let browserQueueError = '';
+  let browserQueueEditing = null;
+  let browserQueuePanel = null;
+
+  // ChatGPT's "Ask ChatGPT" adds a *native quote context* beside, not inside,
+  // #prompt-textarea. Reading only textContent of the editor silently drops it.
+  // Capture the person's deliberate source selection at the provider's Ask action;
+  // never infer a quotation from arbitrary page or clipboard contents.
+  let recentAssistantSelection = null;
+  let askChatGptQuote = null;
+  let unreadableAskQuoteChat = '';
+  const QUOTE_SELECTION_MAX_AGE_MS = 60_000;
+  function selectedAssistantExcerpt() {
+    const selection = document.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+    const text = String(selection).trim();
+    if (!text || text.length > 16000) return null;
+    const element = node => node?.nodeType === 1 ? node : node?.parentElement;
+    const anchor = element(selection.anchorNode), focus = element(selection.focusNode);
+    // The native shell has no legacy .markdown wrapper. Its assistant response
+    // slot and assistant-markdown marker delimit the selected public message.
+    const shellAssistant = '[data-content-search-unit-key$=":assistant"][data-chatgpt-assistant-response]';
+    const sourceSelector = '[data-message-author-role="assistant"], ' + shellAssistant +
+      ', [data-testid^="conversation-turn-"], [data-turn-key]';
+    const userSelector = '[data-message-author-role="user"], [data-content-search-unit-key$=":user"], [data-user-message-bubble]';
+    const source = anchor?.closest(sourceSelector);
+    if (!source || source !== focus?.closest(sourceSelector) ||
+        source.closest('form') || source.closest('[data-clf-composer]') ||
+        anchor?.closest(userSelector) || focus?.closest(userSelector) ||
+        (!source.matches('[data-message-author-role="assistant"]') &&
+          (source.matches(shellAssistant)
+            ? !anchor?.closest('[data-markdown-text-style="assistant-message"]') ||
+              anchor.closest('[data-markdown-text-style="assistant-message"]') !== focus?.closest('[data-markdown-text-style="assistant-message"]')
+            : !anchor?.closest('.markdown') || !focus?.closest('.markdown')))) return null;
+    const chat = managedQueueChat();
+    return chat ? { chat, epoch, text, time: Date.now() } : null;
+  }
+  listen(document, 'selectionchange', () => {
+    const selected = selectedAssistantExcerpt();
+    // A collapsed selection can be the provider's Ask button taking focus.
+    // A different, noncollapsed selection must retire the old evidence.
+    if (selected || document.getSelection()?.isCollapsed === false)
+      recentAssistantSelection = selected;
+  }, true);
+  listen(document, 'click', event => {
+    if (!event.isTrusted && !TEST_MODE) return;
+    const node = event.target?.closest?.('button, [role="button"], [role="menuitem"]');
+    if (!node || node.closest('[data-clf-composer]')) return;
+    const label = String(node.getAttribute('aria-label') || node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (/^(?:Ask ChatGPT|Спросить ChatGPT)(?:\b|$)/i.test(label)) {
+      const selection = selectedAssistantExcerpt() ||
+        (document.getSelection()?.isCollapsed !== false ? recentAssistantSelection : null);
+      recentAssistantSelection = null;
+      if (selection && selection.chat === managedQueueChat() &&
+          selection.epoch === epoch &&
+          Date.now() - selection.time < QUOTE_SELECTION_MAX_AGE_MS) {
+        askChatGptQuote = { ...selection, time: Date.now() };
+        unreadableAskQuoteChat = '';
+      } else {
+        askChatGptQuote = null;
+        unreadableAskQuoteChat = managedQueueChat();
+      }
+    } else if (/^(?:remove|dismiss|clear|отменить|убрать|удалить).*(?:quote|quotation|selection|citation|цитат|выделен)/i.test(label)) {
+      askChatGptQuote = null;
+      unreadableAskQuoteChat = '';
+    }
+  }, true);
+
+  function composerNativeQuote() {
+    const editor = CLF_DOM.composer(), form = editor?.closest('form');
+    if (!form) return { present: false, text: '' };
+    // A generic reference can be an app, link, attachment or another composer
+    // control. Only quotation-specific evidence may block a plain queued draft.
+    const outsideEditor = node => !editor.contains(node) && !node.contains(editor) &&
+      !node.closest('[data-clf-composer], [hidden], [aria-hidden="true"], [inert], [app-mention-path], [data-prompt-link-href^="app://"]');
+    const controlSelector = 'button, [role="button"], [role="menuitem"], input, select, textarea, svg';
+    const candidates = [...form.querySelectorAll(
+      'blockquote, [data-quoted-text], [data-testid*="quoted" i], [data-testid*="quote" i], [data-testid*="selected-text" i]'
+    )].filter(node => outsideEditor(node) && !node.closest(controlSelector));
+    // Nested wrappers describe one excerpt. Prefer its innermost text, without
+    // copying the provider's dismiss button label into the user's quotation.
+    const leaves = candidates.filter(node => !candidates.some(other => other !== node && node.contains(other)));
+    if (!leaves.length) {
+      const quoteRemoval = [...form.querySelectorAll('button[aria-label], [role="button"][aria-label]')].some(node =>
+        outsideEditor(node) &&
+        /^(?:remove|dismiss|clear|отменить|убрать|удалить)(?:\s|$).*?(?:\bquote(?:d|s)?\b|\bquotation\b|\bselected text\b|\bselection\b|цитат|выделен)/i.test(node.getAttribute('aria-label') || ''));
+      return { present: quoteRemoval, text: '' };
+    }
+    if (leaves.length !== 1) return { present: true, text: '' };
+    const node = leaves[0];
+    const copy = node.cloneNode(true);
+    for (const decoration of copy.querySelectorAll(controlSelector + ', [hidden], [aria-hidden="true"], [inert], style, script, noscript, template')) decoration.remove();
+    const text = String(node.getAttribute('data-quoted-text') || copy.textContent || '').trim();
+    return { present: true, text: text.length <= 16000 ? text : '' };
+  }
+  function queuedComposerDraft() {
+    const authored = (CLF_DOM.composer()?.textContent || '').trim();
+    const chat = managedQueueChat();
+    const native = composerNativeQuote();
+    const captured = askChatGptQuote?.chat === chat && askChatGptQuote.epoch === epoch ? askChatGptQuote.text : '';
+    // If the provider renders a quote that we cannot identify unambiguously,
+    // refuse to queue rather than secretly omitting its context.
+    const quote = captured || native.text;
+    const unsupported = (native.present || unreadableAskQuoteChat === chat) && !quote;
+    const quoted = quote ? quote.split(/\r?\n/).map(line => `> ${line}`).join('\n') : '';
+    return { authored, quote: !!quote, unsupported,
+      text: quote ? `${quoted}\n\n${authored}` : authored };
+  }
+
+  function managedQueueChat() {
+    const where = composerChat();
+    return where.state === 'chat' && !agent && bootstrap !== 'worker' ? where.id : '';
+  }
+  function closeBrowserQueue() {
+    browserQueueOpen = false;
+    browserQueueEditing = null;
+    if (browserQueuePanel) browserQueuePanel.remove();
+    browserQueuePanel = null;
+    if (control?.queueList) control.queueList.setAttribute('aria-expanded', 'false');
+  }
+  function queueActionButton(label, action, disabled = false) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.disabled = disabled;
+    button.addEventListener('click', event => {
+      event.preventDefault(); event.stopPropagation();
+      if (event.isTrusted || TEST_MODE) void action();
+    });
+    return button;
+  }
+  function placeBrowserQueue() {
+    if (!browserQueuePanel || !control?.queueList?.isConnected) return;
+    const rect = control.queueList.getBoundingClientRect();
+    const width = Math.min(390, window.innerWidth - 16);
+    browserQueuePanel.style.width = `${width}px`;
+    browserQueuePanel.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width))}px`;
+    browserQueuePanel.style.bottom = `${Math.max(8, window.innerHeight - rect.top + 8)}px`;
+  }
+  function renderBrowserQueue() {
+    const chat = managedQueueChat();
+    if (control?.queueList) {
+      const count = chat && browserQueue.chat === chat ? browserQueue.count : 0;
+      const caption = `Queue (${count})`;
+      const disabled = !chat || !status.connected || !status.paired;
+      if (control.queueList.textContent !== caption) control.queueList.textContent = caption;
+      if (control.queueList.disabled !== disabled) control.queueList.disabled = disabled;
+      const expanded = String(browserQueueOpen);
+      if (control.queueList.getAttribute('aria-expanded') !== expanded)
+        control.queueList.setAttribute('aria-expanded', expanded);
+    }
+    if (!browserQueueOpen || !chat || !control?.queueList?.isConnected) {
+      if (browserQueueOpen) closeBrowserQueue();
+      return;
+    }
+    if (!browserQueuePanel) {
+      browserQueuePanel = document.createElement('section');
+      browserQueuePanel.className = 'clf-queue-panel';
+      browserQueuePanel.setAttribute('role', 'dialog');
+      browserQueuePanel.setAttribute('aria-label', 'Queued messages in this chat');
+      browserQueuePanel.addEventListener('pointerdown', event => event.stopPropagation());
+      document.body.append(browserQueuePanel);
+    }
+    if (browserQueueEditing && browserQueuePanel.querySelector('[data-queue-edit]')) {
+      // Preserve the user's live textarea, caret and focus through polling.
+      if (browserQueueError) {
+        const status = browserQueuePanel.querySelector('.clf-queue-panel-error') || document.createElement('div');
+        status.className = 'clf-queue-panel-error';
+        status.setAttribute('role', 'status');
+        status.textContent = browserQueueError;
+        browserQueuePanel.insertBefore(status, browserQueuePanel.children[1] || null);
+      }
+      placeBrowserQueue();
+      return;
+    }
+    const panel = browserQueuePanel;
+    panel.replaceChildren();
+    const header = document.createElement('div');
+    header.className = 'clf-queue-panel-header';
+    const title = document.createElement('strong');
+    title.textContent = `Queued messages (${browserQueue.chat === chat ? browserQueue.count : 0})`;
+    header.append(title, queueActionButton('Close', closeBrowserQueue));
+    panel.append(header);
+    if (browserQueueError) {
+      const error = document.createElement('div');
+      error.className = 'clf-queue-panel-error'; error.setAttribute('role', 'status');
+      error.textContent = browserQueueError; panel.append(error);
+    }
+    const items = browserQueue.chat === chat ? browserQueue.items : [];
+    if (!items.length) {
+      const empty = document.createElement('p');
+      empty.className = 'clf-queue-panel-empty';
+      empty.textContent = browserQueueFetching ? 'Loading queue…' : 'No waiting messages in this chat.';
+      panel.append(empty);
+    }
+    const queued = items.filter(item => item.state === 'queued');
+    for (const item of items) {
+      const row = document.createElement('article'); row.className = 'clf-queue-panel-item';
+      const badge = document.createElement('div'); badge.className = 'clf-queue-panel-status';
+      badge.textContent = item.state === 'queued'
+        ? item.delivery === 'after-goal' ? 'After Goal' : 'After turn'
+        : 'Handed to browser · no longer editable';
+      row.append(badge);
+      if (browserQueueEditing?.id === item.id) {
+        const field = document.createElement('textarea');
+        field.dataset.queueEdit = '1'; field.rows = 3;
+        field.value = browserQueueEditing.text;
+        field.addEventListener('input', () => { if (browserQueueEditing?.id === item.id) browserQueueEditing.text = field.value; });
+        row.append(field);
+        const actions = document.createElement('div'); actions.className = 'clf-queue-panel-actions';
+        actions.append(
+          queueActionButton('Save', () => manageBrowserQueue('edit', { id: item.id, text: field.value }), browserQueueBusy || !field.value.trim()),
+          queueActionButton('Discard', () => { browserQueueEditing = null; renderBrowserQueue(); })
+        );
+        row.append(actions);
+      } else {
+        const body = document.createElement('div'); body.className = 'clf-queue-panel-text'; body.dir = 'auto';
+        body.textContent = item.text; row.append(body);
+        if (item.state === 'queued') {
+          const actions = document.createElement('div'); actions.className = 'clf-queue-panel-actions';
+          const index = queued.findIndex(entry => entry.id === item.id);
+          const move = (delta) => {
+            const ids = queued.map(entry => entry.id);
+            [ids[index], ids[index + delta]] = [ids[index + delta], ids[index]];
+            return manageBrowserQueue('reorder', { ids });
+          };
+          actions.append(
+            queueActionButton('Edit', () => { browserQueueEditing = { id: item.id, text: item.text }; renderBrowserQueue(); }, browserQueueBusy),
+            queueActionButton('↑', () => move(-1), browserQueueBusy || index === 0 || browserQueue.count > 100),
+            queueActionButton('↓', () => move(1), browserQueueBusy || index === queued.length - 1 || browserQueue.count > 100),
+            queueActionButton('Remove', () => manageBrowserQueue('cancel', { id: item.id }), browserQueueBusy)
+          );
+          row.append(actions);
+        }
+      }
+      panel.append(row);
+    }
+    if (browserQueue.count > 100) {
+      const limit = document.createElement('p'); limit.textContent = 'Showing the first 100 messages; edit order in COS.';
+      panel.append(limit);
+    }
+    placeBrowserQueue();
+  }
+  async function refreshBrowserQueue(force = false) {
+    const chat = managedQueueChat();
+    if (browserQueue.chat !== chat) {
+      if (browserQueue.chat) closeBrowserQueue();
+      browserQueue = { chat, count: 0, items: [] };
+      browserQueueFetchedAt = 0;
+    }
+    if (!chat || !status.connected || !status.paired) {
+      if (browserQueue.chat !== chat) { browserQueue = { chat, count: 0, items: [] }; browserQueueFetchedAt = 0; closeBrowserQueue(); }
+      return;
+    }
+    if (browserQueueFetching || browserQueueBusy ||
+        (!force && (document.visibilityState === 'hidden' || Date.now() - browserQueueFetchedAt < 15000))) return;
+    browserQueueFetchedAt = Date.now();
+    browserQueueFetching = true;
+    const current = () => alive && managedQueueChat() === chat;
+    try {
+      const reply = await ask({ type: 'queue_manage', action: 'list', conversationId: chat }, current);
+      if (!current()) return;
+      if (reply?.ok === true && reply.data?.ok === true && Array.isArray(reply.data.items)) {
+        browserQueue = { chat, count: reply.data.count, items: reply.data.items };
+        browserQueueError = '';
+      } else if (force) browserQueueError = reply?.data?.error || reply?.error || 'Queue unavailable';
+    } catch {
+      if (force && current()) browserQueueError = 'Queue unavailable';
+    } finally {
+      browserQueueFetching = false;
+      if (current()) renderBrowserQueue();
+    }
+  }
+  async function manageBrowserQueue(action, args) {
+    const chat = managedQueueChat();
+    if (!chat || browserQueueBusy) return;
+    browserQueueBusy = true; browserQueueError = '';
+    try {
+      const reply = await ask({ type: 'queue_manage', action, conversationId: chat, ...args }, () => alive && managedQueueChat() === chat);
+      if (!alive || managedQueueChat() !== chat) return;
+      if (reply?.ok !== true || reply.data?.ok !== true) {
+        browserQueueError = reply?.data?.error || reply?.error || 'Queue changed; refresh and try again';
+      } else {
+        browserQueueEditing = null;
+      }
+    } catch { if (managedQueueChat() === chat) browserQueueError = 'Queue operation failed'; }
+    finally {
+      browserQueueBusy = false;
+      browserQueueFetchedAt = 0;
+      if (managedQueueChat() === chat) await refreshBrowserQueue(true);
+    }
+  }
+  // Explicit and per-conversation. Never intercept Send: this mode prepares a visible
+  // draft token only after a person enables it and edits the *same* chat.
+  const MANUAL_PLUGINS_KEY = 'cosManualPlugins:';
+  let manualPluginsChat = '';
+  let manualPluginsEnabled = false;
+  let manualPluginsReady = false;
+  let manualPluginsDraft = null;
+  let manualPluginsAttempted = false;
+  let manualPluginsInput = null;
+  let manualPluginsLoad = null;
+  function resetManualPluginsDraft() {
+    manualPluginsDraft = null;
+    manualPluginsAttempted = false;
+    manualPluginsInput = null;
+  }
+  function manualPluginsCurrentChat() {
+    const where = composerChat();
+    return where.state === 'chat' && !agent && bootstrap !== 'worker' ? where.id : '';
+  }
+  function syncManualPluginsChat() {
+    const id = manualPluginsCurrentChat();
+    if (id === manualPluginsChat) return;
+    manualPluginsChat = id;
+    manualPluginsEnabled = false;
+    manualPluginsReady = !id;
+    resetManualPluginsDraft();
+    manualPluginsLoad = null;
+    if (!id) return;
+    if (!globalThis.chrome?.storage?.local?.get) {
+      manualPluginsReady = true;
+      return;
+    }
+    // A settings read belongs to one visit, not merely the chat ID. A newer
+    // storage event also supersedes that read even before initial readiness.
+    const load = {};
+    manualPluginsLoad = load;
+    void chrome.storage.local.get(MANUAL_PLUGINS_KEY + id).then(rows => {
+      if (!alive || manualPluginsChat !== id || manualPluginsLoad !== load) return;
+      manualPluginsLoad = null;
+      manualPluginsEnabled = rows?.[MANUAL_PLUGINS_KEY + id] === true;
+      manualPluginsReady = true;
+      renderManualPlugins();
+    }).catch(() => {
+      if (!alive || manualPluginsChat !== id || manualPluginsLoad !== load) return;
+      manualPluginsLoad = null;
+      manualPluginsReady = true;
+      renderManualPlugins();
+    });
+  }
+  function writeManualPlugins(enabled) {
+    const id = manualPluginsChat;
+    if (!id || !manualPluginsReady) return;
+    manualPluginsEnabled = enabled;
+    resetManualPluginsDraft();
+    if (globalThis.chrome?.storage?.local?.set) {
+      void chrome.storage.local.set({ [MANUAL_PLUGINS_KEY + id]: enabled }).catch(() => undefined);
+    }
+    renderManualPlugins();
+  }
+  function manualPluginsServiceOwned(box) {
+    return nativeBusy || job?.busy || goalBusy || desktopInputBusy || commandAttempt ||
+      queueSending || pendingObjectiveSend || CLF_DOM.editorMutation().active ||
+      handoffMarked(box) || CONTINUATION_MARKER.test(CLF_DOM.composerLines(box));
+  }
+  function prepareManualPluginsDraft() {
+    if (!manualPluginsEnabled || !manualPluginsReady || manualPluginsCurrentChat() !== manualPluginsChat) return false;
+    const box = CLF_DOM.composer(), mention = currentPluginsMention();
+    if (!box?.isConnected || !mention || manualPluginsServiceOwned(box)) return false;
+    if (box.querySelector('[app-mention-path], [data-prompt-link-href^="app://"]')) {
+      manualPluginsAttempted = true;
+      return false;
+    }
+    if (manualPluginsAttempted && manualPluginsDraft === box) return false;
+    manualPluginsDraft = box;
+    manualPluginsAttempted = true;
+    return CLF_DOM.mentionInManualDraft(mention);
+  }
+  function renderManualPlugins() {
+    if (!control?.plugins) return;
+    syncManualPluginsChat();
+    const id = manualPluginsCurrentChat();
+    const available = Boolean(currentPluginsMention());
+    const button = control.plugins;
+    setHidden(button, !id);
+    const disabled = !id || !manualPluginsReady || (!manualPluginsEnabled && !available);
+    if (button.disabled !== disabled) button.disabled = disabled;
+    setAttr(button, 'aria-pressed', String(Boolean(id && manualPluginsEnabled)));
+    const label = manualPluginsEnabled ? 'Plugins ✓' : 'Plugins';
+    if (button.textContent !== label) button.textContent = label;
+    setAttr(button, 'data-clf-tip', !available
+      ? t('content_manual_plugins_unavailable', 'This installation’s Plugins app is not confirmed in ChatGPT. Choose it from the native @ menu or wait for the app list.')
+      : manualPluginsEnabled
+        ? t('content_manual_plugins_on', 'Plugins is enabled for this chat. New manual drafts receive a visible app token. Click to disable; an existing token remains yours to remove.')
+        : t('content_manual_plugins_off', 'Enable Plugins for manual messages in this chat. The exact app token will be visible in your draft. No message is sent.'));
+  }
+  // A person can delete the chip or choose a different @ app. Do not fight them:
+  // once we attempted this draft, we cannot attempt again until the editor
+  // has genuinely become empty and a new draft begins.
+  function resetManualPluginsDraftIfEmpty() {
+    if (!manualPluginsEnabled) return;
+    const box = CLF_DOM.composer();
+    if (!box?.isConnected || manualPluginsCurrentChat() !== manualPluginsChat) return;
+    if (!(box.textContent || '').trim() && !box.querySelector('[app-mention-path], [data-prompt-link-href^="app://"]')) {
+      resetManualPluginsDraft();
+    }
+  }
+  listen(document, 'input', event => {
+    if ((!event.isTrusted && !TEST_MODE) || event.isComposing || !manualPluginsEnabled) return;
+    const box = CLF_DOM.composer();
+    if (!box || (event.target !== box && !box.contains(event.target))) return;
+    manualPluginsInput = null;
+    if (event.inputType?.startsWith('delete')) {
+      resetManualPluginsDraftIfEmpty();
+      return;
+    }
+    if (!String(box.textContent || '').trim()) { resetManualPluginsDraftIfEmpty(); return; }
+    if (manualPluginsServiceOwned(box)) return;
+    const edit = { box, epoch, chat: manualPluginsChat, text: box.textContent,
+      revision: CLF_DOM.editorMutation().revision };
+    manualPluginsInput = edit;
+    // Let ChatGPT/React finish processing the actual human input first. The
+    // provider may otherwise redraw the editor *after* we inserted the token.
+    setTimeout(() => {
+      if (manualPluginsInput !== edit) return;
+      manualPluginsInput = null;
+      if (alive && epoch === edit.epoch && manualPluginsChat === edit.chat &&
+          box === CLF_DOM.composer() && box.textContent === edit.text &&
+          CLF_DOM.editorMutation().revision === edit.revision) prepareManualPluginsDraft();
+    }, 0);
+  }, true);
   /** Local phase of a ChatGPT-native compaction this tab is driving. '' when idle. */
   let nativePhase = '';
   /** Guards the whole native run: one press, one interrupt, one injected prompt. */
@@ -8468,6 +9006,126 @@
     meter.append(meterFill);
     button.append(meter);
 
+    const plugins = document.createElement('button');
+    plugins.type = 'button';
+    plugins.className = 'clf-manual-plugins';
+    plugins.textContent = 'Plugins';
+    plugins.hidden = true;
+    plugins.setAttribute('aria-label', t('content_manual_plugins_button', 'Plugins for manual messages in this chat'));
+    plugins.setAttribute('aria-pressed', 'false');
+    plugins.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.isTrusted && !TEST_MODE) return;
+      if (!manualPluginsReady || !manualPluginsCurrentChat() || manualPluginsChat !== manualPluginsCurrentChat()) return;
+      if (!manualPluginsEnabled && !currentPluginsMention()) return;
+      const enable = !manualPluginsEnabled;
+      writeManualPlugins(enable);
+      if (enable && (CLF_DOM.composer()?.textContent || '').trim()) prepareManualPluginsDraft();
+    });
+
+    const queueMode = document.createElement('select');
+    queueMode.className = 'clf-queue-mode';
+    queueMode.setAttribute('aria-label', 'When to deliver queued message');
+    for (const [value, label] of [['after-turn', 'After turn'], ['after-goal', 'After Goal']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      queueMode.append(option);
+    }
+    const queue = document.createElement('button');
+    queue.type = 'button';
+    queue.className = 'clf-queue-button';
+    queue.textContent = 'Queue';
+    queue.setAttribute('aria-label', 'Queue message in Chat On Steroids');
+    const queueList = document.createElement('button');
+    queueList.type = 'button';
+    queueList.className = 'clf-queue-list-button';
+    queueList.textContent = 'Queue (0)';
+    queueList.setAttribute('aria-label', 'Show queued messages in this chat');
+    queueList.setAttribute('aria-haspopup', 'dialog');
+    queueList.setAttribute('aria-expanded', 'false');
+    queueList.addEventListener('click', event => {
+      event.preventDefault(); event.stopPropagation();
+      if (!event.isTrusted && !TEST_MODE) return;
+      if (browserQueueOpen) closeBrowserQueue();
+      else {
+        browserQueueOpen = true;
+        browserQueueError = '';
+        renderBrowserQueue();
+        void refreshBrowserQueue(true);
+      }
+    });
+    document.addEventListener('pointerdown', event => {
+      if (!browserQueueOpen) return;
+      if (browserQueuePanel?.contains(event.target) || queueList.contains(event.target)) return;
+      closeBrowserQueue();
+    }, true);
+    document.addEventListener('keydown', event => {
+      if (browserQueueOpen && event.key === 'Escape') closeBrowserQueue();
+    }, true);
+    const queueNotice = document.createElement('span');
+    queueNotice.className = 'clf-queue-notice';
+    queueNotice.setAttribute('role', 'status');
+    queueNotice.hidden = true;
+    queueMode.addEventListener('change', () => renderControl());
+    queue.addEventListener('click', async event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if ((!event.isTrusted && !TEST_MODE) || queueSending) return;
+      const where = composerChat();
+      const draft = queuedComposerDraft();
+      const text = draft.text;
+      const delivery = queueMode.value;
+      if (draft.unsupported) {
+        queueNotice.hidden = false;
+        queueNotice.textContent = 'Cannot read the selected ChatGPT quotation. It was not queued; copy the quote into your message first.';
+        return;
+      }
+      if (where.state !== 'chat' || !draft.authored || CLF_DOM.hasComposerAttachments() ||
+          !status.connected || !status.paired || text.length > 16000 ||
+          (delivery === 'after-goal' && !(goalConfig?.enabled && goalConfig?.mode === 'goal'))) return;
+      const owner = where.id, ownerEpoch = epoch;
+      const current = () => alive && epoch === ownerEpoch && composerChat().id === owner;
+      const lease = CLF_DOM.captureComposerDraft(draft.authored, current);
+      const same = queueRequest?.conversationId === owner && queueRequest.text === text && queueRequest.delivery === delivery;
+      const request = same ? queueRequest : {
+        id: crypto.randomUUID(), dueAt: Date.now(), conversationId: owner, text, delivery
+      };
+      queueRequest = request;
+      queueSending = true;
+      queueNotice.hidden = false;
+      queueNotice.textContent = 'Queuing…';
+      renderControl();
+      try {
+        const result = await ask({ type: 'queue_input', ...request }, current);
+        if (result?.ok && result?.data?.ok === true) {
+          queueRequest = null;
+          if (draft.quote && current()) { askChatGptQuote = null; unreadableAskQuoteChat = ''; }
+          if (current() && !result.stale && !CLF_DOM.hasComposerAttachments() && lease.withdraw()) {
+            // The native Ask ChatGPT quote chip remains provider-owned. Never
+            // click its dismiss control or imply the entire draft was cleared.
+            queueNotice.textContent = draft.quote
+              ? 'Queued with quotation as text. Dismiss the quote in ChatGPT before writing another message.' : 'Queued';
+          } else {
+            queueNotice.textContent = 'Queued — draft was preserved; clear it manually';
+          }
+          browserQueueFetchedAt = 0;
+          void refreshBrowserQueue(true);
+        } else {
+          // Leave the authored draft and the stable id intact, including after a timeout.
+          queueNotice.textContent = result?.data?.message || result?.data?.error || result?.error || 'Queue unavailable';
+        }
+      } catch {
+        // No accepted receipt: retain both the typed draft and its stable retry id.
+        queueNotice.textContent = 'Queue unavailable — retry';
+      } finally {
+        queueSending = false;
+        lease.dispose();
+        renderControl();
+      }
+    });
+
     // Every handler stops the event: the composer's own container turns a stray click into
     // "focus the textarea", and inside a form an unstopped click would try to submit.
     button.addEventListener('click', (event) => {
@@ -8496,8 +9154,8 @@
     );
     blocked.hidden = true;
 
-    root.append(blocked, pill, button);
-    return { root, blocked, pill, text, button, cancel, meter, meterFill };
+    root.append(blocked, pill, queueNotice, plugins, queueMode, queue, queueList, button);
+    return { root, blocked, pill, text, button, plugins, cancel, meter, meterFill, queue, queueMode, queueNotice, queueList };
   }
 
   function currentState() {
@@ -8552,6 +9210,8 @@
       else spot.host.append(control.root);
     }
     renderControl();
+    renderManualPlugins();
+    resetManualPluginsDraftIfEmpty();
   }
 
   /**
@@ -9368,7 +10028,22 @@
 
   function renderControl() {
     if (!control || !control.root.isConnected) return;
+    void refreshBrowserQueue();
+    renderBrowserQueue();
     const state = currentState();
+    const queueDraft = queuedComposerDraft();
+    const queueText = queueDraft.text;
+    const canQueue = composerChat().state === 'chat' && !agent && bootstrap !== 'worker' &&
+      status.connected && status.paired && !queueSending && !!queueDraft.authored &&
+      queueText.length <= 16000 && !CLF_DOM.hasComposerAttachments() &&
+      (control.queueMode.value !== 'after-goal' || (goalConfig?.enabled && goalConfig?.mode === 'goal'));
+    if (control.queue.disabled !== !canQueue) control.queue.disabled = !canQueue;
+    if (control.queueMode.disabled !== queueSending) control.queueMode.disabled = queueSending;
+    setAttr(control.queue, 'data-clf-tip', queueDraft.unsupported
+      ? 'ChatGPT quotation cannot be read: queue will refuse until you copy it into the message'
+      : control.queueMode.value === 'after-goal'
+      ? 'Queue until the current Goal has been confirmed complete, not merely one answer'
+      : 'Queue after the current answer without interrupting it');
     const busy = state.mode === 'busy' || state.mode === 'waiting';
     setHidden(control.root, state.mode === 'hidden');
     setData(control.root, 'clfMode', state.mode);
@@ -11016,16 +11691,28 @@
     const found = new Map();
     for (let index = 0; index < turns.length; index++) {
       const turn = turns[index];
-      for (const message of turn.messages || []) {
+      const messages = turn.messages || [];
+      for (const [at, message] of messages.entries()) {
         if (message.role !== 'user' || message.stable !== true) continue;
         const match = markedAs(message.rawText);
         if (!match) continue;
         const key = `${match[1]}:${match[2]}`;
+        let answer = answerTurnFor(turns, index);
+        // A shell exchange can hold several native questions after a steered
+        // Send. Its old consolidated final cannot answer a later marker, nor
+        // can its current final answer an earlier marker before another user.
+        if (match[1] === 'HANDOFF') {
+          const following = messages.slice(at + 1);
+          if (following.some(next => next.role === 'user') ||
+              (answer === turn && turn.endMessageId && !following.some(next =>
+                next.role === 'assistant' &&
+                (next.rawMessageId === turn.endMessageId || next.messageId === turn.endMessageId)))) answer = null;
+        }
         const marked = {
           kind: match[1],
           token: match[2],
           turn,
-          answer: answerTurnFor(turns, index),
+          answer,
           messageId: message.rawMessageId || message.messageId
         };
         found.set(key, found.has(key) ? null : marked);
@@ -12582,8 +13269,8 @@
         ...(typeof detail === 'string' && detail ? { detail } : {})
       });
     };
-    // Where this page is, so a command that runs out of time can say where it stopped. Never
-    // awaited: a report must not slow or block the bootstrap, and older apps ignore it.
+    // Where this page is, so a command that runs out of time can say where it stopped.
+    // Progress is advisory except for the worker's final pre-Send authorization.
     let modelDiagnostic = null, modelAttempt = 0;
     let lastStepReply = Promise.resolve();
     const step = (name, modelSelection) => { lastStepReply = ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: name,
@@ -12591,7 +13278,8 @@
       // The app moves a worker's deadline when it reports a later stage. Take only a later one, so a
       // delayed older reply can never shorten what a newer one granted.
       if (reply && Number.isFinite(reply.expiresAt) && (commandExpiresAt === null || reply.expiresAt > commandExpiresAt)) commandExpiresAt = reply.expiresAt;
-    }).catch(() => undefined); };
+      return reply;
+    }).catch(() => undefined); return lastStepReply; };
     // What this command is for, as the app states it. A revival names the conversation and
     // will not be typed anywhere else; the two chat-opening commands name none, and their
     // precondition is the opposite one — that this page still has no conversation at all.
@@ -12611,7 +13299,11 @@
         () => alive && !attempt?.cancelled,
         reason => { if (typeof reason === 'string' && reason) projectEntryFailure = reason; }
       ))) {
-        return void (await fail(t(
+        const draftBlocked = /^(?:source-ready-timeout|transition-timeout):last=(?:source|composer)-not-ready:draft=(?:other|(?:brief|context|handoff)-foreign)(?=:|$)/.test(projectEntryFailure);
+        return void (await fail(draftBlocked ? t(
+          'content_delivery_existing_draft',
+          'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.'
+        ) : t(
           'content_bootstrap_project_open_failed',
           'ChatGPT could not open the source Project through its native link; nothing was sent'
         ), 'project-entry:' + projectEntryFailure));
@@ -12957,8 +13649,12 @@
     rememberUserSend();
     // The bootstrap's own receipt, which allows for the composer's Markdown escaping — see
     // matchesSubmittedBootstrap. Every other caller keeps the exact comparison.
-    const authorizeBootstrapSend = () => {
-      if (attempt && boot.type === 'worker') attempt.phase = 'dispatching';
+    const authorizeBootstrapSend = async current => {
+      if (boot.type === 'worker') {
+        const authorized = await step('sending');
+        if (authorized?.ok !== true || !current()) return false;
+        if (attempt) attempt.phase = 'dispatching';
+      }
       return true;
     };
     // Why Send ended without acceptance (#882): one short code from CLF_DOM.send, so a failed worker
@@ -12985,7 +13681,7 @@
       acceptedBootstrap ||= { conversationId: route, epoch, messageId: message.id };
       return true;
     };
-    step('sending');
+    if (boot.type !== 'worker') step('sending');
     if (!(await sendSubmittedText(bootstrapReadyToSend, false, authorizeBootstrapSend,
                                   boot.type === 'resume' ? acceptResumeReceipt : null,
                                   matchesSubmittedBootstrap, boot.type === 'resume' ? 30_000 : null,
@@ -13398,6 +14094,18 @@
     const storageChanged = (changes, areaName) => {
       if (!alive) return;
       if (areaName !== 'local' || !changes) return;
+      const manualKey = MANUAL_PLUGINS_KEY + manualPluginsChat;
+      if (manualPluginsChat && changes[manualKey]) {
+        const enabled = changes[manualKey].newValue === true;
+        const changed = manualPluginsEnabled !== enabled || !manualPluginsReady;
+        manualPluginsLoad = null;
+        manualPluginsReady = true;
+        if (changed) {
+          manualPluginsEnabled = enabled;
+          resetManualPluginsDraft();
+          renderManualPlugins();
+        }
+      }
       let changed = false;
       if (changes[RENDER_STREAM_KEY]) {
         const value = changes[RENDER_STREAM_KEY].newValue;
@@ -13704,15 +14412,34 @@
   }
   function publishDesktopDecision(decision) {
     if (desktopDecision !== decision || decision.accepted || decision.publishing || !decision.response || (!decision.conversationId && !decision.temporary) || !alive || epoch !== decision.epoch || CLF_DOM.conversationId() !== decision.conversationId) return;
+    const forConversation = decision.conversationId;
+    const forEpoch = decision.epoch;
+    const response = decision.response;
+    const current = () => desktopDecision === decision && !decision.accepted && alive &&
+      epoch === forEpoch && decision.epoch === forEpoch && decision.conversationId === forConversation &&
+      CLF_DOM.conversationId() === forConversation && decision.response === response && !stopRequestedAt &&
+      (!decision.temporary || temporaryPlannerPage());
     decision.publishing = true;
-    void ask({ type: 'desktop_input', id: decision.id, owner: decision.owner, lifetime: decision.temporary ? 'temporary-planner' : undefined, response: decision.response }).then((reply) => {
-      if (reply?.data?.ok === true && desktopDecision === decision && alive && epoch === decision.epoch && CLF_DOM.conversationId() === decision.conversationId) {
-        // Keep the exact receipt if immediate closure was vetoed; maintenance may retire it.
-        // Its owner/text proves later safe closure without publishing the answer twice.
-        if (decision.temporary) decision.accepted = true;
-        else desktopDecision = null;
+    // The final has already been proved. Retry its exact idempotent receipt, never the native
+    // prompt: a missed transport reply must not strand decision.response until the Goal timeout.
+    // Reuse the bounded Send ACK schedule; a settled refusal or retired visit grants no retry.
+    void (async () => {
+      for (let attempt = 0; attempt <= ACK_RETRY_DELAYS_MS.length; attempt++) {
+        if (attempt > 0) await sleep(ACK_RETRY_DELAYS_MS[attempt - 1]);
+        if (!current()) return;
+        const reply = await ask({ type: 'desktop_input', id: decision.id, owner: decision.owner,
+          lifetime: decision.temporary ? 'temporary-planner' : undefined, response }, current);
+        if (!current()) return;
+        if (reply?.data?.ok === true) {
+          // Keep the exact receipt if immediate closure was vetoed; maintenance may retire it.
+          if (decision.temporary) decision.accepted = true;
+          else desktopDecision = null;
+          return;
+        }
+        if (reply && (reply.error === 'stale_document' ||
+            (reply.status !== 0 && !(reply.status >= 500 && reply.status < 600)))) return;
       }
-    }).finally(() => { decision.publishing = false; });
+    })().finally(() => { decision.publishing = false; });
   }
   function completeDesktopDecision() {
     const decision = desktopDecision;
@@ -13898,7 +14625,9 @@
     // repair can say why instead of only "the page changed" (#1086).
     const changed = !expected ? null : expected.turnId !== turnId ? 'turn' : expected.questionId !== questionId ? 'question'
       : expected.revision !== turnProgressRevision ? 'progress' : null;
-    return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'], [pendingTools !== 0, 'tool-running'],
+    const toolHold = message.recoveryToolHold === true || pendingOwnTools > 0 ||
+      (typeof message.recoveryToolHold !== 'boolean' && pendingTools !== 0);
+    return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'], [toolHold, 'tool-running'],
       [desktopInputBusy, 'sending'], [nativeBusy, 'page-busy'], [job?.busy, 'compaction'], [draft(), 'draft'],
       [changed, 'changed']],
     { revision: turnProgressRevision, turnId, questionId,
@@ -14224,6 +14953,13 @@
     let sent = false;
     let draft = null;
     let withdrawableRecoveryDraft = false;
+    let rotationDraftText = null;
+    // A failed fresh-turn Send can remount the editor without delivering a receipt.
+    // Withdraw only this operation's untouched, exact text in the same document/chat.
+    // Withdrawing residue is not proof of delivery failure and never authorizes a replay.
+    const withdrawRotationDraft = () => rotationDraftText !== null && draft && target &&
+      alive && epoch === forEpoch && CLF_DOM.conversationId() === target &&
+      CLF_DOM.composerLines() === rotationDraftText && !CLF_DOM.hasComposerAttachments() && draft.withdraw();
     let claimedSilence = null;
     // The first reason this attempt ended before Send, reported with its release (#820).
     let withdrawReason = null;
@@ -14269,7 +15005,7 @@
         const reason = moved ? (moved === 'source-question-missing' ? 'question-gone'
           : ['new-user-message', 'turn-changed'].includes(moved) || moved.startsWith('turn-progressed') ? 'chat-moved-on' : 'page-moved')
           : stillAnswering ? (CLF_DOM.generating() ? 'still-answering' : 'turn-held')
-          : pendingTools > 0 && !message.directTurn ? 'tool-running' : !CLF_DOM.composer() ? 'no-composer' : 'composer-hidden';
+          : pendingTools > 0 && !message.directTurn ? 'tool-running' : !CLF_DOM.hasMountedComposer() ? 'no-composer' : 'composer-hidden';
         return held(reason);
       }
       const reply = await ask({ type: 'desktop_input', id: message.id, conversationId: target, requiresAuthorization: true,
@@ -14419,6 +15155,8 @@
         ));
       const sendingTarget = submittedSendLifetime(target, forEpoch);
       draft = CLF_DOM.captureComposerDraft(input.text, () => sendAttempted ? sendingTarget() : onTarget());
+      if (input.purpose === 'rotation' && !input.images?.length && !input.attachments?.length)
+        rotationDraftText = CLF_DOM.composerLines();
       // #744: a recovery's own text survives a composer remount before Send is authorized. The
       // lease may follow it once; after authorization a lost editor stays a failure.
       let authorizing = false;
@@ -14518,14 +15256,14 @@
       }, matchesSubmittedBootstrap, DESKTOP_RECEIPT_MS, noteWithdraw,
       // A person's message asking for a picture goes out without the mention (the app decides:
       // ChatGPT switches its own image tool off for a message that mentions an app).
-      input.purpose === 'decision' || (input.coreMention === false && !input.recovery && !agent) ? null
-        : input.recovery || agent ? currentCoreMention()
-          // Plugins replaces Core only on ordinary prompts, and only this computer's own Plugins app;
-          // when that app is not found the message keeps Core rather than going out with no app.
-          // `automation` is 'off' on every ordinary message; only Goal and Loop sends are automated.
-          : mentionPlugins && !input.finishOwner && input.automation !== 'goal' && input.automation !== 'loop' && input.purpose !== 'rotation'
-            ? currentPluginsMention() ?? (mentionCore ? currentCoreMention() : null)
-            : mentionCore ? currentCoreMention() : null,
+      input.purpose === 'decision' ? null
+        : input.recovery || agent || input.finishOwner || input.automation === 'goal' || input.automation === 'loop' || input.purpose === 'rotation'
+          ? currentCoreMention()
+          // An explicit picture request may suppress an app mention, but cannot
+          // silently disable Core on a service-owned Goal/Loop/finish/recovery.
+          : input.coreMention === false ? null
+          : mentionPlugins ? currentPluginsMention() ?? (mentionCore ? currentCoreMention() : null)
+          : mentionCore ? currentCoreMention() : null,
       since => sentRequestSince(since, forEpoch), intoTurn);
       // #744: one retry when the editor was replaced before anything asked to send it.
       if (!(await nativeSend()) &&
@@ -14550,7 +15288,7 @@
           // exact copy of it is taken out of the composer.
           if ((input.purpose === 'rotation' || input.recovery) && onTarget() &&
               sendText(CLF_DOM.composerText()) === submittedText) {
-            try { await draft.clear(); } catch { /* An unclearable draft stays where it is. */ }
+            try { if (!await draft.clear()) withdrawRotationDraft(); } catch { /* An unclearable draft stays where it is. */ }
           }
           return fail('Native Send receipt was not confirmed.');
         }
@@ -14568,7 +15306,7 @@
         if (authorizing && answer?.data?.ok !== false && !sendAttempted && !receipt && !input.recovery && !claimedSilence &&
             onTarget()) {
           let withdrawn = false;
-          try { withdrawn = draft.withdraw(); } catch { /* Text not proven ours stays where it is. */ }
+          try { withdrawn = rotationDraftText !== null ? withdrawRotationDraft() : draft.withdraw(); } catch { /* Text not proven ours stays where it is. */ }
           if (withdrawn) return fail('Native Send was withdrawn before its click.');
         }
         return false;
@@ -14644,7 +15382,10 @@
       if (draft) {
         try {
           const cleared = !sendAttempted ? await draft.clear() : false;
-          if (!sendAttempted && !cleared && withdrawableRecoveryDraft) draft.withdraw();
+          if (!sendAttempted && !cleared) {
+            if (rotationDraftText !== null) withdrawRotationDraft();
+            else if (withdrawableRecoveryDraft) draft.withdraw();
+          }
         }
         catch { /* Unprovable cleanup preserves the draft; never keep the input slot busy. */ }
         finally { draft.dispose(); }
@@ -14851,12 +15592,14 @@
     const ownsRequest = () => epoch === requestEpoch && location.href === requestHref && ownsPluginRefreshPage(request.id);
     let schemaDiagnostic = null;
     const onDiagnostic = diagnostic => { schemaDiagnostic = diagnostic; };
-    const fail = error => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error,
+    const fail = (error, observed = null) => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error,
+      ...(observed ? { appId: observed.appId, tools: observed.tools } : {}),
       ...(schemaDiagnostic ? { diagnostic: schemaDiagnostic } : {}) }, ownsRequest) : null;
     const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
     const schemaKey = tools => Array.isArray(tools) ? canonical(tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })).sort((a, b) => a.name.localeCompare(b.name))) : null;
     try {
       const current = () => ownsRequest() && CLF_DOM.pluginManagementIdle();
+      const manualRecreation = request.observeOnly === true && request.manualRecreation === true && !!request.appId;
       const listUrl = new URL(location.href);
       const pathList = listUrl.pathname === '/settings/plugins-settings' && !listUrl.hash;
       if (pathList || (listUrl.pathname === '/' && listUrl.hash === '#settings/Plugins')) {
@@ -14870,8 +15613,10 @@
           location.assign(url.href); return true;
         }
         let linkHref = null, unavailableInstalled = false;
+        const installedButtons = () => CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true,
+          ...(manualRecreation ? [true] : []));
         const buttons = await waitPageView(() => {
-          const found = CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true);
+          const found = installedButtons();
           // Native discovery distinguishes no observed row from an installed target that
           // cannot be used. Let hydration resolve it within the existing wait, then report
           // the known failure rather than leaving the request silently pending forever.
@@ -14893,11 +15638,11 @@
           // The native installed link already names an exact management route. Recheck
           // the same visible owner across the await and carry custody into navigation;
           // reading the destination's schema is a later step, not a prerequisite here.
-          const found = CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true);
+          const found = installedButtons();
           if (!current() || !button.isConnected || found?.length !== 1 || found[0] !== button || button.href !== linkHref) return false;
           const url = new URL(linkHref, requestHref);
           const route = /^\/settings\/plugins-settings\/plugin_(asdk_app_[a-zA-Z0-9_-]+)$/.exec(url.pathname);
-          if (url.origin !== listUrl.origin || !route || url.hash || (installedAppId && route[1] !== installedAppId)) return false;
+          if (url.origin !== listUrl.origin || !route || url.hash || (installedAppId && route[1] !== installedAppId && !manualRecreation)) return false;
           url.searchParams.set('cos-plugin-refresh', request.id);
           location.assign(url.href); return true;
         }
@@ -14907,7 +15652,7 @@
         // claim Refresh until the management document has its marker again.
         const discovered = await waitPageView(async () => {
           const href = location.href, appId = pluginViewAppId(href);
-          const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, null, request.surface);
+          const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, null, request.surface, onDiagnostic);
           return appId && next?.appId === appId ? href : null;
         }, () => alive && epoch === requestEpoch && !generating && !CLF_DOM.generating() &&
           new URL(location.href).origin === 'https://chatgpt.com' && CLF_DOM.pluginManagementIdle(), 8000);
@@ -14920,8 +15665,10 @@
       // DOM observer and polling, with the same one-minute bound as post-refresh reads.
       // Slow native settings hydration can exceed 12 seconds; no click is claimed yet.
       const settle = settledPluginView();
+      const recreationRoute = manualRecreation && /^\/settings\/plugins-settings\/plugin_asdk_app_[a-zA-Z0-9_-]+$/.test(location.pathname) &&
+        pluginViewAppId(location.href) !== request.appId;
       const view = await waitPageView(async () => {
-        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, request.appId, request.surface, onDiagnostic);
+        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, recreationRoute ? null : request.appId, request.surface, onDiagnostic);
         const appId = pluginViewAppId(location.href);
         return settle(appId && next?.appId === appId && Array.isArray(next.tools) && (next.tools.length > 0 || next.settled === true) ? next : null);
       }, current, 60000, 250);
@@ -14945,7 +15692,7 @@
         return false;
       }
       if (!current()) return false;
-      if (request.appId && view.appId !== request.appId) {
+      if (request.appId && view.appId !== request.appId && !recreationRoute) {
         await fail(t(
           'content_connector_settings_unverified',
           'Exact plugin settings could not be verified'
@@ -14959,7 +15706,7 @@
         return (await ask({ type: 'plugin_refresh', action: 'current', id: request.id, appId, connectorName: request.connectorName, tools: view.tools, tunnelId }, stillCurrent))?.data?.ok === true && stillCurrent();
       }
       if (request.observeOnly) {
-        await fail(t('content_connector_settings_unverified', 'Exact plugin settings could not be verified'));
+        await fail(t('content_connector_settings_unverified', 'Exact plugin settings could not be verified'), view);
         return false;
       }
       if (!view.refresh || view.refresh.disabled) {
@@ -14970,28 +15717,42 @@
         return (await ask({ type: 'plugin_refresh', action: 'manual', id: request.id, appId, connectorName: request.connectorName, tools: view.tools, tunnelId, error }, stillCurrent))?.data?.ok === true && stillCurrent();
       }
       const claimed = await ask({ type: 'plugin_refresh', action: 'claim', id: request.id, appId, connectorName: request.connectorName, tools: view.tools, tunnelId }, stillCurrent);
-      if (!claimed?.data?.ok || !stillCurrent() || view.refresh.isConnected === false || view.refresh.disabled) {
+      if (!claimed?.data?.ok || !stillCurrent()) {
         await fail(t(
           'content_connector_refresh_claim_unconfirmed',
           'Plugin refresh claim or page ownership was not confirmed'
         ));
         return false;
       }
-      view.refresh.click(); // the durable main-process attempt owns this one click
+      // The durable claim crossed an async boundary. The original element can
+      // still be connected but have a different native role after a React commit.
+      const fresh = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface, onDiagnostic);
+      if (!stillCurrent()) return false;
+      const freshKey = fresh?.appId === appId && fresh.tunnelId === view.tunnelId ? schemaKey(fresh.tools) : null;
+      if (freshKey === expected) {
+        return (await ask({ type: 'plugin_refresh', action: 'complete', id: request.id, appId, tools: fresh.tools, versionId: fresh.versionId }, stillCurrent))?.data?.ok === true;
+      }
+      if (freshKey !== before || !fresh?.refresh || fresh.refresh.isConnected === false || fresh.refresh.disabled) {
+        await fail(t('content_connector_refresh_claim_unconfirmed', 'Plugin refresh claim or page ownership was not confirmed'), freshKey ? fresh : null);
+        return false;
+      }
+      fresh.refresh.click(); // the durable main-process attempt owns this one click
       // The page does not show the tool list, so the new tools arriving changes no element: a
       // wait that looked only on page changes saw them when the Refresh button turned active
       // again, about 10 s later, and gave up at 12 s. Measured on Windows 2026-10-13, it recorded
       // a refresh that had worked as failed in 2 of 3 runs. Look every half second, for up to a
       // minute (the worker leaves a busy tab open); the one click stays one click.
+      let lastObserved = null;
       const after = await waitPageView(async () => {
         const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface, onDiagnostic);
-        return next && before !== expected && schemaKey(next.tools) === expected ? next : null;
+        lastObserved = next?.appId === appId && Array.isArray(next.tools) ? next : null;
+        return lastObserved && before !== expected && schemaKey(lastObserved.tools) === expected ? lastObserved : null;
       }, stillCurrent, 60000, 500);
       if (!after) {
         await fail(t(
           'content_connector_refresh_schema_unchanged',
           'Refresh was requested, but a changed matching schema was not observed'
-        ));
+        ), lastObserved);
         return false;
       }
       return (await ask({ type: 'plugin_refresh', action: 'complete', id: request.id, appId, tools: after.tools, versionId: after.versionId }, stillCurrent))?.data?.ok === true;
@@ -15059,7 +15820,7 @@
     if (!alive) return 'page_changed';
     if (desktopInputBusy || pendingTools > 0) return 'input_busy';
     if (generating || CLF_DOM.generating()) return 'generating';
-    if (!CLF_DOM.composer()) return 'composer_missing';
+    if (!CLF_DOM.composer()) return CLF_DOM.hasMountedComposer() ? 'composer_hidden' : 'composer_missing';
     if (!CLF_DOM.composerVisible()) return 'composer_hidden';
     if (CLF_DOM.hasComposerAttachments()) return 'attachments';
     if (CLF_DOM.composerText().trim()) return 'draft';
@@ -15379,6 +16140,37 @@
         void runCommand(wanted, false, (claimed) => {
           sendResponse({ ok: true, claimed: claimed === true });
         }, { deferredRecovery: message.deferredRecovery === true });
+        return true;
+      }
+      if (message.type === 'clf-chat-resync') {
+        const id = message.conversationId;
+        const before = epoch;
+        const current = () => recorderHandle.healthy() && epoch === before && conversationId === id && CLF_DOM.conversationId() === id;
+        if (typeof id !== 'string' || !id || !current() || temporaryPlannerPage() ||
+            new URL(location.href).searchParams.get('temporary-chat') === 'true') { sendResponse({ ok: false, reason: 'wrong-document' }); return false; }
+        void (async () => {
+          // An exact document's fresh activity poll is the existing authority to
+          // reattach an already-recorded conversation. Do not fabricate a final.
+          const reply = await ask({ type: 'activity', conversationId: id, since });
+          if (!current()) return sendResponse({ ok: false, reason: 'wrong-document' });
+          if (reply?.ok !== true) return sendResponse({ ok: false, reason: 'bridge-unavailable' });
+          if (!reply.data?.sessionId) return sendResponse({ ok: false, reason: 'no-session' });
+          observe();
+          const refreshed = await refreshFiber();
+          if (!current()) return sendResponse({ ok: false, reason: 'wrong-document' });
+          if (refreshed !== true) return sendResponse({ ok: false, reason: 'fiber-unavailable' });
+          observe();
+          // A single flush transfers at most 200 observations. Drain successive
+          // batches without unbounded retries or leaving the exact document.
+          const deadline = Date.now() + 6000;
+          for (let batch = 0; batch < 32 && queue.length && current() && Date.now() < deadline; batch++) {
+            if (!await flush()) return sendResponse({ ok: false, reason: 'journal-pending' });
+          }
+          if (!current()) return sendResponse({ ok: false, reason: 'wrong-document' });
+          if (queue.length !== 0) return sendResponse({ ok: false, reason: 'journal-pending' });
+          expediteActivityPull();
+          sendResponse({ ok: true, conversationId: id });
+        })().catch(() => sendResponse({ ok: false, reason: 'recorder-error' }));
         return true;
       }
       if (message.type === 'clf-activity-wake') {

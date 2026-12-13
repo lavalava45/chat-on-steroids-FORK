@@ -3618,11 +3618,11 @@ export type LateStart = { outcome: 'adopted'; runId: string } | { outcome: 'stra
  * prime is told to expect its result. Otherwise its chat is fenced like a retired worker, so
  * its next tool call tells it to stop, and the prime is told why.
  */
-export function adoptLateWorker(id: string, conversationId: string, runId: string): LateStart {
+export function adoptLateWorker(id: string, conversationId: string, runId: string, cancelled = false): LateStart {
   const family = allFamilies().find((owner) => answersTo(owner, runId)) ?? null;
   const agent = family?.agents.get(id) ?? null;
   // A retried ACK whose first answer was lost: that first one already adopted it.
-  if (family && 'runId' in family && agent?.info.role === 'worker' && agent.info.conversationId === conversationId &&
+  if (!cancelled && family && 'runId' in family && agent?.info.role === 'worker' && agent.info.conversationId === conversationId &&
       !isOver(agent.info.state)) return { outcome: 'adopted', runId: family.runId };
   const timedOut = agent ? startTimeouts.get(agent) : undefined;
   const max = getConfig().multiAgent.maxWorkers;
@@ -3630,7 +3630,7 @@ export function adoptLateWorker(id: string, conversationId: string, runId: strin
     entry.info.role === 'worker' && occupiesSlot(entry.info.state) && !unpublishedAgents.has(entry)).length : 0;
   const taken = boundAgent(conversationId) !== null || dormantAgentForConversation(conversationId) !== null ||
     retiredWorkers.has(conversationId);
-  const why = !family ? 'its run has ended'
+  const why = cancelled ? 'its launch was cancelled' : !family ? 'its run has ended'
     : !agent || agent.info.role !== 'worker' || !timedOut || agent.info.state !== 'failed' || agent.info.conversationId !== null
       ? 'that worker has since been replaced or ended'
       : Date.now() - timedOut.failedAt > LATE_START_WINDOW_MS ? 'it started more than fifteen minutes after it was reported as not started'

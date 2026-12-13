@@ -32,7 +32,7 @@ import { turnTrace } from '../shared/turn-trace.js';
 import { checkAutomaticSend, SEND_CHECK_RETRY_MS } from './send-check.js';
 import { publishBrowserDecision, authorizeBrowserInput, sessionInputPolicy, collectRecordedBrowserDecision, fileRotationInput, fileRotationContinueAfterStop, rotationDelivery, withdrawUnsentRotation, type InputActivity } from './session/input.js';
 import { afterCallsAnswered, callHoldOpen, holdCalls } from './rotation-hold.js';
-import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pendingPluginRefreshes, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh } from './plugin-refresh.js';
+import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pendingPluginRefreshes, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh, PLUGIN_REFRESH_MAX_BODY_BYTES } from './plugin-refresh.js';
 import { attachBrowserWake, wakeActivityWork, wakeBrowserWork } from './browser-wake.js';
 import { noteRouteExistingChatSend, tunnelRouteSettling } from './tunnel/route-settle.js';
 import { noteChatgptProjects } from './chatgpt-project-catalog.js';
@@ -45,7 +45,8 @@ import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from '
 import { acceptWebChatTitle, authorizeWebChatRename, offerWebChatTitleCheck } from './web-chat-title.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage } from './session/usage.js';
-import { inBrowserDelivery, deliveryProof, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
+import { inBrowserDelivery, deliveryProof, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, enqueueInput, editQueuedInput, cancelInput, reorderQueuedInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
+import { queuedFollowup } from '../shared/input.js';
 /**
  * The local bridge between the Chrome extension and this app.
  *
@@ -55,9 +56,8 @@ import { inBrowserDelivery, deliveryProof, automaticSendKind, heldBySendCheck, h
  *
  * What keeps it safe:
  *   · 127.0.0.1 only, never 0.0.0.0
- *   · the only unauthenticated routes are /hello (a fixed identifying string) and
- *     /pair, which issues the token to a caller on 127.0.0.1 — see the route for what
- *     that deliberately does and does not buy
+ *   · the only unauthenticated routes are /hello (identification) and /pair
+ *     (a credential issued only after explicit app-side approval)
  *   · every other route needs the bearer token issued by /pair, compared in
  *     constant time, and stored encrypted rather than in config.json
  *   · the Origin must be a chrome-extension:// (or Firefox's moz-extension://) origin, so a web page cannot drive it
@@ -132,11 +132,11 @@ import {
   closeConversation,
   liveConversations,
   noteChatOrigin,
+  notifyChanged,
   onNonExtensionSessionChange,
   recordAgentMessage,
   recordChatObservations,
   recordRequestEvidence,
-  notifyChanged,
   recordAppNote,
   recordProgress,
   ResumeDestinationPendingError,
@@ -146,7 +146,7 @@ import {
   type ChatObservation,
   type PageCallEvidence
 } from './session/recorder.js';
-import { noteRequestTraces, type RequestTrace } from './session/request-trace.js';
+import { noteRequestTraces, stopTurnTraceSelector, traceStopRequest, type RequestTrace } from './session/request-trace.js';
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
 import { approvalAnswerFor, approvalCardWaiting, noteApprovalCard, parseApprovalCard, parseApprovalResult, resetApprovalWaits, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT } from '../shared/approval-wait.js';
@@ -156,6 +156,8 @@ import {
   conversationWasSuperseded,
   findSessionByConversation,
   getSession,
+  withSessionMutationFence,
+  markHostStopRequestedTurn,
   readSessionPlan,
   readSessionUserRequests,
   indexedSessions,
@@ -176,7 +178,7 @@ import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToo
 import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT, MAX_COMPACT_FOCUS_CHARS } from '../shared/handoff.js';
-import { briefShortfall, resumeBootstrapText } from './session/handoff.js';
+import { HandoffBudgetError, briefShortfall, resumeBootstrapText } from './session/handoff.js';
 import { ownCoreHint,
   PRIME_ID,
   agentConversation,
@@ -226,6 +228,7 @@ import { ownCoreHint,
   noteAgentContextTokens,
   reactivateSilentCeilingRunForTerminal,
   persistCriticalSwarmNow,
+  persistAgentAuthorityNow,
   stageWorkerConversationFinish,
   workerConversationGone,
   workerRevivalDeliveredSince,
@@ -247,7 +250,7 @@ import {
   commitContinuationResult,
   CONTINUATION_TTL_MS,
   continuationByToken,
-  continuationForSession,
+  continuationForSession, continuationStatusForSession,
   pendingContinuations,
   supersededSourceConversations,
   dispatchContinuationDestinationSendNow,
@@ -263,13 +266,15 @@ import {
   repairPrimeFromResumeShadow,
   resetContinuationsForTests,
   sendUnattempted,
-  type ContinuationSendState
+  type RecordedBriefProof,
+  type ContinuationSendState,
+  type ContinuationAbortSource
 } from './session/continuation.js';
 import type { ContinuationView } from './session/continuation.js';
 import { noteResumeOpening } from './session/resume-gate.js';
 import { readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
 import { APP_VERSION, BRIDGE_PROTOCOL } from './version.js';
-import { conversationHasMcpCallSince, readHandoff, readHandoffResponse } from './session/store.js';
+import { conversationHasMcpCallSince, readHandoff, readHandoffResponse, recordedHandoffSourceMessageId } from './session/store.js';
 import { sessionWorkingAt } from '../shared/session-activity.js';
 import { requestCorrelation } from './session/correlation.js';
 import { completeImageExport, IMAGE_EXPORT_BODY_BYTES, pendingImageExports } from './image-export.js';
@@ -381,6 +386,26 @@ const COMMANDS_STATE = 'bridge-commands';
 const BROWSER_DISCONNECTED = '!browser-disconnected';
 let browserCredentialEpoch = 0;
 let browserCredentialQueue: Promise<void> = Promise.resolve();
+type BrowserPairingApprover = (origin: string | null, reconnect: boolean) => Promise<boolean>;
+let browserPairingApprover: BrowserPairingApprover | null = null;
+let pendingBrowserPairing: Promise<boolean> | null = null;
+
+/** Supplied only by the trusted main-process UI; never by a bridge request or extension header. */
+export function setBrowserPairingApprover(approver: BrowserPairingApprover | null): void {
+  browserPairingApprover = approver;
+}
+
+async function approveBrowserPairing(origin: string | null, reconnect: boolean, epoch: number): Promise<boolean> {
+  if (!browserPairingApprover) return false;
+  // No second caller, even one claiming the same Origin, may piggyback on
+  // another request's consent. Extensions serialize their own pairing calls.
+  if (pendingBrowserPairing) return false;
+  const approved = Promise.resolve().then(() => browserPairingApprover?.(origin, reconnect) ?? false)
+    .then(result => result === true, () => false);
+  pendingBrowserPairing = approved;
+  try { return await approved && epoch === browserCredentialEpoch; }
+  finally { if (pendingBrowserPairing === approved) pendingBrowserPairing = null; }
+}
 function withBrowserCredentials<T>(operation: () => Promise<T>): Promise<T> {
   const work = browserCredentialQueue.then(operation, operation);
   browserCredentialQueue = work.then(() => undefined, () => undefined);
@@ -612,6 +637,8 @@ interface CommandReceipt {
   committed: boolean;
   error: string | null;
   completedAt: number;
+  /** Durable Stop identity, retained after the browser ACK retires its command. */
+  stopTurn?: { sessionId: string; turnId: string };
 }
 
 interface DurableCommandRecord {
@@ -1392,6 +1419,15 @@ export function browserPresent(): boolean {
 /** Recent HTTP presence cannot prove that an explicit desktop send can wake Chrome now. */
 export function browserWakeConnected(): boolean { return browserWake?.connected() === true; }
 
+/** Explicit refresh: only the selected paired browser, never a synthetic turn end. */
+export async function resyncBrowserChats() {
+  const host = getConfig().ui.chatBrowser === 'cos' ? 'cos' : 'browser';
+  const result: import('./browser-wake.js').ChatResyncResult = await (browserWake?.resync(host) ?? Promise.resolve({ browsers: 0, responded: 0, tabs: 0, confirmed: 0 }));
+  logInfo(`bridge: manual chat resync confirmed ${result.confirmed}/${result.tabs} tabs, ${result.responded}/${result.browsers} browser inventories`);
+  for (const detail of result.details ?? []) logInfo(`bridge: chat resync tab ${detail.tabId} / ${detail.conversationId}: ${detail.reason}`);
+  return result;
+}
+
 const ACTIVITY_WAKE_INTERVAL_MS = 200;
 const ACTIVITY_STREAM_WAKE_CAP = 64;
 const ACTIVITY_DISCRETE_WAKE_CAP = 256;
@@ -1739,14 +1775,11 @@ function noteBrowserSeen(req: http.IncomingMessage): boolean {
 }
 
 /**
- * Forgets the token, so the next browser to ask gets a new one.
- *
- * The only remaining manual step in the extension's lifecycle, and it is a revocation
- * rather than a setup: there is nothing to press to connect.
+ * Revokes every browser credential; reconnecting requires a new app-side approval.
  */
 export async function unpair(): Promise<void> {
   // Clearing the credential is ambiguous: it is also what a fresh install or repaired
-  // secrets store looks like, and those are intentionally allowed to provision silently.
+  // secrets store looks like. Explicit revocation remains durable.
   // This impossible-as-a-token sentinel preserves the user's explicit intent across both
   // the extension's next poll and an app restart.
   ++browserCredentialEpoch;
@@ -1810,8 +1843,9 @@ function originOf(req: http.IncomingMessage): {
 } {
   const origin = req.headers.origin;
   if (typeof origin !== 'string' || origin === '') return { ok: true, origin: null };
+  if (/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return { ok: true, origin };
   // Firefox add-ons have their own extension scheme; a web page can no more forge it than Chrome's.
-  if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) return { ok: true, origin };
+  if (/^moz-extension:\/\/[0-9a-f-]{36}$/i.test(origin)) return { ok: true, origin };
   return { ok: false, origin: null };
 }
 
@@ -2171,6 +2205,12 @@ function parseObservations(input: unknown): ChatObservation[] {
         if (/^(?:wfr_[a-zA-Z0-9_-]{1,96}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(requestId) && /^[A-Za-z0-9_./:>*[\]-]{1,200}$/.test(path)) traces.push({ requestId, path });
       }
       observation.traces = traces;
+      const shell = item['shellRequestTrace'];
+      if (typeof shell === 'string' && /^pageTurn=[a-z0-9_-]{1,80} result=[a-z-]{1,65} live=[a-z-]{1,65} mapping=(?:not-checked|absent|live|cache) selected=(?:-1|\d{1,4}) currentPath=(?:-1|\d{1,4}) pathResult=[a-z-]{1,65} requests=\d{1,4}$/i.test(shell))
+        observation.shellRequestTrace = shell;
+      const scan = item['fiberScan'];
+      if (typeof scan === 'string' && /^(?:route-mismatch|route-changed|helper-unavailable|helper-replied|presentation-only|readable|empty) generating=[01] startedGenerating=[01] turns=(?:none|\d{1,4}) ownedPageTurn=[01] activeLocalTurnId=[a-z0-9_-]{1,80} activeTurnIndex=(?:-1|\d{1,4})$/i.test(scan))
+        observation.fiberScan = scan;
       out.push(observation);
       continue;
     }
@@ -2627,6 +2667,8 @@ export type SessionControlsView = {
   finishGoalDraft?: Pick<import('./goal.js').GoalDraftView, 'stage' | 'model' | 'text' | 'error'> | null;
   blocked: 'worker' | 'blocked' | '';
   job: ResumeJobView | null;
+  /** Read-only explanation for a chat above the automatic threshold without an open ticket. */
+  compactionWait?: 'off' | 'pro' | 'dismissed' | 'stopped' | 'refused' | 'idle';
   /**
    * The session's latest saved summary, offered when a Compact & Resume has waited STUCK_SUMMARY_MS without
    * ChatGPT writing one (2026-11-01): "Continue in a new chat from the last summary" replaces that ticket.
@@ -2731,7 +2773,21 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary, pageless: pagelessChats.has(id) };
+    blocked, job: resumeJobFor(sessionId, session), compactionWait: compactionWaitReason(session), lastSummary, pageless: pagelessChats.has(id) };
+}
+
+function compactionWaitReason(session: SessionSummary): SessionControlsView['compactionWait'] {
+  const id = session.conversationId;
+  const config = getConfig().compaction;
+  if (!id || config.autoTokens <= 0 || session.contextTokens < config.autoTokens || continuationForSession(session.id)) return undefined;
+  if (!config.auto) return 'off';
+  if (!automaticCompactionAllowed(session)) return 'pro';
+  if (session.browserRecoveryDismissedAt !== undefined) return 'dismissed';
+  if (stopRequestedFor(id)) return 'stopped';
+  const working = hasCurrentCompactionWork(id, session.id);
+  if (!autoCompactionReady(session, working)) return 'refused';
+  if (session.endedAt !== null || !working) return 'idle';
+  return undefined;
 }
 
 /**
@@ -2762,7 +2818,7 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
   try {
     // A ticket whose brief was written and whose new chat never reported back is claimed, not waiting for a summary:
     // it ends here so the saved summary can open the chat it was owed (the new chat's send was never replayed).
-    if (opening && !await cancelResumeNow(entry.sessionId)) return skip('its ticket could not be ended');
+    if (opening && !await cancelResumeNow(entry.sessionId, undefined, 'cancelled', undefined, 'saved-summary')) return skip('its ticket could not be ended');
     await resumeFromSavedSummary(entry.sessionId, session.lastHandoffId);
     logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} ${why}; ` +
       `the ${goalSwitchFor(entry.from).mode} chat continues in a new chat from saved summary ${session.lastHandoffId}`);
@@ -2797,9 +2853,9 @@ async function releaseNormalChatFromSilentTicket(entry: { token: string; session
   // The sweep awaited since it read this ticket: cancelResumeNow ends the session's current ticket, so it must still be
   // this one (the person may have cancelled it and started another meanwhile; CodeRabbit on #2336). No await between
   // this check and the first read inside cancelResumeNow.
-  if ((sessionTokens.get(entry.sessionId) ?? continuationForSession(entry.sessionId)?.token) !== entry.token) return refuse('another ticket owns the chat now');
+  if (continuationForSession(entry.sessionId)?.token !== entry.token) return refuse('another ticket owns the chat now');
   // The new chat may have reported its message since the sweep read the ticket: the guard reads that under the lock.
-  if (!await cancelResumeNow(entry.sessionId, ['dispatched-unresolved'], SILENT_TICKET_RELEASED_NOTE)) return refuse('its ticket could not be ended, or its new chat reported meanwhile');
+  if (!await cancelResumeNow(entry.sessionId, ['dispatched-unresolved'], SILENT_TICKET_RELEASED_NOTE, undefined, 'maintenance')) return refuse('its ticket could not be ended, or its new chat reported meanwhile');
   logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} opened its new chat but it never reported back; ` +
     'the chat is released and keeps its saved summary');
   return true;
@@ -2901,6 +2957,22 @@ async function stuckSummaryOffer(sessionId: string, session: SessionSummary): Pr
   const source = saved.provenance?.sourceConversationId;
   return { handoffId: saved.id, createdAt: saved.createdAt, earlierChat: !!source && source !== session.conversationId };
 }
+/** Stop intent remains authoritative even after the native browser ACK retires its command. */
+export function hostStopRequestedFor(sessionId: string, turnId: string): boolean {
+  return commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === turnId) ||
+    commandReceipts.some(r => r.stopTurn?.sessionId === sessionId && r.stopTurn.turnId === turnId);
+}
+/** The Stop owner has a short admission phase before the durable command exists.
+ * A control API On must not re-arm automation while that phase is still turning it Off. */
+const stopAdmissions = new Map<string, number>();
+async function duringStopAdmission<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+  stopAdmissions.set(sessionId, (stopAdmissions.get(sessionId) ?? 0) + 1);
+  try { return await work(); } finally {
+    const remaining = (stopAdmissions.get(sessionId) ?? 1) - 1;
+    if (remaining > 0) stopAdmissions.set(sessionId, remaining);
+    else stopAdmissions.delete(sessionId);
+  }
+}
 /** One absolute budget includes opening an absent tab and native hydration. */
 export const STOP_COMMAND_TIMEOUT_MS = 120_000;
 async function stopUserAnchor(sessionId: string, turnId: string): Promise<string | undefined> {
@@ -2937,6 +3009,11 @@ async function stoppableTurn(sessionId: string): Promise<string | null> {
 export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: string,
   before: Pick<SessionControlsView, 'conversationId' | 'automation'> | null = null,
   from = 'the app'): Promise<{ ended: boolean; resumeGoesOn: boolean }> {
+  return duringStopAdmission(sessionId, () => endOwnWorkAfterStopImpl(sessionId, expectedTurnId, before, from));
+}
+async function endOwnWorkAfterStopImpl(sessionId: string, expectedTurnId: string,
+  before: Pick<SessionControlsView, 'conversationId' | 'automation'> | null,
+  from: string): Promise<{ ended: boolean; resumeGoesOn: boolean }> {
   const id = await controlledConversation(sessionId);
   // Bound to the chat the Stop was pressed for: a Compact & Resume that moved the session to a new chat
   // meanwhile is not that chat's to stop (CodeRabbit on #2066).
@@ -2954,7 +3031,7 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
   await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${from}`);
   if (armed) ended.push('Goal or Loop');
   if (continuationForSession(sessionId)) {
-    if (await cancelResumeNow(sessionId)) ended.push('a pending Compact & Resume');
+    if (await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-stop')) ended.push('a pending Compact & Resume');
     else { resumeGoesOn = true; logInfo(`bridge: Stop in ${id} came too late for its Compact & Resume, which was already moving the chat; it goes on`); }
   }
   // The named turn's silence recovery ends with it, so no new Continue is filed for that turn; another
@@ -2992,6 +3069,10 @@ async function turnNoPageHolds(sessionId: string, conversationId: string, turnId
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   /** `from` names who sent a person's Stop (the app or the control API), for the log (#1882). */
   options: { rotation?: boolean; from?: string; expectedConversationId?: string } = {}): Promise<SessionControlsView> {
+  return duringStopAdmission(sessionId, () => stopSessionTurnImpl(sessionId, expectedTurnId, options));
+}
+async function stopSessionTurnImpl(sessionId: string, expectedTurnId: string,
+  options: { rotation?: boolean; from?: string; expectedConversationId?: string }): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
   const assertCurrent = async () => {
     const latest = await getSession(sessionId);
@@ -3033,7 +3114,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     }
     await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`);
     await assertCurrent();
-    if (continuationForSession(sessionId)) { await cancelResumeNow(sessionId); await assertCurrent(); }
+    if (continuationForSession(sessionId)) { await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-stop'); await assertCurrent(); }
   }
   const userMessageId = await stopUserAnchor(sessionId, expectedTurnId);
   await assertCurrent();
@@ -3055,6 +3136,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     if (!commands.includes(command) || (command.claimedAt === null && !await persistCommandLease(command, null, Date.now())))
       throw new Error('stop_request_not_durable');
     await assertCurrent();
+    if (!await markHostStopRequestedTurn(sessionId, id, expectedTurnId)) throw new Error('stop_turn_changed_before_commit');
     await releaseSessionFinish(sessionId, expectedTurnId, 'stop');
     await assertCurrent();
   } catch (error) { retire(command, 'stop request could not be saved or its turn changed'); throw error; }
@@ -3270,14 +3352,37 @@ function retryWaitingTabReleases(conversationId?: string): void {
 }
 export async function setSessionAutomation(sessionId: string, automation: SessionControlsView['automation'], afterTurn?: boolean,
   /** Who changed it, for the log (#1882). */
-  from?: string): Promise<SessionControlsView> {
+  from?: string,
+  /** External policy writes must still name the exact chat and have live authorization at commit. */
+  admission?: { conversationId: string; allowed: () => boolean }): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
+  if (admission && admission.conversationId !== id) throw new Error('conversation_changed');
   if (automation !== 'off' && goalBlockReason(id)) throw new Error(goalWorkerChat(id) ? 'worker_goal_disabled' : 'chat_blocked');
   const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
   const wasOn = goalSwitchFor(id).enabled;
   // The existing reply setter retires drafts and durably closes the pickup for Off.
   let owns = () => false;
-  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from, check => { owns = check; });
+  const write = (assertAdmission?: (targetConversationId: string) => void) =>
+    setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from, check => { owns = check; },
+      assertAdmission ? { assertAdmission, allModesOff: automation === 'off' } : undefined);
+  const held = admission ? await withSessionMutationFence(sessionId, async summary => {
+    const assertAdmission = (target: string) => {
+      if (!admission.allowed()) throw new Error('actions_disabled');
+      if (target !== id || summary.conversationId !== id) throw new Error('conversation_changed');
+      if (summary.origin?.kind === 'worker' || summary.origin?.kind === 'helper' || goalWorkerChat(id))
+        throw new Error('worker_goal_disabled');
+      if (continuationForSession(sessionId)) throw new Error('conversation_changed');
+      if (automation !== 'off') {
+        if (isChatBlocked(id)) throw new Error('chat_blocked');
+        if (stopAdmissions.has(sessionId) || stopRequestedFor(id) ||
+            (summary.activeTurnId && (hostStopRequestedFor(sessionId, summary.activeTurnId) ||
+              (summary.hostStopRequestedTurn?.conversationId === id && summary.hostStopRequestedTurn.turnId === summary.activeTurnId))))
+          throw new Error('stop_pending');
+        if (goalObjectiveSavePending(id)) throw new Error('goal_objective_pending');
+      }
+    };
+    return write(assertAdmission);
+  }) : await write();
   if (owns() && !loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
   const keyPresent = held.enabled && await goalKeyPresent(mode);
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
@@ -3339,7 +3444,7 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   if (waiting && options.refuseIfCompacting) throw new Error('a Compact & Resume is under way');
   if (waiting && waiting.state === 'awaiting-summary' && !waiting.handoffId) {
     logInfo(`bridge: ${sessionId} continues from saved summary ${handoffId}; the Compact & Resume still waiting for ChatGPT's summary is cancelled`);
-    await cancelResumeNow(sessionId);
+    await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'saved-summary');
   }
   const opened = await reopenWithHandoffNow(sessionId, handoffId);
   if (!opened) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
@@ -3350,7 +3455,7 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
 }
 export async function cancelSessionCompaction(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
-  await cancelResumeNow(sessionId);
+  await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-app-cancel');
   notifyBrowserActivity(id);
   changed();
   return sessionControlsFor(sessionId);
@@ -3539,28 +3644,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         origin
       );
     }
-    // Silent provisioning on loopback.
-    //
-    // There used to be a six-digit code here, so the user had to be looking at the app
-    // before a browser could attach. In practice both halves are the same person on the
-    // same machine, installed together, and the code was a step that failed far more
-    // often than it protected anything — the app was unreachable and the user was typing
-    // numbers. The bearer token is still real and still required on every other route; it
-    // is simply issued to whoever asks on 127.0.0.1 rather than to whoever can read the
-    // window. What that gives up is stated plainly: any program already running as this
-    // user can obtain the token, and with it read recorded ChatGPT activity and queue an
-    // "open a fresh chat" command. It can still not read a file, run anything, or change
-    // a permission — the bridge has no route that does. A web page cannot: originOf
-    // refuses anything that is not a chrome-extension:// origin, above.
-    // Automatic provisioning joins the current connection generation. Multiple
-    // browser profiles must not continually revoke each other. Legacy pairing and
-    // explicit reconnect still rotate the token; Disconnect revokes every profile.
-    const reuse = !reconnect && Boolean(body && typeof body === 'object' && !Array.isArray(body) &&
-      (body as Record<string, unknown>)['reuse'] === true);
+    // Neither a Chrome-extension Origin nor loopback access authenticates the caller.
+    // Reuse and reconnect are untrusted request flags, not user consent. Existing
+    // browser profiles keep working with their stored bearer token; a new caller
+    // must be approved in the app before it receives even an existing shared token.
+    if (!await approveBrowserPairing(origin, reconnect, credentialEpoch)) {
+      return json(res, 403, { error: 'pairing_approval_required' }, origin);
+    }
+    if (res.destroyed) return;
     const provisioned = await withBrowserCredentials(async () => {
       const stored = await getSecret('bridgeToken');
       if (credentialEpoch !== browserCredentialEpoch || (stored === BROWSER_DISCONNECTED && !reconnect)) return null;
-      const reused = reuse && !!stored && stored !== BROWSER_DISCONNECTED;
+      // Do not rotate other profiles out when a newly approved profile joins.
+      // A deliberate Disconnect, by contrast, always rotates the credential.
+      const reused = !!stored && stored !== BROWSER_DISCONNECTED;
       const token = reused ? stored : randomBytes(32).toString('base64url');
       if (!reused) await setSecret('bridgeToken', token);
       if (credentialEpoch !== browserCredentialEpoch) return null;
@@ -3693,9 +3790,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
   }
   if (route === '/plugin-refresh' && req.method === 'POST') {
-    const raw = await readBody(req);
+    // This authenticated route carries the complete provider schema, not a
+    // normal bridge message. Keep all other routes on the ordinary body bound.
+    const raw = await readBody(req, PLUGIN_REFRESH_MAX_BODY_BYTES);
     const body = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-    if (body.action === 'pending') return json(res, 200, { requests: await pendingPluginRefreshes(getConfig().ui.autoRefreshPlugins === true) }, origin);
+    const refreshBuild = extensionBuildOf(req);
+    if (body.action === 'pending') return json(res, 200, { requests: await pendingPluginRefreshes(getConfig().ui.autoRefreshPlugins === true,
+      refreshBuild === shippedExtensionBuild() ? refreshBuild : null) }, origin);
     // Disabling automatic refresh revokes its claims; an explicit Update all round is separate.
     if (body.action === 'claim' && getConfig().ui.autoRefreshPlugins !== true && !await hasRequestedPluginRefresh()) return json(res, 409, { ok: false, error: 'automatic_refresh_disabled' }, origin);
     if (typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id)) return json(res, 400, { error: 'invalid_request' }, origin);
@@ -3705,7 +3806,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const tunnel = getConfig().tunnel;
       return (surface === 'core' ? tunnel.tunnelId : surface === 'desktop' ? tunnel.desktopTunnelId : tunnel.pluginsTunnelId) === id;
     };
-    if (body.action === 'fail' && typeof body.error === 'string') ok = await failPluginRefresh({ id: body.id, error: body.error.slice(0, 200), diagnostic: body.diagnostic });
+    if (body.action === 'fail' && typeof body.error === 'string') ok = await failPluginRefresh({ id: body.id, error: body.error.slice(0, 200), extensionBuild: refreshBuild, appId: body.appId, tools: body.tools, diagnostic: body.diagnostic });
     else if (typeof body.appId === 'string' && /^asdk_app_[a-zA-Z0-9_-]{1,160}$/.test(body.appId)) {
       if ((body.action === 'claim' || body.action === 'current') && typeof body.connectorName === 'string') ok = await claimPluginRefresh({ id: body.id, appId: body.appId, connectorName: body.connectorName, tools: body.tools, tunnelId, ownsTunnel, alreadyCurrent: body.action === 'current' }, getConfig().ui.autoRefreshPlugins === true);
       if (body.action === 'manual' && typeof body.connectorName === 'string' && typeof body.error === 'string') ok = await requireManualPluginRefresh({ id: body.id, appId: body.appId, connectorName: body.connectorName, tools: body.tools, tunnelId, ownsTunnel, error: body.error.slice(0, 200) });
@@ -3855,7 +3956,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
+    if (repairHeld) await noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -4018,6 +4119,96 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     } catch { return json(res, 400, { error: 'invalid_usage' }, origin); }
   }
 
+  // A click in the native ChatGPT composer is still admitted by the same durable COS
+  // outbox as desktop messages. The background worker verifies the exact tab/document
+  // before forwarding; the bridge independently resolves the chat to one local session.
+  if (route === '/input/queue' && req.method === 'POST') {
+    let raw: unknown;
+    try { raw = await readBody(req, 24 * 1024); }
+    catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return json(res, 400, { error: 'bad_request' }, origin);
+    const body = raw as Record<string, unknown>;
+    const chatId = conversationId(body.conversationId);
+    const id = typeof body.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.id) ? body.id : null;
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const dueAt = body.dueAt;
+    const afterGoal = body.afterGoal === true;
+    if (!chatId || !id || !text || text.length > MAX_CHATGPT_MESSAGE_CHARS ||
+        !Number.isSafeInteger(dueAt) || (dueAt as number) <= 0 || !['after-turn', 'after-goal'].includes(String(body.delivery)) ||
+        afterGoal !== (body.delivery === 'after-goal'))
+      return json(res, 400, { error: 'invalid_queued_input' }, origin);
+    const session = await findSessionByConversation(chatId, { requireUnique: true });
+    if (!session || session.origin?.kind === 'worker' || isChatBlocked(chatId) || await conversationWasSuperseded(chatId))
+      return json(res, 409, { error: 'chat_unavailable' }, origin);
+    try {
+      const accepted = await enqueueInput({
+        id, sessionId: session.id, projectId: session.projectId ?? null, text,
+        mode: 'after-turn', ...(afterGoal ? { afterGoal: true as const } : {}),
+        dueAt: dueAt as number, model: null, reasoningEffort: null
+      }, undefined, { nativeBrowserQueue: chatId });
+      wakeBrowserWork();
+      return json(res, 200, { ok: true, id: accepted.id, state: accepted.state }, origin);
+    } catch (error) {
+      return json(res, 409, { error: 'queue_rejected', message: String(error instanceof Error ? error.message : error).slice(0, 180) }, origin);
+    }
+  }
+  // A ChatGPT tab may inspect and manage only the pending tickets of its exact,
+  // currently bound COS session. The extension checks the owning document again;
+  // the bridge repeats the identity and state checks and all writes use the
+  // outbox's serialized edit/cancel/reorder transactions.
+  if (route === '/input/queue-manage' && req.method === 'POST') {
+    let raw: unknown;
+    try { raw = await readBody(req, 24 * 1024); }
+    catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return json(res, 400, { error: 'bad_request' }, origin);
+    const body = raw as Record<string, unknown>;
+    const chatId = conversationId(body.conversationId);
+    const action = body.action;
+    if (!chatId || !['list', 'edit', 'cancel', 'reorder'].includes(String(action)))
+      return json(res, 400, { error: 'invalid_queue_action' }, origin);
+    const session = await findSessionByConversation(chatId, { requireUnique: true });
+    if (!session || session.conversationId !== chatId || session.origin?.kind === 'worker' ||
+        isChatBlocked(chatId) || await conversationWasSuperseded(chatId))
+      return json(res, 409, { error: 'chat_unavailable' }, origin);
+    const rows = await listInputs();
+    const owned = (row: (typeof rows)[number]): boolean =>
+      row.sessionId === session.id && (row.conversationId === chatId ||
+        (row.state === 'queued' && !!row.conversationId && session.chatIds.includes(row.conversationId))) && queuedFollowup(row) &&
+      !row.recovery && !row.finishOwner && !row.stages?.length;
+    const waiting = rows.filter(row => owned(row) && ['queued', 'browser'].includes(row.state))
+      .sort((a, b) => (a.queueOrder ?? Number.MAX_SAFE_INTEGER) - (b.queueOrder ?? Number.MAX_SAFE_INTEGER) ||
+        a.createdAt - b.createdAt);
+    if (action === 'list') return json(res, 200, { ok: true, count: waiting.length,
+      items: waiting.slice(0, 100).map(row => ({
+        id: row.id, text: row.text, delivery: row.afterGoal ? 'after-goal' : 'after-turn',
+        state: row.state
+      })) }, origin);
+    const id = typeof body.id === 'string' && /^[a-f0-9-]{36}$/i.test(body.id) ? body.id : '';
+    const current = rows.find(row => row.id === id && owned(row) && row.state === 'queued');
+    if (action === 'reorder') {
+      const ids = body.ids;
+      const mutable = rows.filter(row => row.sessionId === session.id && queuedFollowup(row) &&
+        !row.recovery && row.state === 'queued');
+      if (!Array.isArray(ids) || !ids.length || ids.length !== mutable.length ||
+          ids.some(item => typeof item !== 'string') || !mutable.every(owned) ||
+          new Set(ids).size !== ids.length || !mutable.every(row => ids.includes(row.id)))
+        return json(res, 409, { error: 'queue_changed' }, origin);
+      const ok = await reorderQueuedInputs(session.id, ids, chatId);
+      return json(res, ok ? 200 : 409, { ok, ...(ok ? {} : { error: 'queue_changed' }) }, origin);
+    }
+    if (!current) return json(res, 409, { error: 'queue_changed' }, origin);
+    if (action === 'cancel') {
+      const ok = await cancelInput(id, chatId);
+      return json(res, ok ? 200 : 409, { ok, ...(ok ? {} : { error: 'queue_changed' }) }, origin);
+    }
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!text || text.length > MAX_CHATGPT_MESSAGE_CHARS)
+      return json(res, 400, { error: 'invalid_queue_text' }, origin);
+    try {
+      const ok = await editQueuedInput(id, text, undefined, chatId);
+      return json(res, ok ? 200 : 409, { ok, ...(ok ? {} : { error: 'queue_changed' }) }, origin);
+    } catch { return json(res, 409, { error: 'queue_edit_refused' }, origin); }
+  }
   if (route === '/input/opening-unavailable' && req.method === 'POST') {
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) ||
@@ -4220,9 +4411,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       !stopRequestedFor(conversationId) && await attributionRepairAllowed(repair, session) &&
       await assistantRepairCurrent(conversationId, repair) && await silenceRepairCurrent(conversationId, repair) &&
       compactionRepairCurrent(conversationId, repair);
+    const recoveryToolHold = browserRecoveryToolHold(conversationId, repair);
     // An observation still publishing can revoke this handout. Refuse this
     // claim transiently; the same unclaimed token remains eligible to be checked.
-    const allowed = current && observationWritesInFlight === 0 && repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed;
+    const allowed = current && !recoveryToolHold && observationWritesInFlight === 0 &&
+      repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed;
     if (!allowed) {
       // The page is there and asked: this offer is not one nobody picked up (#1922). Say why it
       // was refused, once a minute per chat and reason, so "never asked" and "refused" differ.
@@ -4246,7 +4439,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (repair.attribution && repair.attribution.incident.firstAttemptAt === null)
         repair.attribution.incident.firstAttemptAt = Date.now();
     }
-    return json(res, 200, { allowed }, origin);
+    return json(res, 200, { allowed, recoveryToolHold }, origin);
   }
 
   if (route === '/correlations' && req.method === 'POST') {
@@ -4287,6 +4480,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // here without feeding contradictory evidence into the sticky conflict registry. No tool
     // name, clock, active-tab or nearest-turn fallback participates.
     const requestIds = [...new Set(calls.map((call) => call.requestId).filter((value): value is string => Boolean(value)))];
+    for (const requestId of requestIds) traceStopRequest(id, requestId, 'bridge-correlations', 'conversation lookup');
     const conflicts = requestIds.filter((requestId) => {
       const held = requestCorrelation(requestId);
       return held !== null && held.conversationId !== id;
@@ -4335,6 +4529,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const revived = noteAgentAlive(id, 'page');
     if (revived?.report) await recordAgentMessage(revived.report, 'sent', id);
     const parsed = parseObservations(body['events']);
+    if (stopTurnTraceSelector()) {
+      const wire = body['events'];
+      for (const event of Array.isArray(wire) ? wire.slice(0, 500) : []) {
+        if (event?.kind !== 'tool_evidence' || !Array.isArray(event.calls)) continue;
+        for (const call of event.calls.slice(0, MAX_CALL_EVIDENCE)) {
+          if (typeof call?.requestId === 'string' && /^[a-z0-9_-]{1,100}$/i.test(call.requestId))
+            traceStopRequest(id, call.requestId, 'bridge-wire', `turn-field=${typeof event.turnId === 'string' ? 'present' : 'absent'}`);
+        }
+      }
+      for (const event of parsed) {
+        if (event.kind !== 'tool_evidence') continue;
+        for (const call of event.calls ?? []) {
+          if (call.requestId) traceStopRequest(id, call.requestId, 'bridge-events', `parsed turn=${event.turnId ?? 'none'}`);
+        }
+      }
+    }
     // App sightings only teach connector identity (proof: a request this app served). They are
     // never transcript content and on their own must not create or touch a session.
     const sightings = parsed.flatMap(item => item.kind === 'app_sightings' ? item.apps ?? [] : []);
@@ -4346,6 +4556,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const traces = parsed.flatMap(item => item.kind === 'request_trace' ? item.traces ?? [] : []);
     if (traces.length) noteRequestTraces(id, traces);
+    for (const item of parsed) {
+      if (item.kind === 'request_trace' && item.fiberScan)
+        traceStopRequest(id, '-', `fiber-scan/${item.fiberScan.split(' ', 1)[0]}`, item.fiberScan);
+      if (item.kind === 'request_trace' && item.shellRequestTrace) {
+        const trace = item.shellRequestTrace;
+        traceStopRequest(id, '-', `shell-request/${trace.slice('pageTurn='.length, trace.indexOf(' '))}`, trace);
+      }
+    }
     const observations = parsed.filter(item => item.kind !== 'app_sightings' && item.kind !== 'request_trace');
     for (const item of observations) {
       if (item.kind === 'assistant_message' && item.final === true && typeof item.text === 'string' && isAnnotationOnly(item.text)) noteAnnotationOnly(id, item.messageId, logInfo);
@@ -4450,6 +4668,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         compactionWatch.delete(id);
       } else {
         await noteRecoveryObservations(id, result.sessionId, observations, result.activity);
+      }
+      // A durable terminal can outlive the document that was meant to report the
+      // compact checkpoint. Reconcile from the independent journal, not that page.
+      if (!superseded && result.sessionId && observations.some(item => item.kind === 'turn_end' ||
+          (item.kind === 'assistant_message' && item.final === true) ||
+          (item.kind === 'user_message' && continuationMarkerOf(item.text ?? '')?.kind === 'HANDOFF'))) {
+        const captured = await recoverRecordedSourceBrief(id, result.sessionId, opensNewWork(req, '/events', id));
+        if (captured?.status === 503) return json(res, 503, captured.body, origin);
       }
       // How full this chat is, measured by the app's own session record rather than by
       // anything the model said about itself, and fed in before the finish reconciliation
@@ -4739,7 +4965,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           userAnchors: [],
           bootstrapMessageId: null,
           nextSince: Number.isFinite(since) ? Math.max(0, since) : 0,
+          stopTurnTrace: stopTurnTraceSelector(),
           job: null,
+          // Keep the tool-ownership contract identical when the durable session has no live
+          // recorder attachment. The page may still be handed a repair for this conversation.
+          pendingTools: runningToolCalls(id),
+          pendingOwnTools: runningToolProgress(id)?.count ?? 0,
           progress: conversationProgress(id),
           goal: await goalView(),
           ...await historyRetryView(id, astraSession?.id ?? null),
@@ -4786,7 +5017,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       sleptWorker.sleptAt !== null && live.activeTurnStartedAt !== null && live.activeTurnStartedAt <= sleptWorker.sleptAt;
     const pendingStop = !superseded && summary?.conversationId === id && summary.activeTurnId === live.activeTurnId && stopRequestedFor(id, live.activeTurnId)
       ? commands.find(command => command.spec.type === 'stop' && command.spec.sessionId === live!.sessionId && command.spec.turnId === live!.activeTurnId) : undefined;
-    if (!automaticCompactionAllowed(summary)) await cancelAutomaticResumesNow(live.sessionId);
+    if (!automaticCompactionAllowed(summary)) await cancelAutomaticResumesNow(live.sessionId, 'automatic-policy');
     // Worker chats and user-blocked chats alike: neither may auto-compact — see goalBlockReason.
     const workerBlocked = goalFencedChat(id);
     const recordedQuestionId = live.activeTurnId && !sleptOverTurn ? summary?.timelineTurns?.[live.activeTurnId]?.questionId ?? null : null;
@@ -5002,6 +5233,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // "Follow new output" applies to the ChatGPT page too; the page owns the scrolling.
         followOutput: getConfig().ui.followOutput !== false,
         mentionCore: getConfig().ui.mentionCore !== false,
+        stopTurnTrace: stopTurnTraceSelector(),
         mentionPlugins: getConfig().ui.mentionPlugins === true,
         // This chat was opened by the app, so its first user message is not the user's —
         // it is the handoff brief or the worker bootstrap this app typed. The page uses
@@ -5039,6 +5271,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // REQUEST_ID_GRACE_MS to file its history cannot change the workspace and must not add
         // a cross-chat 15-second tax to the machine-settle barrier.
         pendingTools: runningToolCalls(live.conversationId),
+        // Exact ownership is the page's final local veto if a new call starts after the repair handout.
+        pendingOwnTools: runningToolProgress(live.conversationId)?.count ?? 0,
         // Results this app has fully sent to ChatGPT in the open turn, at least SENT_RESULT_GRACE_MS ago.
         // ChatGPT's page no longer sees a running turn's results, so the compaction barrier falls
         // back to this when the page can see none at all (#1643 follow-up).
@@ -5117,7 +5351,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (checkpoint?.automatic &&
         (body['sourceAttempt'] === true || body['sourceDispatch'] === true || body['destinationAttempt'] === true || body['destinationDispatch'] === true) &&
         !automaticCompactionAllowed(await getSession(checkpoint.sessionId))) {
-      await cancelAutomaticResumesNow(checkpoint.sessionId);
+      await cancelAutomaticResumesNow(checkpoint.sessionId, 'automatic-policy');
       return json(res, 409, { error: 'automatic_compaction_disabled' }, origin);
     }
     // ChatGPT has not assigned the replacement conversation yet. Its irreversible Send fence
@@ -5204,7 +5438,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           origin
         );
       }
-      if (!aborted) return json(res, 409, { error: 'source_send_not_releasable' }, origin);
+      if (!aborted) {
+        const current = continuationByToken(checkpointToken);
+        if (current?.state === 'awaiting-summary' && current.askedAt !== null) {
+          noticeRefusal(`source-loss-after-dispatch:${checkpointToken}`,
+            `bridge: retaining compaction ${checkpointToken.slice(0, 8)} — a previous source dispatch may still be observed`);
+        }
+        return json(res, 409, { error: 'source_send_not_releasable' }, origin);
+      }
       compactionWatch.delete(id);
       if (repairsInFlight.get(id)?.reason === 'compaction') repairsInFlight.delete(id);
       changed();
@@ -5249,7 +5490,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const since = typeof body['documentSince'] === 'number' ? body['documentSince'] : 0;
       const released = await releaseUndeliveredSourceDispatchNow(checkpointToken, newest, since);
       if (!released) return json(res, 409, { error: 'source_send_not_releasable' }, origin);
-      logInfo(`bridge: the handoff click for ${entry.sessionId} never reached ChatGPT; it may be sent once more`);
+      logInfo(`bridge: a reloaded page did not show the handoff click for ${entry.sessionId}; a fresh dispatch still requires the journal fence`);
       changed();
       return json(res, 200, { released: true, sourceSend: released, job: resumeJobFor(entry.sessionId) }, origin);
     }
@@ -5271,9 +5512,30 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const entry = continuationByToken(checkpointToken);
       if (!entry || entry.from !== id) return json(res, 409, { error: 'no_such_continuation' }, origin);
       const anchor = body['sourceMessageId'].slice(0, 200);
+      // The journal may already have captured this exact source checkpoint.
+      // A late page receipt is idempotent, never another opening authority.
+      if (entry.sourceSend.messageId === anchor && entry.state !== 'awaiting-summary') {
+        if (entry.handoffId && entry.state !== 'aborted') {
+          const command = resumeCommandFor(entry.sessionId, entry.token);
+          return json(res, 200, { bound: true, stored: true, sessionId: entry.sessionId, handoffId: entry.handoffId,
+            commandId: command?.id ?? null, placement: command && entry.state !== 'committed' && !isChatBlocked(id) &&
+              opensNewWork(req, '/compact', id) ? pendingBrowserPlacement(id, null, command.id) : null,
+            job: resumeJobFor(entry.sessionId) }, origin);
+        }
+        if (entry.abortEvidence?.source === 'handoff-validation') return json(res, 409, { error: 'brief_incomplete',
+          message: entry.error, job: resumeJobFor(entry.sessionId) }, origin);
+      }
       const bound = await bindContinuationSourceMessageNow(checkpointToken, anchor,
         typeof body['sourceProgress'] === 'number' ? body['sourceProgress'] : undefined);
-      if (!bound) return json(res, 409, { error: 'source_message_conflict' }, origin);
+      if (!bound) {
+        const current = continuationByToken(checkpointToken);
+        // The page reconciles a stable marker before its ordinary journal batch.
+        // After release, only the recorded marker can bind: let that batch land
+        // and retry instead of permanently retiring the marker as a conflict.
+        const waitingForReceipt = current?.state === 'awaiting-summary' && current.from === id &&
+          current.sourceSend.state === 'attempted-unresolved' && current.askedAt !== null;
+        return json(res, 409, { error: waitingForReceipt ? 'source_receipt_unconfirmed' : 'source_message_conflict' }, origin);
+      }
       // With the authored anchor durable, the recorder's bounded response to it is the capture
       // authority (#787): ChatGPT may remount a long answer under another assistant id, so the
       // page's mounted Fiber shape can miss a brief the recorder already holds complete.
@@ -5371,7 +5633,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['cancel'] === true) {
       let cancelled = false;
       try {
-        cancelled = await cancelResumeNow(sessionId);
+        cancelled = await cancelResumeNow(sessionId, undefined, 'cancelled', undefined, 'user-page-cancel');
       } catch (err) {
         logWarn(`bridge: could not durably cancel Compact & Resume for ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
         return json(res, 503, { error: 'resume_cancel_not_durable', retryable: true, sessionId }, origin);
@@ -5382,7 +5644,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const autoAllowed = automaticCompactionAllowed(await getSession(sessionId));
     if (!autoAllowed) {
       const pending = continuationForSession(sessionId);
-      await cancelAutomaticResumesNow(sessionId);
+      await cancelAutomaticResumesNow(sessionId, 'automatic-policy');
       if (body['automatic'] === true || (pending?.automatic && body['ticket'] !== true)) {
         return json(res, 409, { error: 'automatic_compaction_disabled', sessionId }, origin);
       }
@@ -5836,6 +6098,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         context: contextView(),
         followOutput: getConfig().ui.followOutput !== false,
         mentionCore: getConfig().ui.mentionCore !== false,
+        stopTurnTrace: stopTurnTraceSelector(),
         mentionPlugins: getConfig().ui.mentionPlugins === true,
         goal: {
           enabled: getConfig().goal.enabled,
@@ -5945,7 +6208,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       : null;
     if (auto === false) {
       try {
-        await cancelAutomaticResumesNow();
+        await cancelAutomaticResumesNow(undefined, 'user-page-auto-off');
       } catch (err) {
         logWarn(`bridge: Auto Off could not durably cancel its compaction ticket(s) — ${err instanceof Error ? err.message : String(err)}`);
         return json(res, 503, { error: 'auto_compaction_cancel_not_durable', retryable: true }, origin);
@@ -6331,6 +6594,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // A wake reports its wait before it redeems, so it has no owner yet; every later step needs one.
     const allowed = step && REVIVAL_WAIT_STEPS.has(step) ? command?.owner === null : command?.owner != null && command.owner === body['client'];
     if ((!step && !diagnosticOnly) || !command || !allowed) return json(res, 200, { ok: false }, origin);
+    const spec = command.spec;
+    if (step === 'sending' && spec.type === 'worker' &&
+        !pendingWorkerSpawns().some(worker => worker.id === spec.agent && worker.runId === spec.runId)) {
+      return json(res, 200, { ok: false }, origin);
+    }
     if (diagnosticOnly && (!command.progress?.step || REVIVAL_WAIT_STEPS.has(command.progress.step))) return json(res, 200, { ok: false }, origin);
     // Telemetry returns before execution progress can renew any deadline.
     if (diagnosticOnly) return json(res, 200, { ok: observeModelSelection(command, body.modelSelection) }, origin);
@@ -6440,7 +6708,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!client || conversation !== ownedCommand.spec.conversationId || body.turnId !== ownedCommand.spec.turnId)
         return json(res, 409, { error: 'stop_identity_changed' }, origin);
       const receipt: CommandReceipt = { id, client, conversationId: conversation, outcome: status === 'sent' ? 'committed' : 'terminal-failure',
-        committed: status === 'sent', error: status === 'sent' ? null : error || 'native_stop_unavailable', completedAt: Date.now() };
+        committed: status === 'sent', error: status === 'sent' ? null : error || 'native_stop_unavailable', completedAt: Date.now(),
+        stopTurn: { sessionId: ownedCommand.spec.sessionId, turnId: ownedCommand.spec.turnId } };
       if (!await finalizeCommand(ownedCommand, receipt)) return json(res, 503, { error: 'command_receipt_not_durable' }, origin);
       changed();
       return json(res, 200, receiptReply(receipt), origin);
@@ -6543,7 +6812,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             return json(res, 503, { error: 'resume_commit_not_abortable', retryable: true }, origin);
           }
           try {
-            const aborted = await abortContinuationNow(command.spec.token, result.reason);
+            const aborted = await abortContinuationNow(command.spec.token, result.reason, undefined, false, 'browser-ack');
             const afterAbort = continuationByToken(command.spec.token);
             if (!aborted && afterAbort?.state !== 'aborted') {
               if (afterAbort?.state === 'committing' || afterAbort?.state === 'committed') {
@@ -6667,6 +6936,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // regions). Nothing was sent and the brief is fine: an automatic Compact & Resume keeps it, and
         // the next opening pickup opens the replacement chat again, instead of writing a new brief later.
         logInfo(`bridge: ${specKey(command.spec)} — ChatGPT did not open the source Project in time (${projectEntryDetail}); the brief is kept and the new chat is opened again at the next pickup`);
+        // The brief is safe. Surface the page's specific draft refusal on the opening
+        // job rather than looking like an unexplained wait for a new chat.
+        if (/^(?:source-ready-timeout|transition-timeout):last=(?:source|composer)-not-ready:draft=(?:other|(?:brief|context|handoff)-foreign)(?=:|$)/.test(projectEntryDetail) && error) {
+          compactionDeferrals.set(command.spec.token, error);
+          changed();
+        }
         markRetryingOpening(command.spec.token);
         logInfo(`bridge: ${specKey(command.spec)} — the job is reported as retrying until the next opening pickup`);
         receipt = {
@@ -6681,7 +6956,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       } else {
         const why = error ? `the browser could not start the chat — ${error}` : 'the browser could not start the chat';
         try {
-          const aborted = await abortContinuationNow(command.spec.token, why);
+          const aborted = await abortContinuationNow(command.spec.token, why, undefined, false, 'browser-start');
           const afterAbort = continuationByToken(command.spec.token);
           if (!aborted && afterAbort?.state !== 'aborted') {
             if (afterAbort?.state === 'committing' || afterAbort?.state === 'committed') {
@@ -7930,6 +8205,11 @@ export interface ResumeJobView {
     messageId: string | null;
   };
   error: string | null;
+  /** Actual WAL state, not an inference from the browser opening stage. */
+  transactionState?: ContinuationView['state'];
+  paused?: 'dismissed' | 'stopped' | 'blocked' | 'off';
+  /** Live recovery projection; absent when no matching watch is known. */
+  recovery?: { phase: CompactionPhase; nextCheckAt: number | null; attempts: number; reason?: string; slow: boolean; exhausted?: boolean };
 }
 
 const RUNNING_STAGES = new Set<ResumeStage>(['handoff-pending', 'opening', 'retrying', 'waiting-for-browser']);
@@ -7986,9 +8266,9 @@ function nextOpeningTryAt(entry: ContinuationView): number | null {
 }
 
 /** The job for a session, if there is one worth telling the page about. */
-export function resumeJobFor(sessionId: string): ResumeJobView | null {
+export function resumeJobFor(sessionId: string, session?: SessionSummary | null): ResumeJobView | null {
   const token = sessionTokens.get(sessionId);
-  const entry = (token ? continuationByToken(token) : null) ?? continuationForSession(sessionId);
+  const entry = continuationStatusForSession(sessionId) ?? (token ? continuationByToken(token) : null);
   if (!entry) return null;
   const command = resumeCommandFor(sessionId, entry.token);
   const stage: ResumeStage =
@@ -8005,18 +8285,30 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
               : 'opening';
   if (stage === 'done' || stage === 'failed') retryingOpenings.delete(entry.token);
   const nextTryAt = stage === 'retrying' ? nextOpeningTryAt(entry) : null;
+  const watch = compactionWatch.get(entry.from);
+  const busy = RUNNING_STAGES.has(stage);
+  const paused = busy && entry.state !== 'committing' ? session?.browserRecoveryDismissedAt !== undefined ? 'dismissed' : stopRequestedFor(entry.from) ? 'stopped'
+    : goalBlockReason(entry.from) ? 'blocked' : entry.automatic && !automaticCompactionAllowed(session) ? 'off' : undefined : undefined;
+  const phase = compactionPhaseOf(entry);
+  const matchingWatch = watch?.token === entry.token && watch.phase === phase ? watch : undefined;
+  const exhausted = matchingWatch && !entry.automatic && phase !== 'asking' && matchingWatch.attempts >= COMPACTION_PICKUPS[phase].attempts;
+  const reason = phase !== 'writing' ? compactionDeferrals.get(entry.token) : undefined;
+  const recovery = busy && entry.state !== 'committing' && !paused && (matchingWatch || reason)
+    ? { phase, nextCheckAt: exhausted ? null : matchingWatch?.nextAt ?? null, attempts: matchingWatch?.attempts ?? 0, reason, slow: matchingWatch?.slow === true, ...(exhausted ? { exhausted: true } : {}) }
+    : undefined;
   return {
     sessionId,
     token: entry.token,
     stage,
     startedAt: entry.openedAt,
     automatic: entry.automatic,
-    busy: RUNNING_STAGES.has(stage),
+    busy,
     nextTryAt,
     handoffId: entry.handoffId,
     sourceSend: entry.sourceSend,
     destinationSend: entry.destinationSend,
-    error: entry.error
+    error: entry.error, transactionState: entry.state, paused,
+    recovery
   };
 }
 
@@ -8052,10 +8344,10 @@ function contextView(autoAllowed = true): {
  * transaction is what makes a brief still being written land nowhere, and the session stays
  * attached to the chat it is in.
  */
-export function cancelResume(sessionId: string): boolean {
+export function cancelResume(sessionId: string, source: ContinuationAbortSource = 'unspecified'): boolean {
   const token = sessionTokens.get(sessionId);
-  const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
-  const aborted = entry ? abortContinuation(entry.token, 'cancelled') : false;
+  const entry = continuationForSession(sessionId) ?? (token ? continuationByToken(token) : null);
+  const aborted = entry ? abortContinuation(entry.token, 'cancelled', source) : false;
   const queued = resumeCommandFor(sessionId, entry?.token ?? token);
   const afterAbort = entry ? continuationByToken(entry.token) : null;
   if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) {
@@ -8069,7 +8361,7 @@ export function cancelResume(sessionId: string): boolean {
     if (queued.timer) clearTimeout(queued.timer);
     queued.timer = null;
     persistCommands();
-    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId}`);
+    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId} (source=${source}, phase=${afterAbort?.abortEvidence?.phase ?? 'unknown'})`);
   }
   if (!aborted && !queued) return false;
   changed();
@@ -8083,20 +8375,21 @@ export function cancelResume(sessionId: string): boolean {
  */
 export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: readonly ContinuationSendState[],
   /** Why the ticket ended, as the timeline's note says it. */
-  reason = 'cancelled',
-  expectedToken?: string): Promise<boolean> {
-  const token = expectedToken ?? sessionTokens.get(sessionId);
-  const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
-  if (expectedToken && entry?.sessionId !== sessionId) return false;
+  reason = 'cancelled', expectedBriefToken?: string, source: ContinuationAbortSource = 'unspecified'): Promise<boolean> {
+  const token = expectedBriefToken ?? sessionTokens.get(sessionId);
+  const entry = expectedBriefToken ? continuationByToken(expectedBriefToken) : continuationForSession(sessionId) ?? (token ? continuationByToken(token) : null);
+  if (expectedBriefToken && (entry?.sessionId !== sessionId || entry.state !== 'awaiting-summary')) return false;
   const targetToken = entry?.token ?? token;
 
   if (entry?.state === 'committing' || entry?.state === 'committed') return false;
   let aborted = false;
+  let abortPhase = entry?.abortEvidence?.phase ?? 'unknown';
   if (entry && entry.state !== 'aborted') {
-    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination);
+    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination, expectedBriefToken !== undefined, source);
     // A guarded cancel that was refused leaves the ticket and its queued command as they are.
-    if (onlyWhileDestination && !aborted) return false;
+    if ((onlyWhileDestination || expectedBriefToken) && !aborted) return false;
     const afterAbort = continuationByToken(entry.token);
+    abortPhase = afterAbort?.abortEvidence?.phase ?? 'unknown';
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;
   }
   const queued = resumeCommandFor(sessionId, targetToken);
@@ -8114,7 +8407,7 @@ export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: 
       // The abort already landed; durable.ts will retry persisting its retirement.
       logWarn(`bridge: resume ${sessionId} was aborted but its command retirement will retry — ${err instanceof Error ? err.message : String(err)}`);
     }
-    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId}`);
+    logInfo(`bridge: cancelled the queued fresh chat for ${sessionId} (source=${source}, phase=${abortPhase})`);
     return true;
   }) : false;
   // The write gate must be clear when delivery looks for the next command.
@@ -8130,12 +8423,12 @@ export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: 
 }
 
 /** Auto Off owns only threshold-created tickets; manual Compact & Resume remains explicit. */
-async function cancelAutomaticResumesNow(sessionId?: string): Promise<number> {
+async function cancelAutomaticResumesNow(sessionId?: string, source: ContinuationAbortSource = 'automatic-policy'): Promise<number> {
   let cancelled = 0;
   for (const entry of pendingContinuations()) {
     if (!entry.automatic) continue;
     if (sessionId && entry.sessionId !== sessionId) continue;
-    if (await cancelResumeNow(entry.sessionId)) cancelled += 1;
+    if (await cancelResumeNow(entry.sessionId, undefined, 'cancelled', undefined, source)) cancelled += 1;
     compactionWatch.delete(entry.from);
     if (repairsInFlight.get(entry.from)?.reason === 'compaction') repairsInFlight.delete(entry.from);
   }
@@ -8239,7 +8532,12 @@ export function queueResume(sessionId: string, token: string): BridgeCommand | n
 }
 
 function queueResumeCommand(sessionId: string, token: string): Command | null {
-  const state = continuationByToken(token)?.state;
+  const entry = continuationByToken(token);
+  // A delayed capture/queue caller can outlive the retained terminal receipt.
+  // Missing custody is not a fresh continuation, nor may another session's
+  // token reserve this session's replacement tab.
+  if (!entry || entry.sessionId !== sessionId || !entry.handoffId) return null;
+  const state = entry.state;
   if (state === 'committed' || state === 'aborted') {
     // Capture retries can retrieve a stored handoff after its transport is gone.
     // Keep an existing ACK owed to the original page, but never queue or select it again.
@@ -8247,6 +8545,7 @@ function queueResumeCommand(sessionId: string, token: string): Command | null {
     return null;
   }
   rememberToken(sessionId, token);
+  compactionDeferrals.delete(token);
   const command = queue({ type: 'resume', sessionId, token });
   changed();
   return command;
@@ -8362,7 +8661,7 @@ async function abortRejectedResume(token: string, reason: string): Promise<boole
   const state = continuationByToken(token);
   if (!state || state.state === 'committing' || state.state === 'committed' || state.state === 'aborted') return false;
   try {
-    return await abortContinuationNow(token, reason);
+    return await abortContinuationNow(token, reason, undefined, false, 'browser-ack');
   } catch (err) {
     logWarn(`bridge: could not durably abort the refused resume ${state.sessionId} — ${err instanceof Error ? err.message : String(err)}`);
     return false;
@@ -8423,18 +8722,6 @@ function commandHomeConversation(spec: CommandSpec): string | null {
 }
 
 /**
- * The chat whose own request is in flight right now.
- *
- * Compact & Resume is produced by chat A's page asking for it, so at the instant the command
- * is queued there is a reply about to be written to the browser that holds A. A resume queued
- * by the auto-compaction pickup, by a destination that lost its brief or after a restart has no
- * page waiting to be told; it is offered to a browser that still reports A open (see
- * `chatHolders`), and otherwise opened the way it always was rather than waiting for a poll
- * that, if the tab is gone, never comes.
- */
-let placementCollector: string | null = null;
-
-/**
  * Stores one exact brief for chat A's open continuation and opens chat B for it.
  *
  * Both capture owners end here: the page's exact Fiber terminal and, once the authored handoff
@@ -8446,8 +8733,8 @@ async function captureCompactionBrief(
   entry: ContinuationView,
   text: string,
   known: SessionSummary | null,
-  /** False for a page in a browser that may not open new work: chat B stays for the chosen one. */
-  collectPlacement = true
+  /** A journal can reserve the native placement, but only a page reply may collect it. */
+  collectPlacement: boolean | 'journal' = true, proof?: RecordedBriefProof
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const { sessionId, token } = entry;
   // The handoff owner freezes and budgets the brief with its saved plan and
@@ -8464,10 +8751,17 @@ async function captureCompactionBrief(
   const source = known ?? (await getSession(sessionId));
   const shortfall = (entry.handoffId || continuationByToken(token)?.handoffId)
     ? null : briefShortfall(brief, source?.estimatedTokens ?? 0);
-  if (shortfall) {
-    logWarn(`bridge: refused the compaction brief for ${sessionId} — ${shortfall}`);
+  const refuseBrief = async (reason: string): Promise<{ status: number; body: Record<string, unknown> }> => {
+    logWarn(`bridge: refused the compaction brief for ${sessionId} — ${reason}`);
     try {
-      await cancelResumeNow(sessionId, undefined, 'cancelled', token);
+      // A delayed capture refusal must never cancel a successor ticket for this session.
+      const cancelled = await cancelResumeNow(sessionId, undefined, reason, token, 'handoff-validation');
+      if (!cancelled) {
+        const current = continuationByToken(token);
+        if (current?.handoffId && current.state !== 'aborted') {
+          return captureCompactionBrief(conversationId, current, brief, known, collectPlacement);
+        }
+      }
     } catch (err) {
       // The semantic refusal is terminal only once its matching abort is durable. Returning
       // 409 here used to make content.js discard the generation-bound brief even though the
@@ -8492,13 +8786,20 @@ async function captureCompactionBrief(
       status: 409,
       body: {
         error: 'brief_incomplete',
-        message: `${shortfall} Nothing was compacted — this chat still has its session.`,
+        message: `${reason} Nothing was compacted — this chat still has its session.`,
         sessionId,
         job: resumeJobFor(sessionId)
       }
     };
+  };
+  if (shortfall) return refuseBrief(shortfall);
+  let handoff: Awaited<ReturnType<typeof attachSummary>>;
+  try {
+    handoff = await attachSummary(token, brief, proof);
+  } catch (err) {
+    if (!(err instanceof HandoffBudgetError)) throw err;
+    return refuseBrief(err.message);
   }
-  const handoff = await attachSummary(token, brief);
   if (!handoff) {
     // `attachSummary` deliberately turns a rejected continuation-WAL write back into an
     // `awaiting-summary` transaction so the exact token/brief can be retried. Report that
@@ -8522,14 +8823,10 @@ async function captureCompactionBrief(
   // reply below can hand it the successor to open. Delivery may hold the OS opener back for
   // exactly as long as that is true — see offerPlacement.
   if (command) {
-    placementCollector = conversationId;
-    // The command's leased phase is a crash boundary: do not tell the page capture is fully
-    // accepted until the attempt we are about to open is durable.
-    try {
-      await deliver();
-    } finally {
-      placementCollector = null;
-    }
+    // A journal can arrive before A's page checkpoint. Retain the author's native
+    // placement for that checkpoint or the existing maintenance/fallback path.
+    await deliver(collectPlacement ? conversationId : null);
+    if (collectPlacement === 'journal') wakeBrowserWork();
     logInfo(`bridge: captured the compaction brief for ${sessionId}; opening the replacement chat`);
   }
   return {
@@ -8541,7 +8838,7 @@ async function captureCompactionBrief(
       commandId: command?.id ?? null,
       // Chat B, for A's own browser to open in A's own window. Null whenever delivery
       // already opened it through the OS, which is every path that has no page to tell.
-      placement: command && collectPlacement ? pendingBrowserPlacement(conversationId) : null,
+      placement: command && collectPlacement === true ? pendingBrowserPlacement(conversationId, null, command.id) : null,
       job: resumeJobFor(sessionId)
     }
   };
@@ -8559,7 +8856,7 @@ async function captureRecordedBrief(
   token: string,
   anchor: string,
   /** As for captureCompactionBrief: false for a page in a browser that may not open new work. */
-  collectPlacement = true
+  collectPlacement: boolean | 'journal' = true, currentOnly = false
 ): Promise<{ status: number; body: Record<string, unknown> } | null> {
   const entry = continuationByToken(token);
   if (!entry || entry.from !== conversationId || entry.state !== 'awaiting-summary' ||
@@ -8567,18 +8864,50 @@ async function captureRecordedBrief(
       runningToolCalls(conversationId) > 0) return null;
   const session = await getSession(entry.sessionId);
   if (session?.conversationId !== conversationId || (entry.automatic && !automaticCompactionAllowed(session))) return null;
-  const response = await readHandoffResponse(entry.sessionId, conversationId, anchor, token);
+  const response = await readHandoffResponse(entry.sessionId, conversationId, anchor, token, currentOnly);
   if (response.ignoredPriorMessages) noticeRefusal('handoff-prior-answers:' + token,
     'bridge: compaction ' + token.slice(0, 8) + ' ignored ' + response.ignoredPriorMessages + ' assistant message(s): exact earlier question and response ownership');
   if (response.status === 'ambiguous') {
     noticeRefusal(`handoff-ambiguous:${token}`,
-      `bridge: compaction ${token.slice(0, 8)} has more than one answer to its handoff request — not capturing either`);
+      `bridge: compaction ${token.slice(0, 8)} has ambiguous handoff ownership — not capturing a brief`);
   }
   if (response.status !== 'complete') return null;
   const current = continuationByToken(token);
   if (!current || current.state !== 'awaiting-summary' || current.sourceSend.state !== 'sent' ||
       current.sourceSend.messageId !== anchor) return null;
-  return captureCompactionBrief(conversationId, current, response.text, session, collectPlacement);
+  const allowed = (summary: Readonly<SessionSummary>) => !isChatBlocked(conversationId) &&
+    !stopAdmissions.has(current.sessionId) && !stopRequestedFor(conversationId) && runningToolCalls(conversationId) === 0 &&
+    (!current.automatic || automaticCompactionAllowed(summary)) &&
+    (!currentOnly || summary.browserRecoveryDismissedAt === undefined);
+  if (!allowed(session)) return null;
+  return captureCompactionBrief(conversationId, current, response.text, session, collectPlacement,
+    { anchor, revision: response.revision, allowed });
+}
+
+/** The journal is a second capture trigger, not a new source of send authority. */
+async function recoverRecordedSourceBrief(conversationId: string, sessionId: string, sourcePlacement = false) {
+  const entry = continuationForSession(sessionId);
+  if (!entry || entry.from !== conversationId || entry.state !== 'awaiting-summary' || entry.askedAt === null ||
+      isChatBlocked(conversationId) || stopAdmissions.has(sessionId) || stopRequestedFor(conversationId) ||
+      runningToolCalls(conversationId) > 0) return null;
+  try {
+    const session = await getSession(sessionId);
+    if (session?.conversationId !== conversationId || session.browserRecoveryDismissedAt !== undefined ||
+        (entry.automatic && !automaticCompactionAllowed(session))) return null;
+    const anchor = entry.sourceSend.messageId ?? await recordedHandoffSourceMessageId(sessionId, conversationId, entry.token);
+    if (!anchor) return null;
+    if (entry.sourceSend.state !== 'sent') {
+      // The exact independently recorded marker proves the earlier dispatch
+      // even before its answer completes. No replacement Send may follow it.
+      if (!await bindContinuationSourceMessageNow(entry.token, anchor, undefined, true)) return null;
+    }
+    if (isChatBlocked(conversationId) || stopAdmissions.has(sessionId) || stopRequestedFor(conversationId) ||
+        runningToolCalls(conversationId) > 0) return null;
+    return await captureRecordedBrief(conversationId, entry.token, anchor, sourcePlacement ? 'journal' : false, true);
+  } catch (err) {
+    logWarn(`bridge: could not reconcile recorded compaction ${entry.token.slice(0, 8)} — ${err instanceof Error ? err.message : String(err)}`);
+    return { status: 503, body: { error: 'recorded_handoff_not_durable', retryable: true } };
+  }
 }
 
 /**
@@ -8587,7 +8916,7 @@ async function captureRecordedBrief(
  * opens a URL in whichever browser it resolves to, which with the extension in two browsers is
  * not necessarily the one chat A is in.
  */
-function offerPlacement(command: Command): boolean {
+function offerPlacement(command: Command, placementCollector: string | null): boolean {
   const home = commandHomeConversation(command.spec);
   const worker = command.spec.type === 'worker' && browserWakeConnected();
   const held = command.spec.type === 'resume' && home !== null && chatHolders(home).length > 0;
@@ -8602,11 +8931,11 @@ function offerPlacement(command: Command): boolean {
  * collects the placement for its own chat; a browser's maintenance pass collects a worker's, and
  * a replacement's only while that browser holds the replacement's source chat.
  */
-function pendingBrowserPlacement(conversationId: string | null, browser: string | null = null): {
+function pendingBrowserPlacement(conversationId: string | null, browser: string | null = null, commandId?: string): {
   id: string; model: string | null; reasoningEffort: ReasoningEffort | null;
   background?: true; active: boolean; homeConversationId: string | null; project: string | null;
 } | null {
-  const command = commands.find(entry => entry.owner === null && entry.placement &&
+  const command = commands.find(entry => entry.owner === null && entry.placement && (!commandId || entry.id === commandId) &&
     (entry.placement.conversationId === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
       (entry.spec.type === 'resume' && browser !== null && entry.placement.conversationId !== null &&
         chatHolders(entry.placement.conversationId).includes(browser))))));
@@ -9053,26 +9382,21 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
   // Exact tool attribution already owns this grant and consumes it on final/Stop.
   // Re-read it after storage awaits, rather than carrying a stale boolean or
   // maintaining a second blind-page clock beside the existing activity owner.
-  const hasCurrentWork = (): boolean => {
-    const grant = activeUntil.get(conversationId);
-    const now = Date.now();
-    return liveTurnIsCurrent(conversationId, now) || Boolean(grant?.sessionId === sessionId && grant.mcpBacked &&
-      !grant.thinkingFailed && grant.evidenceAt <= now && grant.until > now);
-  };
+  const hasCurrentWork = (): boolean => hasCurrentCompactionWork(conversationId, sessionId);
   if (!failedTurn && !hasCurrentWork()) return;
   compactionFilings.add(conversationId);
   try {
     const summary = await getSession(sessionId).catch(() => null);
-    if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(summary, hasCurrentWork())) return;
+    if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(summary, hasCurrentWork(), failedTurn)) return;
     if (await conversationWasSuperseded(conversationId)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
     // Re-read after the awaits: the turn may have ended, or a page may have filed by hand.
     const current = await getSession(sessionId);
-    if (!current || current.conversationId !== conversationId || current.endedAt !== null || current.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(current, hasCurrentWork())) return;
+    if (!current || current.conversationId !== conversationId || current.endedAt !== null || current.browserRecoveryDismissedAt !== undefined || !autoCompactionReady(current, hasCurrentWork(), failedTurn)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
     if ((!failedTurn && !hasCurrentWork()) || continuationForSession(sessionId) || goalFencedChat(conversationId) ||
         stopRequestedFor(conversationId) || !getConfig().compaction.auto || !automaticCompactionAllowed(current)) return;
-    const opened = await openContinuationNow(sessionId, conversationId, true);
+    const opened = await openContinuationNow(sessionId, conversationId, true, null, null, failedTurn);
     rememberToken(sessionId, opened.token);
     changed();
     logInfo(
@@ -9083,6 +9407,13 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
   } finally {
     compactionFilings.delete(conversationId);
   }
+}
+
+function hasCurrentCompactionWork(conversationId: string, sessionId: string): boolean {
+  const grant = activeUntil.get(conversationId);
+  const now = Date.now();
+  return liveTurnIsCurrent(conversationId, now) || Boolean(grant?.sessionId === sessionId && grant.mcpBacked &&
+    !grant.thinkingFailed && grant.evidenceAt <= now && grant.until > now);
 }
 
 /** File the shared outbox ticket, retaining only handled Off sources for explicit activation. */
@@ -9559,6 +9890,32 @@ interface Repair {
 const TURN_SCOPED_REPAIRS: ReadonlySet<Repair['reason']> = new Set(['unattributed', 'assistant-error']);
 
 const repairsInFlight = new Map<string, Repair>();
+const repairUnknownToolHold = new WeakMap<Repair, number>();
+
+/**
+ * Whether a handed browser repair must still wait for local tool execution.
+ *
+ * The ordinary `pendingTools` count deliberately includes calls whose chat is not proven yet;
+ * that is correct for compaction, but it used to let an unrelated anonymous call hold a page
+ * reload forever. Exact calls of this chat and approval cards still hold without a deadline.
+ * Unknown calls get the same three-minute grace as silence recovery. An unattributed incident
+ * already owns its opening timestamp, so its later handout does not restart that budget.
+ */
+function browserRecoveryToolHold(conversationId: string, repair: Repair): boolean {
+  if (repairsInFlight.get(conversationId) !== repair || repair.state !== 'handed') return false;
+  if (approvalCardWaiting(conversationId) || runningToolProgress(conversationId)) return true;
+  if (runningToolCalls(conversationId) === 0) return false;
+
+  const grant = repair.silenceGrant ?? activeUntil.get(conversationId);
+  const grantSince = grant?.sessionId === repair.sessionId ? unknownCallHold.get(grant) : undefined;
+  const incidentSince = repair.reason === 'unattributed' ? repair.attribution?.incident.startedAt : undefined;
+  const since = grantSince ?? incidentSince ?? repairUnknownToolHold.get(repair) ?? Date.now();
+  repairUnknownToolHold.set(repair, since);
+  // Share the same per-grant clock with the Continue outbox and silence watchdog.
+  if (grant?.sessionId === repair.sessionId && !unknownCallHold.has(grant)) unknownCallHold.set(grant, since);
+  return Date.now() - since < UNKNOWN_CALL_HOLD_MS;
+}
+
 /** Exact provider Retry-After deadline for conversation-history reads. It delays browser recovery; it never creates one. */
 const providerHistoryBackoffUntil = new Map<string, number>();
 /*
@@ -9729,7 +10086,7 @@ async function silenceRepairCurrent(conversationId: string, repair: Repair): Pro
     return !!watch && !!pickup && pickup.replyId === watch.replyId &&
       Date.now() >= pickup.listenUntil && Date.now() < watch.expiresAt &&
       (!pickup.queued ? !goalDraftBusy(conversationId) : true) &&
-      runningToolCalls(conversationId) === 0 && !continuationForSession(repair.sessionId) &&
+      !browserRecoveryToolHold(conversationId, repair) && !continuationForSession(repair.sessionId) &&
       pickupWatch.get(conversationId) === watch && repairsInFlight.get(conversationId) === repair;
   }
   if (repair.reason !== 'silence' || repair.state === 'done') return true;
@@ -9737,7 +10094,7 @@ async function silenceRepairCurrent(conversationId: string, repair: Repair): Pro
   const current = () => !!grant?.turnId && activeUntil.get(conversationId) === grant &&
     repairsInFlight.get(conversationId) === repair && !stopRequestedFor(conversationId) &&
     !isChatBlocked(conversationId) && !continuationForSession(repair.sessionId) &&
-    !silenceHeldByCalls(conversationId, grant);
+    !silenceHeldByCalls(conversationId, grant, Date.now(), true);
   if (!current()) return false;
   return await silenceSourceCurrent(conversationId, grant!) && current();
 }
@@ -11109,7 +11466,7 @@ const COMPACTION_PICKUPS: Record<CompactionPhase, { every: number; attempts: num
 };
 const compactionWatch = new Map<string, { token: string; releaseRefused?: string; phase: CompactionPhase; nextAt: number; attempts: number; backoffs?: number; told?: boolean; slow?: boolean; slowQueuedAt?: number; confirmedAt?: number; streamLost?: boolean; continuedFromSaved?: boolean }>();
 /**
- * Why the source page last stopped an automatic ticket's attempt before asking (#1643), by token.
+ * Why the page last stopped an automatic ticket before asking (#1643) or opening its Project, by token.
  * Kept until the next pickup lets the page try again, so the chat says it is held, not asking.
  */
 const compactionDeferrals = new Map<string, string>();
@@ -11483,7 +11840,7 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
     const session = await getSession(entry.sessionId);
     if (session?.conversationId !== entry.from || session.browserRecoveryDismissedAt !== undefined) continue;
     if (entry.automatic && !automaticCompactionAllowed(await getSession(entry.sessionId))) {
-      await cancelAutomaticResumesNow(entry.sessionId);
+      await cancelAutomaticResumesNow(entry.sessionId, 'automatic-policy');
       continue;
     }
     const phase = compactionPhaseOf(entry);
@@ -11498,6 +11855,12 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
     }
     const schedule = COMPACTION_PICKUPS[phase];
     if (now < watch.nextAt) continue;
+    // Also recover after a restart, a split journal batch or the last tool
+    // finishing without another page checkpoint, before spending a reload.
+    if (entry.state === 'awaiting-summary' && entry.askedAt !== null) {
+      const captured = await recoverRecordedSourceBrief(entry.from, entry.sessionId);
+      if (captured || continuationByToken(entry.token)?.state !== 'awaiting-summary') continue;
+    }
     // The handoff request is sent when the source turn has finished. While that turn still works,
     // a pickup only reloads a busy page and spends the budget: on 2026-10-12 an automatic ticket
     // filed mid-turn spent all ten pickups on a generating page, wrote "Trying to reload chat to
@@ -11577,7 +11940,7 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       // A Goal or Loop chat runs unattended: when a slowed burst too could not ask ChatGPT for a summary
       // (2026-11-01: it no longer served the chat at all), it goes on from the last saved summary in a new
       // chat of the same session, rather than waiting for someone to notice. One per ticket.
-      if ((watch.backoffs ?? 0) >= 1 && !watch.continuedFromSaved && await continueStuckFromSavedSummary(entry, watch)) continue;
+      if (entry.askedAt === null && (watch.backoffs ?? 0) >= 1 && !watch.continuedFromSaved && await continueStuckFromSavedSummary(entry, watch)) continue;
       if (entry.automatic && (watch.backoffs ?? 0) < AUTOMATIC_ASKING_RETRY_BURSTS) {
         // A threshold-created ticket is durable work, not a ten-minute liveness verdict. The
         // source can spend this whole first budget draining native/local work without ever
@@ -11588,17 +11951,23 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
         watch.backoffs = (watch.backoffs ?? 0) + 1;
         watch.nextAt = now + AUTOMATIC_ASKING_RETRY_PAUSE_MS;
         logInfo(
-          `bridge: compaction ticket ${entry.token.slice(0, 8)} still has no source Send after ${schedule.attempts} pickups — retaining automatic ticket and backing off`
+          `bridge: compaction ticket ${entry.token.slice(0, 8)} still has no ${entry.askedAt === null ? 'source Send' : 'confirmed source receipt'} after ${schedule.attempts} pickups — retaining automatic ticket and backing off`
         );
         continue;
       }
       // Ten minutes and five raised reloads without the prompt ever reaching ChatGPT. The
       // chat's tools were never fenced (that starts at the send), so nothing is stranded by
       // letting go; what would be stranded is the chat under a ticket it can never discharge.
-      compactionWatch.delete(entry.from);
-      if (repairsInFlight.get(entry.from)?.reason === 'compaction') repairsInFlight.delete(entry.from);
+      // A released dispatch is not a never-sent ticket. Keep its bounded
+      // waiting window rather than aborting on a possibly stale page report.
+      if (entry.askedAt !== null) {
+        watch.nextAt = now + schedule.every;
+        continue;
+      }
       try {
         if (!await abortContinuationSourceBeforeSendNow(entry.token, 'handoff_never_sent')) continue;
+        compactionWatch.delete(entry.from);
+        if (repairsInFlight.get(entry.from)?.reason === 'compaction') repairsInFlight.delete(entry.from);
         logWarn(
           `bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} was never sent after ${schedule.attempts} pickups — giving up`
         );
@@ -12263,6 +12632,8 @@ async function takePendingRepairs(
     ownSent?: Array<{ text: string; messageId: string }>;
     /** Raise the tab (or open the chat in front) before acting: a background tab is throttled. */
     focus: boolean;
+    /** Exact chat work or the bounded grace for a call whose owner is not yet known. */
+    recoveryToolHold: boolean;
     requiresClaim?: boolean;
     /** A silence repair whose confirmation files an automatic Continue, so an error page may be kept. */
     continueFollows?: boolean;
@@ -12359,6 +12730,7 @@ async function takePendingRepairs(
       {
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
+          recoveryToolHold: browserRecoveryToolHold(conversationId, repair),
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
           ...(repair.reason === 'silence' && recoveryInputAllowed(repair.sessionId, conversationId) ? { continueFollows: true } : {}) });
@@ -12513,7 +12885,7 @@ const repairHoldsLogged = new Set<string>();
  * pass. That is correct, but it used to be silent: a chat could show "Reload pending…" for as long
  * as the page stayed busy, and the log only proved that repairs were handed out (#820).
  */
-function noteRepairHeld(token: string, why: string | null): void {
+async function noteRepairHeld(token: string, why: string | null): Promise<void> {
   const reason = why && Object.hasOwn(REPAIR_HOLD_REASONS, why) ? why : 'unknown';
   const held = [...repairsInFlight].find(([, repair]) => repair.token === token);
   if (!held) return;
@@ -12526,6 +12898,16 @@ function noteRepairHeld(token: string, why: string | null): void {
   if (repairHoldsLogged.size > 500) for (const old of [...repairHoldsLogged].slice(0, 100)) repairHoldsLogged.delete(old);
   const [conversationId, repair] = held;
   logInfo(`bridge: the page held the ${repair.reason} repair for ${conversationId}: ${REPAIR_HOLD_REASONS[reason] ?? 'it gave no reason'}`);
+  // Silence repairs already re-offer their unclaimed token. Keep that authority
+  // and budget unchanged, but make a real draft veto visible instead of claiming
+  // that a reload is in progress for hours. The page still checks the draft
+  // again before every action; no draft or uncertain Send is overridden here.
+  if (reason === 'draft' && repair.reason === 'silence' && repair.state === 'handed' && !repair.claimed) {
+    await updateRepairProgress(conversationId, repair,
+      `Reload deferred: ${REPAIR_HOLD_REASONS[reason]}; COS will retry when safe.`);
+    if (repairsInFlight.get(conversationId) === repair && repair.state === 'handed' && !repair.claimed)
+      noticeChatStopped('Recovery slowed', 'A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.', repair.sessionId);
+  }
 }
 
 /** The page removed this app's own already-sent message from the message box before the repair (#2074). */
@@ -12731,15 +13113,15 @@ function clearUnattributedIncident(): void {
  * chat; if that does not work, it fails and says so, rather than leaving a job in a queue
  * for a tab that may open in an hour.
  */
-async function deliver(): Promise<void> {
+async function deliver(placementCollector: string | null = null): Promise<void> {
   try {
-    await deliverOne();
+    await deliverOne(placementCollector);
   } catch (err) {
     logWarn(`bridge command delivery failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-async function deliverOne(): Promise<void> {
+async function deliverOne(placementCollector: string | null): Promise<void> {
   tidyCommands();
   const command = nextDeliverable();
   if (!command) return;
@@ -12772,7 +13154,7 @@ async function deliverOne(): Promise<void> {
   // polling. Only that browser can put the new tab in the window the old one is in, and only
   // a tab it creates itself is guaranteed to be in a browser this extension is loaded in.
   try {
-    if (offerPlacement(command)) armPlacementFallback(command);
+    if (offerPlacement(command, placementCollector)) armPlacementFallback(command);
     else await openFreshChatInBrowser(command);
   } finally {
     scheduleDeliver();
@@ -13277,7 +13659,7 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
   // attached to the chat it is already in, which is the safe side of this failure.
   if (command.spec.type === 'resume') {
     const before = continuationByToken(command.spec.token);
-    const aborted = before ? abortContinuation(command.spec.token, why) : false;
+    const aborted = before ? abortContinuation(command.spec.token, why, 'browser-command-retired') : false;
     const after = continuationByToken(command.spec.token);
     if (!aborted && (after?.state === 'committing' || after?.state === 'committed')) {
       logWarn(`bridge: ${specKey(command.spec)} could not be cancelled after its commit boundary — ${why}`);
@@ -13418,12 +13800,12 @@ type AckStatus = 'sent' | 'failed';
  * receipt counts. In memory and bounded: after a restart a late receipt is refused as before.
  */
 type WorkerCommandSpec = Extract<CommandSpec, { type: 'worker' }>;
-interface LateStartCandidate { client: string; spec: WorkerCommandSpec; droppedAt: number; settling: Promise<[number, Record<string, unknown>]> | null }
+interface LateStartCandidate { client: string; spec: WorkerCommandSpec; droppedAt: number; settling: Promise<[number, Record<string, unknown>]> | null; cancelled: boolean; conversation?: string; cancelledResult?: ReturnType<typeof adoptLateWorker> }
 const lateStarts = new Map<string, LateStartCandidate>();
 const MAX_LATE_STARTS = 32;
 
-function noteLateStartCandidate(id: string, client: string, spec: WorkerCommandSpec): void {
-  lateStarts.set(id, { client, spec, droppedAt: Date.now(), settling: null });
+function noteLateStartCandidate(id: string, client: string, spec: WorkerCommandSpec, cancelled = false): void {
+  lateStarts.set(id, { client, spec, droppedAt: Date.now(), settling: null, cancelled });
   while (lateStarts.size > MAX_LATE_STARTS) lateStarts.delete(lateStarts.keys().next().value!);
 }
 
@@ -13435,8 +13817,12 @@ function lateStartFor(id: string): LateStartCandidate | null {
 
 /** One final answer per late receipt, durable before it is given, shared by a concurrent retry. */
 function settleLateStart(id: string, late: LateStartCandidate, conversation: string): Promise<[number, Record<string, unknown>]> {
+  if (late.conversation && late.conversation !== conversation) return Promise.resolve([409, { error: 'late_start_conversation_changed' }]);
+  late.conversation = conversation;
   late.settling ??= (async (): Promise<[number, Record<string, unknown>]> => {
-    const result = adoptLateWorker(late.spec.agent, conversation, late.spec.runId);
+    const result = late.cancelled
+      ? (late.cancelledResult ??= adoptLateWorker(late.spec.agent, conversation, late.spec.runId, true))
+      : adoptLateWorker(late.spec.agent, conversation, late.spec.runId);
     const adopted = result.outcome === 'adopted';
     if (adopted) {
       const opened = await specOrigin(late.spec);
@@ -13453,6 +13839,7 @@ function settleLateStart(id: string, late: LateStartCandidate, conversation: str
       completedAt: Date.now()
     };
     try {
+      if (late.cancelled && !(await persistAgentAuthorityNow())) throw new Error('worker retirement is not durable');
       await writeDurableNow(COMMANDS_STATE, commandSnapshot({ addReceipt: receipt }));
     } catch (err) {
       late.settling = null;
@@ -13514,6 +13901,13 @@ export function cancelWorkerCommands(reason: string, agent?: string, runId?: str
       (runId === undefined || command.spec.runId === runId)
   );
   if (doomed.length === 0) return 0;
+  // A claimed page may already have clicked Send. Recognize its late receipt without
+  // restoring an invitation that the user or its owner explicitly cancelled.
+  for (const command of doomed) {
+    if (command.spec.type === 'worker' && command.owner !== null && command.claimedAt !== null) {
+      noteLateStartCandidate(command.id, command.owner, command.spec, true);
+    }
+  }
   const dead = new Set(doomed.map((command) => command.id));
   commands = commands.filter((command) => !dead.has(command.id));
   const what = agent === undefined ? 'worker chat(s)' : `worker chat(s) for ${agent}`;
@@ -13576,7 +13970,9 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
     outcome: raw.outcome,
     committed: raw.committed,
     error: typeof raw.error === 'string' ? raw.error.slice(0, 200) : null,
-    completedAt: Number(raw.completedAt)
+    completedAt: Number(raw.completedAt),
+    ...(raw.stopTurn && typeof raw.stopTurn.sessionId === 'string' && typeof raw.stopTurn.turnId === 'string' ?
+      { stopTurn: { sessionId: raw.stopTurn.sessionId, turnId: raw.stopTurn.turnId } } : {})
   };
 }
 
@@ -13923,6 +14319,7 @@ export function workerBriefForTests(agent: string, task: string): string {
 }
 
 export function resetBridgeForTests(): void {
+  stopAdmissions.clear();
   resetApprovalWaits();
   clearCompanionDiagnostics();
   modelPickerDriftLogged.clear();
@@ -13954,6 +14351,7 @@ export function resetBridgeForTests(): void {
   refusalNoticedAt.clear();
   pickupWatch.clear();
   compactionWatch.clear();
+  compactionDeferrals.clear();
   retryingOpenings.clear();
   // Re-armed rather than cleared: the seam stands in for a process that has just started
   // serving, which is exactly what the fence measures. Clearing it would leave the watchdog
@@ -13978,6 +14376,7 @@ export function resetBridgeForTests(): void {
   externalExtension = null;
   cosExtensionSeenAt = null;
   resetBrowserProofForTests();
+  pendingBrowserPairing = null;
   announcedExtensions.clear();
   extensionBuildSeenAt.clear();
   versionWarned = false;

@@ -36,7 +36,7 @@ import { chatErrorMessageKey } from '../../shared/chat-error.js';
 import { continuedRequestTurn, effectiveFinalTurnId, overlappingRequestTurns, recordedRequestTurn, responseTurnId, turnOpenAt } from '../../shared/chronology.js';
 import { getConfig } from '../config.js';
 import { logInfo, logWarn } from '../logger.js';
-import { requestTraceNote } from './request-trace.js';
+import { requestTraceNote, traceStopRequest } from './request-trace.js';
 import { redactCredentialText } from '../redaction.js';
 import { currentCall, emptyEvidence, runningToolCalls, type CallEvidence } from '../mcp/call-context.js';
 import {
@@ -82,6 +82,8 @@ import {
   observeRequestCorrelations,
   onRequestCorrelation,
   requestCorrelation,
+  recordRequestPageTurn,
+  requestPageTurn,
   resetCorrelationRegistryForTests,
 } from './correlation.js';
 import { RESUME_CLAIM_WINDOW_MS, dispatchedResumeFromSession, dispatchedResumeMarkerIn, resumeOpeningChat } from './resume-gate.js';
@@ -919,6 +921,8 @@ function noteCallEvidence(
   turnId?: string
 ): boolean {
   if (fiberConversationId && fiberConversationId !== conversationId) {
+    for (const call of calls) if (call.requestId)
+      traceStopRequest(conversationId, call.requestId, 'recorder', 'rejected: foreign Fiber conversation');
     // Name the discarded ids. Without them this line says a batch was dropped but not
     // *which* calls it cost, so a chat whose every call lands in Unattributed activity
     // reads identically in the log to one that lost a single stale sighting — and the
@@ -953,6 +957,10 @@ function noteCallEvidence(
   let stored = false;
   for (const [index, call] of evidencedCalls.entries()) {
     const result = results[index]!;
+    if (turnId && (result === 'stored' || result === 'same'))
+      recordRequestPageTurn(call.requestId, sessionId, conversationId, turnId);
+    traceStopRequest(conversationId, call.requestId, 'recorder',
+      `owner=${result} offered=${turnId ?? 'none'} accepted=${requestPageTurn(call.requestId) ?? 'none'}`);
     if (result === 'refused') {
       // A note, not a problem. Nothing is lost when a claim is refused - the calls under this id
       // go on reaching the conversation that proved it - so this must not join the count of
@@ -999,6 +1007,18 @@ function noteCallEvidence(
     }
   }
   return stored;
+}
+
+/** Require an explicit page binding for this request and the current recorded turn. */
+export function liveRequestTurn(sessionId: string, conversationId: string, requestId: string): string | null {
+  const live = conversations.get(conversationId);
+  const owner = requestCorrelation(requestId);
+  const proven = requestPageTurn(requestId);
+  const sameSession = live?.sessionId === sessionId && owner?.sessionId === sessionId &&
+    owner.conversationId === conversationId;
+  traceStopRequest(conversationId, requestId, 'live-request-turn',
+    `sameSession=${sameSession} active=${live?.turnId ?? 'none'} proven=${proven ?? 'none'}`);
+  return sameSession && live?.turnId && proven === live.turnId ? live.turnId : null;
 }
 
 export function freshCallOrigin(tool: string, after: number, requestId: string | null = null): string | null {
@@ -2337,6 +2357,10 @@ export interface ChatObservation {
   apps?: import('../connector-identity.js').AppSighting[];
   /** request_trace only: where the page's stream named request ids (request-trace.ts, #1752). */
   traces?: import('./request-trace.js').RequestTrace[];
+  /** request_trace only: diagnostic scan state, never used for attribution. */
+  fiberScan?: string;
+  /** request_trace only: bounded MAIN-world shell extraction diagnostics. */
+  shellRequestTrace?: string;
   /** Current native selection evidence, not a historical message or requested worker model. */
   model?: string;
   reasoningEffort?: import('../../shared/session.js').ReasoningEffort;
@@ -3404,8 +3428,9 @@ export async function recordProgress(
   text: string,
   anchor?: { seq: number; time: number },
   turnId?: string | null,
-  finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number },
-  reason?: 'helper_stop_unverified'
+  finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number; goalCompletionRevision?: string },
+  reason?: 'helper_stop_unverified',
+  goalReleaseCurrent?: () => boolean
 ): Promise<{ seq: number; time: number } | null> {
   if (!recordingEnabled() || !progressId) return null;
   const time = anchor?.time ?? Date.now();
@@ -3423,7 +3448,7 @@ export async function recordProgress(
     ...(anchor ? { origin: anchor.seq } : {}),
     ...(turnId ? { turnId } : {}),
     message: await storeText(sessionId, text, 4000)
-  }).catch(() => null);
+  }, goalReleaseCurrent).catch(() => null);
   if (!event) return null;
   notifyChanged(sessionId);
   return anchor ?? { seq: event.seq, time };

@@ -1051,6 +1051,10 @@
         if (block.closest && (block.closest(TOOL) || block.closest(OWN_SURFACES))) continue;
         const parent = block.parentElement && block.parentElement.closest ? block.parentElement.closest(MARKDOWN) : null;
         if (parent && section.contains(parent)) continue;
+        // One consolidated native block can render two different DIL source
+        // messages after a steered Send. It is not an exact rendering of either.
+        if (new Set([...block.querySelectorAll('[data-dil-source-message-id]')]
+          .map(node => node.getAttribute('data-dil-source-message-id')).filter(Boolean)).size > 1) continue;
         blocks.push(block);
         blockSections.push(sectionAt);
       }
@@ -1916,87 +1920,185 @@
    * query (144961 / QH.C). Read published React values, never invoke store actions
    * or enumerate cached branches. The mounted owner and exact user id fence this
    * optional source before any message metadata can leave the helper. */
-  function shellLiveMapping(fiber, entry) {
+  function shellLiveMapping(fiber, entry, trace) {
     const user = entry.turn.items.find(item => item?.type === 'user-message');
     const userId = str(user?.messageId) || str(user?.serverMessageId);
-    if (!userId) return null;
+    if (!userId && !trace) return null;
     const snapshots = new Map();
     const inspected = new WeakSet();
     const value = (object, key) => object && typeof object === 'object'
       ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
     let conflict = false;
+    let exhausted = false;
+    let remainingCandidates = 2048;
+    let sawConversationOwner = false;
+    let sawSnapshotShape = false;
+    let sawTurnId = false;
+    let sawExactTurn = false;
+    let mappingLocation = '';
+    let turnsLocation = '';
+    let largeMemo = false;
+    let probeBudget = 4096;
+    // Diagnostic only. The renderer may publish the two halves in different
+    // slots. A matching user or turn in either half alone proves no ownership.
+    const probeShape = (candidate, location) => {
+      if (probeBudget <= 0 || !candidate || typeof candidate !== 'object') return;
+      probeBudget--;
+      const conversation = value(candidate, 'renderedConversation') || value(candidate, 'conversation');
+      const mapping = value(conversation, 'mapping') || value(candidate, 'mapping');
+      if (!mappingLocation && value(value(value(mapping, userId), 'message'), 'id') === userId)
+        mappingLocation = location + (conversation ? '-c' : '-d');
+      const turns = value(candidate, 'renderedTurns') || value(candidate, 'turns') || candidate;
+      if (!turnsLocation && Array.isArray(turns) && turns.length <= 4096 &&
+          turns.some(item => value(item, 'id') === entry.id && value(item, 'turn') === entry.turn))
+        turnsLocation = location;
+    };
     const inspect = candidate => {
       if (!candidate || typeof candidate !== 'object' || inspected.has(candidate)) return;
       inspected.add(candidate);
       const conversation = value(candidate, 'renderedConversation'), turns = value(candidate, 'renderedTurns');
       const mapping = value(conversation, 'mapping');
-      if (!mapping || !Array.isArray(turns) || turns.length > 4096 ||
-          turns.filter(turn => turn?.id === entry.id && turn.turn === entry.turn).length !== 1) return;
+      if (!mapping || !Array.isArray(turns) || turns.length > 4096) {
+        if (trace && probeBudget > 0) try {
+          probeShape(candidate, 'slot');
+          for (const key of ['state', 'data', 'value', 'current', 'snapshot', 'result']) {
+            const child = value(candidate, key);
+            if (child) probeShape(child, key);
+          }
+          if (Array.isArray(candidate)) {
+            for (let index = 0; index < Math.min(candidate.length, 8); index++)
+              probeShape(value(candidate, String(index)), 'tuple');
+          }
+        } catch { /* Diagnostic inspection must not change the evidence decision. */ }
+        return;
+      }
+      if (trace) sawSnapshotShape = true;
+      if (remainingCandidates-- <= 0) {
+        exhausted = true;
+        return;
+      }
+      const exactTurns = turns.filter(turn => {
+        if (turn?.id !== entry.id) return false;
+        if (trace) sawTurnId = true;
+        return turn.turn === entry.turn;
+      });
+      if (exactTurns.length !== 1) return;
+      if (trace) sawExactTurn = true;
+      // A diagnostic scan can identify the snapshot even when the renderer omitted
+      // the opening question. That alone does not prove its request ids.
+      if (!userId) return;
       const node = value(mapping, userId), message = value(node, 'message');
       if (value(node, 'id') !== userId || value(message, 'id') !== userId || message.author?.role !== 'user') return;
       const prior = snapshots.get(mapping);
       if (prior && prior.renderedConversation.current_node !== conversation.current_node) conflict = true;
       snapshots.set(mapping, candidate);
     };
-    let remaining = 2048;
-    for (let at = fiber, up = 0; at && up < MAX_CLIMB && remaining > 0; up++, at = at.return) {
+    // Compiler caches contain mostly dependencies and intermediate values. Bound their
+    // cheap traversal separately from actual snapshots, whose turn lists cost more to
+    // validate. Keep looking for conflicts even after the first exact snapshot.
+    let remainingHooks = 2048;
+    let remainingMemoSlots = 131_072;
+    scan: for (let at = fiber, up = 0; at && up < MAX_CLIMB; up++, at = at.return) {
       if (at.memoizedProps?.conversationId !== entry.conversationId) continue;
-      for (let hook = at.memoizedState; hook && remaining-- > 0; hook = hook.next) {
+      if (trace) sawConversationOwner = true;
+      for (let hook = at.memoizedState; hook; hook = hook.next) {
+        if (remainingHooks-- <= 0) { exhausted = true; break scan; }
         const state = value(hook, 'memoizedState');
-        inspect(state); if (Array.isArray(state)) inspect(state[0]);
+        inspect(state);
+        if (!exhausted && Array.isArray(state)) inspect(state[0]);
+        if (exhausted) break scan;
       }
       const data = at.updateQueue?.memoCache?.data;
-      if (!Array.isArray(data) || data.length > 32) continue;
+      if (!Array.isArray(data)) continue;
+      if (trace && data.length > 32) largeMemo = true;
+      // Charge the same scan budget for row headers and slots. An oversized
+      // row still has to be checked for exact snapshots and conflicts.
       for (const row of data) {
-        if (!Array.isArray(row) || row.length > 1024) continue;
-        for (const item of row) { if (--remaining < 0) break; inspect(item); }
+        if (remainingMemoSlots-- <= 0) { exhausted = true; break scan; }
+        if (!Array.isArray(row)) continue;
+        if (trace && row.length > 1024) largeMemo = true;
+        for (const item of row) {
+          if (remainingMemoSlots-- <= 0) { exhausted = true; break scan; }
+          inspect(item);
+          if (exhausted) break scan;
+        }
       }
     }
-    return conflict || snapshots.size > 1 || remaining <= 0 ? false : snapshots.values().next().value || null;
+    if (!userId) {
+      const reason = user ? 'opening-id-missing' : 'opening-item-missing';
+      trace.live = exhausted ? reason + '-budget' : sawExactTurn ? reason + '-exact' : reason;
+      return null;
+    }
+    if (trace) trace.live = conflict ? 'conflicting-current-node' : snapshots.size > 1 ? 'multiple-mappings' :
+      exhausted ? 'inspection-budget' : snapshots.size === 1 ? 'found' :
+      sawExactTurn ? 'absent-opening-user-unproven' : sawTurnId ? 'absent-turn-identity-unproven' :
+      sawSnapshotShape ? 'absent-turn-id-not-found' : sawConversationOwner ?
+        `shape-map-${mappingLocation || 'none'}-turns-${turnsLocation || 'none'}${largeMemo ? '-lim' : ''}` :
+      'absent-conversation-owner';
+    return conflict || snapshots.size > 1 || exhausted ? false : snapshots.values().next().value || null;
   }
   /** The renderer publishes its chosen current_node together with the very same
    * turn object. Follow parent links back to that turn's actual user, never pick
    * a child or import another branch. Untyped early messages contribute ids only. */
-  function shellCurrentPath(snapshot, entry) {
-    if (snapshot?.renderedTurns.at(-1)?.turn !== entry.turn) return [];
+  function shellCurrentPath(snapshot, entry, trace) {
+    const reject = reason => {
+      if (trace) trace.pathResult = reason;
+      return [];
+    };
+    if (snapshot?.renderedTurns.at(-1)?.turn !== entry.turn) return reject(snapshot ? 'not-latest' : 'no-live-mapping');
     const mapping = snapshot.renderedConversation.mapping, ids = [], seen = new Set();
     let id = snapshot.renderedConversation.current_node;
     for (let at = 0; at < MAX_ROWS && typeof id === 'string' && id.length <= MAX_TEXT && !seen.has(id); at++) {
       const node = Object.getOwnPropertyDescriptor(mapping, id)?.value, message = node?.message;
-      if (node?.id !== id || message?.id !== id) return [];
+      if (node?.id !== id || message?.id !== id) return reject('node-mismatch');
       seen.add(id); ids.push(id);
       if (message.author?.role === 'user') {
         const user = entry.turn.items.find(item => item?.type === 'user-message');
-        return id === (user?.messageId || user?.serverMessageId) && entry.turn.messageIds.every(value => seen.has(value))
-          ? ids.reverse() : [];
+        if (id !== (user?.messageId || user?.serverMessageId)) return reject('wrong-opening-user');
+        if (!entry.turn.messageIds.every(value => seen.has(value))) return reject('selected-off-path');
+        if (trace) trace.pathResult = 'ok';
+        return ids.reverse();
       }
       id = node.parent;
     }
-    return [];
+    return reject('no-opening-user');
   }
   /** #318 identified the history cache. Both sources project only explicitly named
    * messages. Typed public items own presentation; cache text cannot supply a final. */
-  function shellRequestMetadata(fiber, queries, shell, conversation, sightings = []) {
-    if (conversation.conflict) return [];
+  function shellRequestMetadata(fiber, queries, shell, conversation, sightings = [], trace) {
+    const reject = reason => {
+      if (trace) trace.result = reason;
+      return [];
+    };
     const entry = shell.entry;
     const ids = entry.turn.messageIds;
-    if (!Array.isArray(ids) || ids.length > MAX_ROWS || new Set(ids).size !== ids.length) return [];
+    if (trace && Array.isArray(ids)) trace.selected = Math.min(ids.length, 9999);
+    if (conversation.conflict) return reject('conversation-conflict');
+    if (!Array.isArray(ids)) return reject('selected-not-array');
+    if (ids.length > MAX_ROWS) return reject('selected-over-limit');
+    if (new Set(ids).size !== ids.length) return reject('duplicate-selected-id');
     let live;
-    try { live = shellLiveMapping(fiber, entry); } catch { return []; }
-    if (live === false) return [];
+    try { live = shellLiveMapping(fiber, entry, trace); } catch {
+      if (trace) trace.live = 'exception';
+      return reject('live-mapping-exception');
+    }
+    if (live === false) return reject('live-mapping-rejected');
     // A freshly submitted shell exchange can still carry only its provisional
     // local-chatgpt id while the page route already names the real conversation.
     // The mounted live mapping is independently fenced by this exact entry, turn
     // object and user message id, so retain its request metadata during that gap.
     // Cache metadata still requires the concrete server conversation join below.
-    if (!conversation.conversationId && !live) return [];
+    if (!conversation.conversationId && !live) return reject('no-conversation-or-live-mapping');
     const matches = conversation.conversationId ? queries.filter(query => Array.isArray(query?.queryKey) && query.queryKey.length === 2 &&
       query.queryKey[0] === 'chatgpt-conversation' && query.queryKey[1] === conversation.conversationId) : [];
-    if (matches.length > 1) return [];
+    if (matches.length > 1) return reject('multiple-cache-queries');
     const data = matches[0]?.state?.data;
-    if (data?.conversation_id && data.conversation_id !== conversation.conversationId) return [];
-    const mapping = live?.renderedConversation?.mapping || data?.mapping;
-    if (!mapping || typeof mapping !== 'object') return [];
+    if (data?.conversation_id && data.conversation_id !== conversation.conversationId) return reject('cache-conversation-mismatch');
+    const liveMapping = live?.renderedConversation?.mapping;
+    const mapping = liveMapping || data?.mapping;
+    if (trace) trace.mapping = !mapping || typeof mapping !== 'object' ? 'absent' :
+      (liveMapping ? 'live' : 'cache');
+    if (!mapping || typeof mapping !== 'object') return reject('no-mapping');
     const out = [];
     const publicBudget = { remaining: MAX_TURN_TEXT };
     const selected = new Set(ids);
@@ -2033,13 +2135,15 @@
             toolName(path) !== call.tool) continue;
         for (const key of ['request_id', 'working_turn_id', 'turn_exchange_id']) {
           const a = str(invocation.metadata?.[key]), b = str(result.metadata?.[key]);
-          if (a && b && a !== b) return [];
+          if (a && b && a !== b) return reject(`invocation-result-${key.replaceAll('_', '-')}-mismatch`);
         }
         invocationIds.add(call.messageId);
       }
       reference.metadataId = reference.id;
     }
-    for (const id of new Set([...ids, ...invocationIds, ...shellCurrentPath(live, entry)])) {
+    const currentPath = shellCurrentPath(live, entry, trace);
+    if (trace) trace.currentPath = currentPath.length;
+    for (const id of new Set([...ids, ...invocationIds, ...currentPath])) {
       if (typeof id !== 'string' || !id || id.length > MAX_TEXT || !own.call(mapping, id)) continue;
       const node = Object.getOwnPropertyDescriptor(mapping, id)?.value, message = node?.message;
       if (node?.id !== id || message?.id !== id) continue;
@@ -2048,7 +2152,7 @@
       const request = str(message.metadata?.request_id), cached = data?.mapping?.[id]?.message;
       if (live && cached?.id === id && request && cached.metadata?.request_id && cached.metadata.request_id !== request) {
         sightings.length = 0;
-        return [];
+        return reject('live-cache-request-id-mismatch');
       }
       const publicMessage = selected.has(id) && message.author?.role === 'assistant' && !hiddenMessage(message) &&
         message.metadata?.is_visually_hidden_reasoning_group !== true && message.metadata?.summary_type !== 'raw_cot';
@@ -2066,6 +2170,10 @@
     // the result rows of this turn's own request ids anywhere in the mapping; bounded, ids only.
     const turnRequests = new Set();
     for (const entry of out) if (entry.metadata.request_id) turnRequests.add(entry.metadata.request_id);
+    if (trace) {
+      trace.requests = turnRequests.size;
+      trace.result = 'ok';
+    }
     if (turnRequests.size && sightings.length < 50) {
       const known = new Set(sightings.map(sighting => `${sighting.requestId} ${sighting.appId}`));
       let visited = 0;
@@ -2080,6 +2188,7 @@
         }
       }
     }
+    if (live) shell.liveMapping = live;
     return out;
   }
   /** Public shell titles/preambles have no ids of their own. Their selected source
@@ -2143,6 +2252,81 @@
       reference?.type === 'dil' && id && reference.source_message_id === id &&
       typeof reference.model_dil_v2?.fallbackMarkdown === 'string' && reference.model_dil_v2.fallbackMarkdown.trim());
     return own.length === 1 ? unescapeFallbackMarkdown(own[0].model_dil_v2.fallbackMarkdown).slice(0, MAX_RENDERED_TEXT) : content;
+  }
+  /**
+   * A steered handoff can be rendered inside the old final_answer item with two
+   * DIL source ids. The old item's id is not authority for the new brief. Require
+   * the selected, live native message tree to prove both questions, and use only
+   * the public typed reference naming the new native final (never DOM prose or
+   * cached history). Without that proof leave the terminal unconfirmed.
+   */
+  function separateMergedHandoffFinal(shell, section, conversation) {
+    const entry = shell.entry, oldId = shell.endMessageId;
+    if (!oldId || entry.turn.status !== 'complete') return;
+    const users = entry.turn.items.filter(item => item?.type === 'user-message');
+    const latest = users.at(-1);
+    const tokenOf = value => typeof value === 'string'
+      ? /^\s*(?:\\?\[){2}CLF\\?-HANDOFF\\?:((?:[A-Za-z0-9]|\\?[_-]){16,64})(?:\\?\]){2}\\?(?:\s|$)/.exec(value)?.[1].replace(/\\/g, '') : undefined;
+    const token = tokenOf(latest?.message);
+    if (users.length < 2 || !token) return;
+    const item = entry.turn.items.find(item => item?.type === 'assistant-message' &&
+      item.phase === 'final_answer' && item.messageId === oldId);
+    if (!item) return;
+    const blocks = [...section.querySelectorAll('[data-markdown-text-style="assistant-message"]')]
+      .filter(block => block.closest('[data-turn-key]') === section && !block.closest(OWN_SURFACES));
+    const mixed = blocks.map(block => ({
+      block, ids: [...new Set([...block.querySelectorAll('[data-dil-source-message-id]')]
+        .map(node => node.getAttribute('data-dil-source-message-id')).filter(Boolean))]
+    })).filter(block => block.ids.length > 1 && block.ids.includes(oldId));
+    if (!mixed.length) return;
+    const old = shell.messages.find(message => message.id === oldId && message.author?.role === 'assistant');
+    if (old) old.end_turn = false;
+    shell.endMessageId = null;
+    // Never stamp a combined slot as the exact presentation of one message.
+    shell.slots = shell.slots.filter(slot => !mixed.some(({ block }) => slot.node.contains(block)));
+    const live = shell.liveMapping, anchor = str(latest.messageId) || str(latest.serverMessageId);
+    const currentId = str(live?.renderedConversation?.current_node);
+    if (!old || conversation.conflict || !conversation.conversationId || !anchor ||
+        live?.renderedTurns.at(-1)?.turn !== entry.turn || !currentId || currentId === oldId ||
+        mixed.length !== 1 || mixed[0].ids.length !== 2 || !mixed[0].ids.includes(currentId) ||
+        !Array.isArray(entry.turn.messageIds) || ![oldId, anchor, currentId].every(id => entry.turn.messageIds.includes(id)) ||
+        shell.messages.some(message => message.id === currentId)) return;
+    const mapping = live.renderedConversation.mapping;
+    const nodeAt = id => {
+      const node = id && Object.getOwnPropertyDescriptor(mapping, id)?.value;
+      return node?.id === id && node.message?.id === id ? node : null;
+    };
+    const questionOf = id => {
+      const seen = new Set();
+      for (let at = 0; at < MAX_ROWS && id && !seen.has(id); at++) {
+        seen.add(id);
+        const node = nodeAt(id);
+        if (!node) return null;
+        if (node.message.author?.role === 'user') return node.message;
+        id = str(node.parent);
+      }
+      return null;
+    };
+    const prior = questionOf(oldId), current = questionOf(currentId);
+    const native = nodeAt(currentId)?.message;
+    if (!prior || !users.slice(0, -1).some(user => (str(user.messageId) || str(user.serverMessageId)) === prior.id) ||
+        current?.id !== anchor || tokenOf(authoredText(current)) !== token ||
+        native?.author?.role !== 'assistant' || channelOf(native) !== 'final' ||
+        hiddenMessage(native) || (native.recipient && native.recipient !== 'all') ||
+        native.end_turn !== true || native.status !== 'finished_successfully') return;
+    const content = item.content;
+    if (typeof content !== 'string' || !ONLY_CONTENT_REFERENCES.test(content)) return;
+    const refs = Array.isArray(item.contentReferences) ? item.contentReferences : [];
+    const exact = refs.filter(ref => ref?.type === 'dil' && ref.source_message_id === currentId);
+    if (exact.length !== 1 || !content.includes(`source_message_id="${currentId}"`)) return;
+    const fallback = exact[0].model_dil_v2?.fallbackMarkdown;
+    if (typeof fallback !== 'string' || !fallback.trim() || fallback.length > MAX_RENDERED_TEXT) return;
+    const text = unescapeFallbackMarkdown(fallback);
+    if (!text.trim()) return;
+    shell.messages.push({ id: currentId, author: { role: 'assistant' },
+      content: { content_type: 'text', parts: [text] }, channel: 'final',
+      end_turn: true, status: 'finished_successfully', create_time: native.create_time, metadata: {} });
+    shell.endMessageId = currentId;
   }
   /** A display formula longer than this is not looked for; its lines are read as plain text. */
   const MAX_FORMULA_LINES = 400;
@@ -2488,7 +2672,7 @@
     return false;
   }
 
-  function turnsOf(scanToken) {
+  function turnsOf(scanToken, shellRequestTraces) {
     const out = [];
     let sections;
     try {
@@ -2573,7 +2757,14 @@
         const queries = shell ? shellQueries(fiber) : [];
         const conversation = shell ? shellConversation(queries, shell.entry.conversationId, conversationEvidenceOf(fiber)) : conversationEvidenceOf(fiber);
         const shellSightings = [];
-        const metadata = shell ? shellRequestMetadata(fiber, queries, shell, conversation, shellSightings) : messages;
+        let shellTrace;
+        if (shell && shellRequestTraces) {
+          shellTrace = { turnId: shell.entry.id, result: 'interrupted', live: 'not-checked', mapping: 'not-checked',
+            selected: -1, currentPath: -1, pathResult: 'not-checked', requests: 0 };
+          shellRequestTraces.push(shellTrace);
+        }
+        const metadata = shell ? shellRequestMetadata(fiber, queries, shell, conversation, shellSightings, shellTrace) : messages;
+        if (shell) separateMergedHandoffFinal(shell, section, conversation);
         const requests = requestIdsOf(metadata);
         if (shell) for (const call of calls) {
           const invocation = metadata.find(message => message.id === call.messageId);
@@ -2787,7 +2978,7 @@
    * agree on which descriptor belongs to which row without relying on both querying the
    * DOM at the same instant — React can re-render between the two.
    */
-  function scan(nonce) {
+  function scan(nonce, traceShellRequests) {
     // The existing scan also refreshes mounted-picker evidence; no new poll timer.
     try { pickerSnapshot(); } catch { /* An unknown picker cannot affect recording. */ }
     try { temporaryModeSnapshot(); } catch { /* Unknown mode leaves no stamp, never a false one. */ }
@@ -2797,6 +2988,7 @@
     // A stamp from scan N is therefore unusable against descriptors from scan N+1 even when
     // React leaves the old DOM node mounted and both scans happen to use index 0.
     const scanToken = nonce;
+    const shellRequestTraces = traceShellRequests ? [] : undefined;
     const rows = [];
     let turns = [];
     let scanOk = true;
@@ -2830,12 +3022,12 @@
     }
     // Row stamps must exist before native activity projection excludes connectors.
     try {
-      turns = turnsOf(scanToken);
+      turns = turnsOf(scanToken, shellRequestTraces);
     } catch {
       turns = [];
       scanOk = false;
     }
-    post({ source: REPLY, nonce, scanToken, v: VERSION, scanOk, rows, turns }, location.origin);
+    post({ source: REPLY, nonce, scanToken, v: VERSION, scanOk, rows, turns, shellRequestTraces }, location.origin);
   }
 
   /**
@@ -3064,49 +3256,90 @@
   /**
    * What reading one connector's declarations back from the page may cost (#864 follow-up).
    *
-   * The app publishes at most 250,000 UTF-8 bytes of Plugins declarations
-   * (src/main/plugins/exposure.ts). copySchema charges each character as three bytes, the
-   * worst case, plus key overhead, so the old 280,000 rejected anything above roughly 93 KB of
-   * text: a Unity plugin's 82 tools (about 116 KB) made every Plugins refresh fail with an
-   * unreadable settings card. Three times the publication budget, with room for key overhead,
-   * reads back everything the app can publish; the isolated world and the app still cap the
-   * projected JSON at 300,000 characters.
+   * External publication is configurable up to 8 MiB; allow bounded framing
+   * and local exec overhead. Count serialized UTF-8 bytes, not an estimate
+   * that rejects compact numeric arrays. Retain depth and node guards.
    */
   const PLUGIN_SCHEMA_READ_BYTES = 900000;
-  // A dense numeric array can fit the 250,000-byte publication limit with
-  // many more than 20,000 nodes. Only external Plugins get this read budget;
-  // the downstream 300,000-character and 257-tool limits remain unchanged.
-  const pluginSchemaBudget = externalPlugins => ({
-    bytes: PLUGIN_SCHEMA_READ_BYTES,
-    nodes: externalPlugins ? 150000 : 20000,
-    externalPlugins
-  });
+  const EXTERNAL_PLUGIN_SCHEMA_BYTES = 8 * 1024 * 1024 + 65536;
+  function pluginSchemaBudget(external) {
+    return external ? { bytes: EXTERNAL_PLUGIN_SCHEMA_BYTES, nodes: EXTERNAL_PLUGIN_SCHEMA_BYTES } :
+      { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+  }
+  function schemaJsonBytes(value) {
+    if (typeof value !== 'string') return String(value).length;
+    // Count only primitive JSON encoding, without serializing page objects.
+    // Include quotes, escapes and well-formed JSON's lone-surrogate escapes.
+    let bytes = 2;
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c === 34 || c === 92 || c === 8 || c === 9 || c === 10 || c === 12 || c === 13) bytes += 2;
+      else if (c < 32) bytes += 6;
+      else if (c < 128) bytes++;
+      else if (c < 2048) bytes += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+        bytes += 4; i++;
+      } else if (c >= 0xd800 && c <= 0xdfff) bytes += 6;
+      else bytes += 3;
+    }
+    return bytes;
+  }
+
+  function projectedPluginTools(actions, external, descriptionOf) {
+    const budget = pluginSchemaBudget(external);
+    if (external) budget.bytes -= Math.max(0, actions.length - 1) + 2;
+    return actions.map(action => {
+      const name = action.name;
+      if (typeof name !== 'string' || !NAME.test(name)) throw new Error('schema_name');
+      if (external) {
+        // Exact framing of the projected object, in addition to its three values.
+        budget.bytes -= '{"name":,"description":,"inputSchema":}'.length + schemaJsonBytes(name);
+        if (budget.bytes < 0) throw new Error('schema_bound');
+      }
+      return { name, description: copySchema(descriptionOf(action), budget), inputSchema: copySchema(action.params, budget) };
+    });
+  }
 
   function copySchema(value, budget, depth = 0) {
     if (depth > 32 || --budget.nodes < 0) throw new Error('schema_bound');
     const spend = bytes => { budget.bytes -= bytes; if (budget.bytes < 0) throw new Error('schema_bound'); };
     if (value === null) { spend(4); return null; }
-    if (typeof value === 'string') { spend(value.length * 3 + 2); return value; }
-    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
-      // Only a finite number or boolean reaches this branch. Its primitive
-      // string length is its JSON length, without serializing a page object.
-      spend(budget.externalPlugins ? String(value).length : 32); return value;
+    if (typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      spend(schemaJsonBytes(value)); return value;
     }
     if (!value || typeof value !== 'object') throw new Error('schema_shape');
     if (Array.isArray(value)) {
       if (value.length > budget.nodes) throw new Error('schema_bound');
-      spend(value.length + 2); return value.map(item => copySchema(item, budget, depth + 1));
+      spend(Math.max(0, value.length - 1) + 2);
+      const result = [];
+      for (let i = 0; i < value.length; i++) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+        if (!descriptor || !('value' in descriptor)) throw new Error('schema_accessor');
+        result.push(copySchema(descriptor.value, budget, depth + 1));
+      }
+      return result;
     }
     const keys = Object.keys(value);
     if (keys.length > budget.nodes) throw new Error('schema_bound');
     const result = Object.create(null);
+    spend(Math.max(0, keys.length - 1) + 2);
     for (const key of keys) {
-      spend(key.length * 3 + 4);
+      spend(schemaJsonBytes(key) + 1);
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !('value' in descriptor)) throw new Error('schema_accessor');
       result[key] = copySchema(descriptor.value, budget, depth + 1);
     }
     return result;
+  }
+
+  // A management card can reuse its connected DOM buttons while moving or
+  // removing the native Refresh action. The mark belongs to this observation,
+  // not to a previous role of the same element.
+  function markPluginRefreshControl(appId, control) {
+    for (const marked of document.querySelectorAll('[data-clf-plugin-refresh]')) {
+      if (marked !== control) marked.removeAttribute('data-clf-plugin-refresh');
+    }
+    if (control && control.getAttribute('data-clf-plugin-refresh') !== appId) control.setAttribute('data-clf-plugin-refresh', appId);
   }
 
   /**
@@ -3151,14 +3384,13 @@
     // A sanity bound, not a catalog: the app's own Core and Desktop declare a few dozen tools at most
     // (Windows Desktop 24 in 2.1.44, which the old bound of 16 refused, #1763); Plugins holds every
     // enabled external plugin's tools. A test keeps 64 above what Core and Desktop declare.
-    if ((!connector.actions.length && !externalPlugins) || connector.actions.length > (externalPlugins ? 257 : 64)) return null;
-    const budget = pluginSchemaBudget(externalPlugins);
+    if ((!connector.actions.length && !externalPlugins) || connector.actions.length > (externalPlugins ? 2049 : 64)) return null;
     // Measured 2026-09-27: this page sends `description_model: ""` rather than null, so `??`
     // read every declaration as empty and no refresh could ever match the published schema.
-    const tools = connector.actions.map(action => ({ name: action.name, description: copySchema(action.description_model || action.description, budget), inputSchema: copySchema(action.params, budget) }));
+    const tools = projectedPluginTools(connector.actions, externalPlugins, action => action.description_model || action.description);
     if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
         new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
-    if (control && control.getAttribute('data-clf-plugin-refresh') !== appId) control.setAttribute('data-clf-plugin-refresh', appId);
+    markPluginRefreshControl(appId, control);
     // `settled`: the actions arrive in the same response as the connector itself, so an empty
     // list here is the installed state (a stale Plugins connector), not a list still loading.
     const tunnelId = typeof connector.tunnel_id === 'string' && /^tunnel_[a-zA-Z0-9]{8,80}$/.test(connector.tunnel_id) ? connector.tunnel_id : null;
@@ -3197,9 +3429,8 @@
         if (observedActions) return null;
         observedActions = props.actions;
         const externalPlugins = pluginsConnectorApp(props.connector.name, props.connector.id);
-        if ((!props.actions.length && !externalPlugins) || props.actions.length > (externalPlugins ? 257 : 64) || typeof props.connector.name !== 'string') return null;
-        const budget = pluginSchemaBudget(externalPlugins);
-        const tools = props.actions.map(action => ({ name: action.name, description: copySchema(action.description_model ?? action.description, budget), inputSchema: copySchema(action.params, budget) }));
+        if ((!props.actions.length && !externalPlugins) || props.actions.length > (externalPlugins ? 2049 : 64) || typeof props.connector.name !== 'string') return null;
+        const tools = projectedPluginTools(props.actions, externalPlugins, action => action.description_model ?? action.description);
         if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
             new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
         result = { appId: route[1], connectorName: props.connector.name.slice(0, 100),
@@ -3209,7 +3440,7 @@
     if (!result || !observedCard) return null;
     // Stamp only the native button wired to this connector's header action. Never
     // invoke page callbacks; the isolated world still owns the durable claim and click.
-    if (control && control.getAttribute('data-clf-plugin-refresh') !== route[1]) control.setAttribute('data-clf-plugin-refresh', route[1]);
+    markPluginRefreshControl(route[1], control);
     return { ...result, refreshAvailable: !!control };
   }
 
@@ -3413,7 +3644,7 @@
       return;
     }
     try {
-      scan(nonce);
+      scan(nonce, data.traceShellRequests === true);
     } catch {
       try {
         post({ source: REPLY, nonce, scanToken: nonce, v: VERSION, scanOk: false, rows: [], turns: [] }, location.origin);

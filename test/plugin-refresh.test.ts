@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 const wake = vi.hoisted(() => vi.fn());
 vi.mock('../src/main/browser-wake.js', () => ({ wakeBrowserWork: wake }));
-import { initDurableStore, resetDurableForTests, readDurable, writeDurableNow } from '../src/main/durable.js';
+import { initDurableStore, resetDurableForTests, readDurable, writeDurableNow, flushDurable } from '../src/main/durable.js';
 import { PLUGIN_REFRESH_FAILURE_LIMIT, beginPluginToolCall, authorizedPluginRefreshPublications, consumeRequestedPluginRefreshStartup, hasRequestedPluginRefresh, requestPluginRefreshes, confirmedPluginSchemas, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh, pendingPluginRefreshes, pluginRefreshPublications, pluginRefreshStatuses, pluginRefreshUnreadable, resetPluginRefreshLedger, publishPluginSurface, rearmPluginRefresh, resetPluginRefreshForTests, setPluginRefreshTunnelGraceForTests, PLUGIN_REFRESH_TUNNEL_GRACE_MS, unpublishPluginSurface } from '../src/main/plugin-refresh.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 import { APP_VERSION } from '../src/main/version.js';
@@ -22,6 +22,356 @@ const publish = (version = '1', declarations = tools) => { publishPluginSurface(
 const publishPlugins = (declarations: PluginToolSchema[]) => { publishPluginSurface('plugins', 'Chat On Steroids Plugins', '1', 'Instructions', declarations); vi.advanceTimersByTime(20_000); };
 const claim = (request: { id: string }, declarations = [{ ...tools[0]!, description: 'Older declaration' }]) => claimPluginRefresh({ ...request, appId, connectorName: 'Chat On Steroids Core', tools: declarations });
 const consumeStartup = consumeRequestedPluginRefreshStartup;
+it.each([true, false])('does not spend a denied claim when maintenance starts during the durable write (automatic=%s)', async automatic => {
+  const full = [{ ...tools[0]!, name: 'Paint' }, { ...tools[0]!, name: 'Other' }];
+  const reduced = [full[1]!];
+  publishPlugins(full);
+  if (!automatic) await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(automatic))[0]!;
+  const input = { ...first, appId, tools: full.map(tool => ({ ...tool, description: 'Old contract' })) };
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', reduced, true);
+  });
+  try { expect(await claimPluginRefresh(input, automatic)).toBe(false); }
+  finally { duringSave.mockRestore(); }
+  expect((await readDurable('plugin-refresh') as any[])[0].attempted).toBe(false);
+  expect(await pendingPluginRefreshes(automatic)).toEqual([]);
+  expect(await failPluginRefresh({ id: first.id, error: 'Late denial report' })).toBe(false);
+  publishPluginSurface('plugins', first.connectorName, '1', '', full, false);
+  vi.advanceTimersByTime(20_000);
+  const retry = (await pendingPluginRefreshes(automatic))[0]!;
+  expect(retry.id).not.toBe(first.id);
+  expect(await failPluginRefresh({ id: first.id, error: 'Late denial after release' })).toBe(false);
+  expect(retry.tools).toEqual(full);
+  expect(await claimPluginRefresh({ ...input, id: retry.id }, automatic)).toBe(true);
+  expect(await completePluginRefresh({ ...retry, appId, tools: full })).toBe(true);
+  expect(await pendingPluginRefreshes(automatic)).toEqual([]);
+});
+
+it.each(['same', 'changed', 'left-disabled'] as const)('retains explicit Refresh requested during maintenance with automatic off (%s)', async outcome => {
+  const full = [{ ...tools[0]!, name: 'Paint' }, { ...tools[0]!, name: 'Other' }];
+  const reduced = [full[1]!];
+  publishPlugins(full);
+  const first = (await pendingPluginRefreshes())[0]!;
+  const connectorName = first.connectorName;
+  expect(await claimPluginRefresh({ ...first, appId, tools: full.map(tool => ({ ...tool, description: 'Old contract' })) })).toBe(true);
+  await failPluginRefresh({ id: first.id, error: 'Unconfirmed refresh' });
+  publishPluginSurface('plugins', connectorName, '1', '', reduced, true);
+  vi.advanceTimersByTime(120_000);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  expect(await pendingPluginRefreshes(false)).toEqual([]);
+  expect(await authorizedPluginRefreshPublications(false)).toEqual([]);
+  const final = outcome === 'same' ? full : outcome === 'changed'
+    ? [{ ...full[0]!, description: 'New schema' }, full[1]!] : reduced;
+  publishPluginSurface('plugins', connectorName, '1', '', final, false);
+  vi.advanceTimersByTime(20_000);
+  const pending = await pendingPluginRefreshes(false);
+  expect(pending).toHaveLength(1);
+  const retry = pending[0]!;
+  expect(retry.tools).toEqual(final);
+  expect(retry.id).not.toBe(first.id);
+  expect(retry.observeOnly === true).toBe(outcome === 'same');
+  expect(await claimPluginRefresh({ ...retry, appId, tools: final, alreadyCurrent: true }, false)).toBe(true);
+  expect(await pendingPluginRefreshes(false)).toEqual([]);
+  expect(await hasRequestedPluginRefresh()).toBe(false);
+  publishPlugins([{ ...final[0]!, description: 'Unrelated later edit' }]);
+  expect(await pendingPluginRefreshes(false)).toEqual([]);
+});
+
+it.each([false, true])('fences claim or current observation when a whole same-schema hold fits inside save (current=%s)', async alreadyCurrent => {
+  publishPlugins(tools);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(false))[0]!;
+  const input = { ...first, appId, alreadyCurrent, tools: alreadyCurrent ? tools : [{ ...tools[0]!, description: 'Old' }] };
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, true);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+  });
+  try { expect(await claimPluginRefresh(input, false)).toBe(false); }
+  finally { duringSave.mockRestore(); }
+  expect(confirmedPluginSchemas()).toEqual({});
+  expect((await readDurable('plugin-refresh') as any[])[0]).toMatchObject({ attempted: false, completedSchemaId: null });
+  resetPluginRefreshForTests();
+  publishPlugins(tools);
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(retry.id).not.toBe(first.id);
+  expect(await claimPluginRefresh({ ...input, id: retry.id }, false)).toBe(true);
+});
+
+it('retains the held explicit request through a restart and binds it only after the final debounce', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  expect(await claimPluginRefresh({ ...first, appId, tools, alreadyCurrent: true })).toBe(true);
+  publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  expect(await hasRequestedPluginRefresh()).toBe(true);
+  resetPluginRefreshForTests();
+  publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  vi.advanceTimersByTime(120_000);
+  expect(await pendingPluginRefreshes(false)).toEqual([]);
+  publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+  expect(await pendingPluginRefreshes(false)).toEqual([]);
+  vi.advanceTimersByTime(20_000);
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(retry).toMatchObject({ tools, appId, observeOnly: true });
+  expect(await claimPluginRefresh({ ...retry, appId, tools, alreadyCurrent: true }, false)).toBe(true);
+  expect(await hasRequestedPluginRefresh()).toBe(false);
+});
+
+it('preserves an exact explicit debounce request across a temporary maintenance catalog', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  const final = [{ ...tools[0]!, description: 'New stable declaration' }];
+  publishPluginSurface('plugins', first.connectorName, '1', '', final);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  vi.advanceTimersByTime(120_000);
+  expect(pluginRefreshPublications()[0]?.tools).toEqual(final);
+  expect(await pendingPluginRefreshes(false)).toEqual([]);
+  publishPluginSurface('plugins', first.connectorName, '1', '', final, false);
+  vi.advanceTimersByTime(20_000);
+  expect((await pendingPluginRefreshes(false))[0]?.tools).toEqual(final);
+});
+
+it('does not turn an unsuccessful claim write into a later consumed browser permission', async () => {
+  publishPlugins(tools);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(false))[0]!;
+  const input = { ...first, appId, tools: [{ ...tools[0]!, description: 'Old' }] };
+  const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('Disk full'));
+  try { await expect(claimPluginRefresh(input, false)).rejects.toThrow('Disk full'); }
+  finally { rename.mockRestore(); }
+  await flushDurable();
+  expect((await readDurable('plugin-refresh') as any[])[0].attempted).toBe(false);
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(await claimPluginRefresh({ ...input, id: retry.id }, false)).toBe(true);
+});
+
+it('does not accept a confirmation whose durable write overlaps a same-schema maintenance round', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  expect(await claimPluginRefresh({ ...first, appId, tools: [{ ...tools[0]!, description: 'Old' }] })).toBe(true);
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, true);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+  });
+  try { expect(await completePluginRefresh({ ...first, appId, tools })).toBe(false); }
+  finally { duringSave.mockRestore(); }
+  expect(confirmedPluginSchemas()).toEqual({});
+  const retry = (await pendingPluginRefreshes())[0]!;
+  expect(retry).toMatchObject({ appId, observeOnly: true, tools });
+  expect(await claimPluginRefresh({ ...retry, appId, tools, alreadyCurrent: true })).toBe(true);
+});
+
+it('keeps a deferred explicit request across a held disconnect, but not across a different tunnel', async () => {
+  const original = configOwner.getConfig();
+  let tunnelId = 'tunnel_hold000000000001';
+  const get = vi.spyOn(configOwner, 'getConfig').mockImplementation(() => ({ ...original, tunnel: { ...original.tunnel, kind: 'openai', pluginsTunnelId: tunnelId } }));
+  try {
+    publishPlugins(tools);
+    const first = (await pendingPluginRefreshes())[0]!;
+    publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+    unpublishPluginSurface('plugins', true);
+    await requestPluginRefreshes(APP_VERSION, ['plugins']);
+    expect(await hasRequestedPluginRefresh()).toBe(true);
+    expect(await pendingPluginRefreshes(false)).toEqual([]);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+    expect((await pendingPluginRefreshes(false))[0]?.tools).toEqual(tools);
+    publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+    await requestPluginRefreshes(APP_VERSION, ['plugins']);
+    tunnelId = 'tunnel_hold000000000002';
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+    expect(await pendingPluginRefreshes(false)).toEqual([]);
+    expect(await hasRequestedPluginRefresh()).toBe(false);
+  } finally { get.mockRestore(); }
+});
+
+it('retains an unissued explicit request when another hold interrupts binding the first settled schema', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  const b = [{ ...tools[0]!, description: 'Stable B' }];
+  const c = [{ ...tools[0]!, description: 'Stable C' }];
+  publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  publishPluginSurface('plugins', first.connectorName, '1', '', b, false);
+  vi.advanceTimersByTime(20_000);
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  });
+  try { expect(await pendingPluginRefreshes(false)).toEqual([]); }
+  finally { duringSave.mockRestore(); }
+  publishPluginSurface('plugins', first.connectorName, '1', '', c, false);
+  vi.advanceTimersByTime(20_000);
+  expect((await pendingPluginRefreshes(false))[0]?.tools).toEqual(c);
+});
+
+it('keeps the hold at explicit request admission even when release wins the serial queue', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  const requested = requestPluginRefreshes(APP_VERSION, ['plugins']);
+  publishPluginSurface('plugins', first.connectorName, '1', '', [{ ...tools[0]!, description: 'First post-hold candidate' }], false);
+  await requested;
+  const final = [{ ...tools[0]!, description: 'Settled post-hold declaration' }];
+  publishPlugins(final);
+  expect((await pendingPluginRefreshes(false))[0]?.tools).toEqual(final);
+});
+
+it.each(['complete', 'fail'] as const)('recovers only read-only confirmation when an admitted click reports during maintenance (%s)', async report => {
+  publishPlugins(tools);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(false))[0]!;
+  const stale = [{ ...tools[0]!, description: 'Old' }];
+  expect(await claimPluginRefresh({ ...first, appId, tools: stale }, false)).toBe(true);
+  publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  if (report === 'complete') expect(await completePluginRefresh({ ...first, appId, tools })).toBe(false);
+  else await failPluginRefresh({ id: first.id, appId, tools: stale, error: 'Confirmation interrupted' });
+  expect(await pendingPluginRefreshes(false)).toEqual([]);
+  expect(confirmedPluginSchemas()).toEqual({});
+  publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+  vi.advanceTimersByTime(20_000);
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(retry).toMatchObject({ appId, tools, observeOnly: true });
+  expect(retry.id).not.toBe(first.id);
+  expect(await claimPluginRefresh({ ...retry, appId, tools: stale }, false)).toBe(false);
+  expect(await claimPluginRefresh({ ...retry, appId, tools, alreadyCurrent: true }, false)).toBe(true);
+});
+it.each([true, false])('defers an issued click when maintenance starts inside failure save (automatic=%s)', async automatic => {
+  publishPlugins(tools);
+  if (!automatic) await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(automatic))[0]!;
+  const stale = [{ ...tools[0]!, description: 'Old declaration' }];
+  expect(await claimPluginRefresh({ ...first, appId, tools: stale }, automatic)).toBe(true);
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+  });
+  try { await failPluginRefresh({ id: first.id, appId, tools: stale, error: 'Confirmation interrupted' }); }
+  finally { duringSave.mockRestore(); }
+  const [stored] = await readDurable('plugin-refresh') as any[];
+  expect(stored).toMatchObject({ attempted: true, observe: true, readOnlyRound: true, completedSchemaId: null });
+  expect(stored.error).toBeUndefined();
+  expect(stored.failures).toBeUndefined();
+  expect(stored.id).not.toBe(first.id);
+  expect(confirmedPluginSchemas()).toEqual({});
+  expect(await pendingPluginRefreshes(automatic)).toEqual([]);
+  if (!automatic) expect(await hasRequestedPluginRefresh()).toBe(true);
+  publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+  vi.advanceTimersByTime(20_000);
+  const retry = (await pendingPluginRefreshes(automatic))[0]!;
+  expect(retry).toMatchObject({ appId, tools, observeOnly: true });
+  expect(await failPluginRefresh({ id: first.id, error: 'Late stale report' })).toBe(false);
+  expect(await completePluginRefresh({ ...first, appId, tools })).toBe(false);
+  expect(await claimPluginRefresh({ ...retry, appId, tools: stale }, automatic)).toBe(false);
+  // A second, complete maintenance interval during the observation failure
+  // write must not spend the observation or manufacture a terminal error.
+  const duringObservation = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, true);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+  });
+  try { await failPluginRefresh({ id: retry.id, appId, tools: stale, error: 'Observation interrupted' }); }
+  finally { duringObservation.mockRestore(); }
+  const next = (await pendingPluginRefreshes(automatic))[0]!;
+  expect(next).toMatchObject({ appId, tools, observeOnly: true });
+  expect(next.id).not.toBe(retry.id);
+  expect(confirmedPluginSchemas()).toEqual({});
+  expect(await claimPluginRefresh({ ...next, appId, tools: stale }, automatic)).toBe(false);
+  expect(await claimPluginRefresh({ ...next, appId, tools, alreadyCurrent: true }, automatic)).toBe(true);
+  expect(confirmedPluginSchemas()).toEqual({ plugins: next.schemaId });
+  expect(await pendingPluginRefreshes(automatic)).toEqual([]);
+  expect(await hasRequestedPluginRefresh()).toBe(false);
+});
+
+it('does not park an unclaimed explicit request on an inspection failure saved across maintenance', async () => {
+  publishPlugins(tools);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(false))[0]!;
+  for (let i = 1; i < PLUGIN_REFRESH_FAILURE_LIMIT; i++)
+    expect(await failPluginRefresh({ id: first.id, error: 'Pre-claim inspection failed' })).toBe(true);
+  const rename = fs.rename.bind(fs);
+  const duringSave = vi.spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+    await rename(from, to);
+    publishPluginSurface('plugins', first.connectorName, '1', '', [], true);
+    publishPluginSurface('plugins', first.connectorName, '1', '', tools, false);
+    vi.advanceTimersByTime(20_000);
+  });
+  try { expect(await failPluginRefresh({ id: first.id, error: 'Interrupted inspection' })).toBe(false); }
+  finally { duringSave.mockRestore(); }
+  const [stored] = await readDurable('plugin-refresh') as any[];
+  expect(stored).toMatchObject({ attempted: false, failures: PLUGIN_REFRESH_FAILURE_LIMIT - 1, error: 'Pre-claim inspection failed' });
+  expect(stored.parked).not.toBe(true);
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(retry.id).not.toBe(first.id);
+  expect(await claimPluginRefresh({ ...retry, appId, tools: [{ ...tools[0]!, description: 'Old' }] }, false)).toBe(true);
+  expect(await completePluginRefresh({ ...retry, appId, tools })).toBe(true);
+});
+
+it('recovers read-only observation if writing a confirmation failure fails on disk', async () => {
+  publishPlugins(tools);
+  await requestPluginRefreshes(APP_VERSION, ['plugins']);
+  const first = (await pendingPluginRefreshes(false))[0]!;
+  const stale = [{ ...tools[0]!, description: 'Old' }];
+  expect(await claimPluginRefresh({ ...first, appId, tools: stale }, false)).toBe(true);
+  const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('Disk full'));
+  try { await expect(failPluginRefresh({ id: first.id, error: 'Unconfirmed click' })).rejects.toThrow('Disk full'); }
+  finally { rename.mockRestore(); }
+  await flushDurable();
+  const retry = (await pendingPluginRefreshes(false))[0]!;
+  expect(retry).toMatchObject({ appId, tools, observeOnly: true });
+  expect(confirmedPluginSchemas()).toEqual({});
+  expect(await claimPluginRefresh({ ...retry, appId, tools: stale }, false)).toBe(false);
+  expect(await claimPluginRefresh({ ...retry, appId, tools, alreadyCurrent: true }, false)).toBe(true);
+});
+
+it.each(['same', 'changed', 'left-disabled'] as const)('does not refresh an intermediate maintenance catalog even after debounce (%s)', async outcome => {
+  const full = [{ ...tools[0]!, name: 'Paint' }, { ...tools[0]!, name: 'Other' }];
+  const reduced = [full[1]!];
+  publishPlugins(full);
+  const first = (await pendingPluginRefreshes())[0]!;
+  const stale = full.map(tool => ({ ...tool, description: 'Old contract' }));
+  const input = { id: first.id, appId, connectorName: first.connectorName, tools: stale };
+  expect(await claimPluginRefresh(input)).toBe(true);
+  expect(await failPluginRefresh({ id: first.id, error: 'Unconfirmed refresh' })).toBe(true);
+  const before = await readDurable('plugin-refresh');
+  // A real tools/list can be reduced while the plugin is stopped. That is not
+  // a new stable provider registration request; even long maintenance stays held.
+  publishPluginSurface('plugins', first.connectorName, '1', 'Instructions', reduced, true);
+  vi.advanceTimersByTime(120_000);
+  expect(await pendingPluginRefreshes()).toEqual([]);
+  expect(await authorizedPluginRefreshPublications(true)).toEqual([]);
+  expect(await readDurable('plugin-refresh')).toEqual(before);
+  expect(await claimPluginRefresh(input)).toBe(false);
+  const final = outcome === 'same' ? full : outcome === 'changed'
+    ? [{ ...full[0]!, description: 'New schema' }, full[1]!] : reduced;
+  publishPluginSurface('plugins', first.connectorName, '1', 'Instructions', final, false);
+  vi.advanceTimersByTime(20_000);
+  const pending = await pendingPluginRefreshes();
+  if (outcome === 'same') {
+    expect(pending).toEqual([]);
+    expect(await readDurable('plugin-refresh')).toEqual(before);
+  } else {
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.tools).toEqual(final);
+    expect(pending[0]!.id).not.toBe(first.id);
+  }
+});
+
 it('logs a closed schema diagnostic only after an accepted failure', async () => {
   publish(); const request = (await pendingPluginRefreshes())[0]!;
   const count = () => getLog().filter(entry => entry.message.includes('schema read refused')).length;
@@ -728,6 +1078,67 @@ it('parks a schema whose page keeps failing before any claim, until Restart', as
   request = (await pendingPluginRefreshes())[0]!;
   expect(request).toBeDefined();
   expect((await readDurable('plugin-refresh') as any[])[0].failures).toBeUndefined();
+});
+it('retains an explicit retry of parked inspection debt while its publication is temporarily absent', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  for (let attempt = 0; attempt < PLUGIN_REFRESH_FAILURE_LIMIT; attempt++)
+    await failPluginRefresh({ id: first.id, error: 'Inspection failed' });
+  unpublishPluginSurface('plugins');
+  expect(await rearmPluginRefresh('plugins')).toBe(true);
+  expect(await pendingPluginRefreshes()).toEqual([]);
+  const saved = (await readDurable('plugin-refresh') as any[])[0];
+  expect(saved).toMatchObject({ schemaId: first.schemaId, attempted: false, manual: false });
+  expect(saved.id).not.toBe(first.id);
+  expect(saved).not.toHaveProperty('parked');
+  resetPluginRefreshForTests();
+  publishPlugins(tools);
+  expect((await pendingPluginRefreshes())[0]?.id).toBe(saved.id);
+  expect(await claimPluginRefresh({ ...first, appId, connectorName: first.connectorName,
+    tools: [{ ...tools[0]!, description: 'Old' }] })).toBe(false);
+});
+it('does not lose the old click fence when a publication disappears during Restart', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  expect(await claimPluginRefresh({ ...first, appId, connectorName: first.connectorName,
+    tools: [{ ...tools[0]!, description: 'Old' }] })).toBe(true);
+  await failPluginRefresh({ id: first.id, error: 'Unconfirmed click' });
+  unpublishPluginSurface('plugins');
+  const before = await readDurable('plugin-refresh');
+  expect(await rearmPluginRefresh('plugins')).toBe(false);
+  expect(await readDurable('plugin-refresh')).toEqual(before);
+});
+it('retries a pre-claim park once for a new extension build of the same app version', async () => {
+  const older = '111111111111', newer = '222222222222';
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  for (let attempt = 0; attempt < PLUGIN_REFRESH_FAILURE_LIMIT; attempt++)
+    await failPluginRefresh({ id: first.id, error: 'Inspection failed', extensionBuild: older });
+  expect(await pendingPluginRefreshes(true, older)).toEqual([]);
+  expect(await pendingPluginRefreshes(true, null)).toEqual([]);
+  expect(await pendingPluginRefreshes(false, newer)).toEqual([]);
+  const next = (await pendingPluginRefreshes(true, newer))[0]!;
+  expect(next.id).not.toBe(first.id);
+  expect(next.schemaId).toBe(first.schemaId);
+  for (let attempt = 0; attempt < PLUGIN_REFRESH_FAILURE_LIMIT; attempt++)
+    await failPluginRefresh({ id: next.id, error: 'Still unreadable', extensionBuild: newer });
+  expect(await pendingPluginRefreshes(true, newer)).toEqual([]);
+  expect((await readDurable('plugin-refresh') as any[])[0]).toMatchObject({ parked: true, parkedByBuild: newer });
+});
+it('migrates an unstamped same-version inspection park once without touching a consumed click', async () => {
+  publishPlugins(tools);
+  const first = (await pendingPluginRefreshes())[0]!;
+  for (let attempt = 0; attempt < PLUGIN_REFRESH_FAILURE_LIMIT; attempt++)
+    await failPluginRefresh({ id: first.id, error: 'Legacy inspection failure' });
+  const next = (await pendingPluginRefreshes(true, '222222222222'))[0]!;
+  expect(next.id).not.toBe(first.id);
+  expect(await claimPluginRefresh({ ...next, appId, connectorName: next.connectorName,
+    tools: [{ ...tools[0]!, description: 'Old' }] })).toBe(true);
+  for (let attempt = 0; attempt < PLUGIN_REFRESH_FAILURE_LIMIT; attempt++)
+    await failPluginRefresh({ id: next.id, error: 'Confirmation failed', extensionBuild: '222222222222' });
+  const before = await readDurable('plugin-refresh');
+  expect(await pendingPluginRefreshes(true, '333333333333')).toEqual([]);
+  expect(await readDurable('plugin-refresh')).toEqual(before);
 });
 it('tries a parked schema once more after an app update', async () => {
   // Parked by builds that could not read ChatGPT's new plugin page; only the update can.

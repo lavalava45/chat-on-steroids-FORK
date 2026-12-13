@@ -4,6 +4,7 @@ import { noteConnectorUse } from '../connector-proof.js';
 import { beginPluginToolCall } from '../plugin-refresh.js';
 import { pluginManager } from '../plugins/manager.js';
 import { WINDOWS_COMPUTER_STATE_INPUT_METHODS } from '../../shared/windows-computer.js';
+import { projectToolMayMutate, projectRestrictionsPresent, projectAdmission } from './project-admission.js';
 /**
  * The machinery every model-facing tool sits on, independent of which surface it lives on.
  *
@@ -97,6 +98,7 @@ import {
   holdWhileSettling,
   runInCallContext,
   noteCallReleased,
+  bindReviewResponseOwner,
   runningToolProgress,
   setRequestOwner,
   trackInFlight,
@@ -698,6 +700,7 @@ export async function dispatch(
     publication: parent?.publication ?? inboundPublication() ?? { completedAt: null, failed: false },
     startedAt: Date.now(),
     tool: name,
+    surface,
     activity: summarizeRunningCall(name, args, emptyEvidence()),
     transportKey,
     agent: null,
@@ -719,7 +722,10 @@ export async function dispatch(
     // In-process callers have no socket; resolving their outer invocation publishes it.
     if (!parent && !inboundPublication()) context.publication!.completedAt = Date.now();
     // Only a provider request has a response ChatGPT receives; in-process callers prove nothing.
-    if (!parent && inboundPublication()) noteCallReleased(context);
+    if (!parent && inboundPublication()) {
+      noteCallReleased(context);
+      if (surface === 'plugins' && name.startsWith('photoshop_guard_')) bindReviewResponseOwner(result, context);
+    }
     if (!result.isError) confirmUse?.();
     return result;
   } catch (error) {
@@ -800,13 +806,15 @@ async function dispatchTracked(
   const deadline = finishDeadline ?? stepDeadline;
   const identityWindow = (requested: number): number => deadline === null
     ? requested : Math.min(requested, Math.max(0, deadline - Date.now()));
+  // Restricted project permissions must never lose attribution to the ordinary first-call race.
+  const projectPolicySensitive = projectToolMayMutate(surface, name, args) && await projectRestrictionsPresent();
   // Windows observation/input gets one short grace even under the opt-in. Exact proof can then
   // alias the observation directly to the durable session, while a genuinely headless caller
   // falls back to its request principal instead of waiting the old full identity window.
   // A step for the person (#1695) is shown in its own chat and refused without it, so it waits for
   // the page's proof like session_finish: ChatGPT can hand one before that proof arrives (VM, 2026-11-07).
   const stepForPerson = name === 'ask_user_to_run' || name === 'user_request_status';
-  const needsExactIdentity = name === 'session_finish' || stepForPerson || desktopContext || (!allowUnattributed && (
+  const needsExactIdentity = name === 'session_finish' || stepForPerson || desktopContext || projectPolicySensitive || (!allowUnattributed && (
     name === 'exec' || name === 'update_plan' || (identitySensitive && swarmRunning())
   ));
   if (!context.caller.conversationId && needsExactIdentity && requestId) {
@@ -1059,6 +1067,8 @@ async function dispatchTracked(
     if (!admissionRefusal) clearUntrustedRefusalEpisode(context);
   }
   if (admissionRefusal === STRICT_CHAT_REFUSAL) await recordUntrustedRefusalNotice(context);
+  const { projectIdentityRefusal, projectPolicyRefusal } = projectToolMayMutate(surface, name, args)
+    ? await projectAdmission(name, context.caller) : { projectIdentityRefusal: null, projectPolicyRefusal: null };
   let handlerRan = false;
   markTiming('identity');
   const invokeHandler = (): Promise<ToolResult> => {
@@ -1113,6 +1123,10 @@ async function dispatchTracked(
               'CALLER_IDENTITY_REQUIRED: this operation needs this chat’s exact workspace, but the connector could not prove which ChatGPT conversation made the call. Retry after the extension reconnects; no file or command was changed.'
             )
           )
+        : projectIdentityRefusal
+        ? Promise.resolve(failIdentity(projectIdentityRefusal))
+        : projectPolicyRefusal
+        ? Promise.resolve(fail(projectPolicyRefusal))
         : nested && (name === 'exec' || name === 'session_finish' || isFinish)
         ? Promise.resolve(fail('DIRECT_CALL_REQUIRED: call this lifecycle tool directly, outside exec. No action was taken.'))
         : invokeHandler()

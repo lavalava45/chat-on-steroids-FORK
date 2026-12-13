@@ -7,11 +7,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionControlsView } from '../src/main/bridge.js';
 import type { ToolCallRecord } from '../src/shared/session.js';
-import { makeTempDir, removeTempDir } from './helpers.js';
+import { faultGate, makeTempDir, removeTempDir } from './helpers.js';
 
 const gate = vi.hoisted(() => ({ actions: true, enabled: true }));
 
@@ -56,16 +57,18 @@ vi.mock('../src/main/browser-startup.js', async (importOriginal) => {
 const { initConfigPath } = await import('../src/main/config.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
 const { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
-const { appendEvent, createSession, initSessionStore, observeSessionModel, resetSessionStoreForTests } = await import('../src/main/session/store.js');
+const { appendEvent, createSession, initSessionStore, markHostStopRequestedTurn, observeSessionModel, rebindSession, resetSessionStoreForTests } = await import('../src/main/session/store.js');
 const input = await import('../src/main/session/input.js');
 const startInput = await import('../src/main/session/start-input.js');
 const bridge = await import('../src/main/bridge.js');
 const startup = await import('../src/main/browser-startup.js');
 const connection = await import('../src/main/connection.js');
 const { setChatBlocked } = await import('../src/main/session/blocked-chats.js');
+const goal = await import('../src/main/goal.js');
 const controlActions = await import('../src/main/control-actions.js');
 const chatModels = await import('../src/main/chat-models.js');
 const controlApi = await import('../src/main/control-api.js');
+const { PluginManager, pluginManager } = await import('../src/main/plugins/manager.js');
 const { listInputs, resetInputForTests } = input;
 
 let dir: string;
@@ -216,7 +219,7 @@ afterAll(async () => {
 });
 
 describe('with actions switched off', () => {
-  it('answers every action route the same way, before reading anything, and changes nothing', async () => {
+  it('answers every action route uniformly without parsing the body or changing anything', async () => {
     gate.actions = false;
     await seed([row({ id: '00000000-0000-4000-8000-000000000001', text: 'queued before' })]);
     const before = JSON.stringify(await outbox());
@@ -230,8 +233,9 @@ describe('with actions switched off', () => {
         await post('/v1/inputs/ffffffff-ffff-4fff-8fff-ffffffffffff/cancel', { anything: 1 }),
         await post('/v1/inputs/not-even-an-id/cancel'),
         await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' }),
-        // Announces far more body than it sends, and names no content type.
-        await call('POST', '/v1/inputs', { body: '{}', headers: { 'content-length': '5000000', 'content-type': '' } }),
+        await post('/v1/sessions/' + chatSession + '/automation', { mode: 'goal', conversationId: CHAT }),
+        await post('/v1/sessions/not-even-an-id/automation', { nonsense: true }),
+        await post('/v1/plugins/not-even-an-id/maintenance', { nonsense: true }),
         await call('POST', '/v1/inputs', { body: 'not json', headers: { 'content-type': 'text/plain' } })
       ];
       for (const reply of replies) {
@@ -240,6 +244,15 @@ describe('with actions switched off', () => {
         expect(reply.headers.connection).toBe('close');
       }
       expect(replies[0]!.body).toEqual({ error: 'actions_disabled' });
+      // An intentionally incomplete 5 MB upload can be TCP-reset when the
+      // server refuses it without reading the body (not an authorization bypass).
+      // Unlike the ordinary complete requests above, no HTTP status is
+      // guaranteed on a half-sent request under Windows.
+      const incomplete = await call('POST', '/v1/inputs', {
+        body: '{}', headers: { 'content-length': '5000000', 'content-type': '' }
+      });
+      expect(incomplete.reset || (incomplete.status === 403 &&
+        incomplete.body.error === 'actions_disabled')).toBe(true);
       expect(sends).not.toHaveBeenCalled();
       expect(cancels).not.toHaveBeenCalled();
       expect(JSON.stringify(await outbox())).toBe(before);
@@ -255,7 +268,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/automation', 'POST /v1/plugins/{id}/maintenance'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -268,7 +281,132 @@ describe('with actions switched off', () => {
   });
 });
 
+describe('plugin maintenance transport', () => {
+  it('recovers exact hold/stop/start/release after the real operation executes and the HTTP caller loses its reply', async () => {
+    const manager = new PluginManager();
+    const entry = path.join(dir, 'maintenance-mcp.cjs');
+    await fs.writeFile(entry, `const rl=require('node:readline');rl.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;const result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'maintenance',version:'1'}}:m.method==='tools/list'?{tools:[{name:'maintenance_echo',inputSchema:{type:'object'}}]}:m.method==='tools/call'?{content:[{type:'text',text:'ok'}]}:{};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`);
+    await manager.initialize(path.join(dir, 'maintenance-fixture'));
+    let abortAfter: { requestId: string; controller: AbortController } | undefined;
+    const completed: string[] = [];
+    const spy = vi.spyOn(pluginManager, 'maintenanceStep').mockImplementation(async (...args) => {
+      const result = await manager.maintenanceStep(...args);
+      if (args[3] === abortAfter?.requestId) {
+        completed.push(args[2]);
+        abortAfter.controller.abort();
+      }
+      return result;
+    });
+    try {
+      await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+      const id = manager.snapshot().plugins[0]!.id, operation = randomUUID(), route = `/v1/plugins/${id}/maintenance`;
+      expect((await post(route, { operation, phase: 'hold' })).status).toBe(400);
+      for (const [phase, expected] of [['hold', 'held'], ['stop', 'stopped'], ['start', 'started'], ['release', 'released']] as const) {
+        const requestId = randomUUID(), body = { operation, phase, requestId };
+        const controller = new AbortController();
+        abortAfter = { requestId, controller };
+        await expect(fetch(`http://127.0.0.1:${port}${route}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal })).rejects.toThrow();
+        expect(completed.at(-1)).toBe(phase);
+        abortAfter = undefined;
+        const observed = await post(route, { operation, phase: 'status', requestId: randomUUID() });
+        expect(observed.status).toBe(200);
+        expect(observed.body).toMatchObject({ id, operation, phase: expected });
+        const replay = await post(route, body);
+        expect(replay.status).toBe(200);
+        expect(replay.body).toEqual(observed.body);
+      }
+      expect(completed).toEqual(['hold', 'stop', 'start', 'release']);
+      expect((await manager.call('maintenance_echo', {})).content).toContainEqual({ type: 'text', text: 'ok' });
+      const lateRelease = randomUUID();
+      expect((await post(route, { operation, phase: 'release', requestId: lateRelease })).body.phase).toBe('released');
+      expect((await post(route, { operation, phase: 'status', requestId: lateRelease })).body.error).toBe('plugin_maintenance_request_conflict');
+
+      // The real Control API deadline may expire while a stop/start continues.
+      // Exhaust three HTTP attempts with one request identity while the actual
+      // MCP transition is paused. No queued timeout may repeat its effect.
+      const nextOperation = randomUUID(), statusId = randomUUID();
+      expect((await post(route, { operation: nextOperation, phase: 'hold', requestId: randomUUID() })).body.phase).toBe('held');
+      const internals = manager as unknown as { disconnect: (...args: any[]) => Promise<void>; connect: (...args: any[]) => Promise<void> };
+      for (const [phase, method, intermediate, expected] of [['stop', 'disconnect', 'stopping', 'stopped'], ['start', 'connect', 'starting', 'started']] as const) {
+        const pause = faultGate(), original = internals[method].bind(manager);
+        const transitionSpy = vi.spyOn(internals, method).mockImplementationOnce(async (...args) => { await pause.hold(); return original(...args); });
+        const body = { operation: nextOperation, phase, requestId: randomUUID() };
+        controlApi.setActionLimitsForTests({ deadlineMs: 100 });
+        const first = post(route, body);
+        try {
+          await pause.entered;
+          expect((await first).status).toBe(504);
+          expect((await post(route, body)).status).toBe(504);
+          expect((await post(route, body)).status).toBe(504);
+          expect((await manager.maintenanceStep(id, nextOperation, 'status', statusId)).phase).toBe(intermediate);
+          expect(transitionSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          controlApi.setActionLimitsForTests({});
+          pause.release();
+        }
+        const observed = await post(route, { operation: nextOperation, phase: 'status', requestId: statusId });
+        expect(observed.body).toMatchObject({ operation: nextOperation, phase: expected });
+        expect((await post(route, body)).body).toEqual(observed.body);
+        expect(transitionSpy).toHaveBeenCalledTimes(1);
+        transitionSpy.mockRestore();
+      }
+      expect((await post(route, { operation: nextOperation, phase: 'release', requestId: randomUUID() })).body.phase).toBe('released');
+      expect((await manager.call('maintenance_echo', {})).content).toContainEqual({ type: 'text', text: 'ok' });
+    } finally {
+      spy.mockRestore();
+      await manager.close();
+    }
+  });
+});
+
 describe('who may call', () => {
+  it('does not admit another action on a connection after its close response', async () => {
+    gate.actions = false;
+    const body = JSON.stringify(sendBody());
+    const request = `POST /v1/inputs HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const sends = vi.spyOn(startInput, 'sendDesktopInput');
+    let raw = '';
+    let attempted = false;
+    let completeRefusal = false;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.setTimeout(5000, () => socket.destroy(new Error('retiring socket did not close')));
+        socket.on('error', (error: NodeJS.ErrnoException) => {
+          // Windows may abort the deliberately invalid second write rather
+          // than deliver a FIN. Never excuse loss of the first HTTP response.
+          if (!completeRefusal || !attempted || !['ECONNABORTED', 'ECONNRESET', 'EPIPE'].includes(error.code ?? '')) reject(error);
+        });
+        socket.on('connect', () => socket.write(request));
+        socket.on('data', chunk => {
+          raw += chunk.toString('utf8');
+          const boundary = raw.indexOf('\r\n\r\n');
+          if (!attempted && boundary >= 0) {
+            const header = raw.slice(0, boundary);
+            const length = /^content-length: (\d+)\r?$/im.exec(header);
+            const expected = '{"error":"actions_disabled"}';
+            completeRefusal = /^HTTP\/1\.1 403\b/.test(header) && /^connection: close\r?$/im.test(header) &&
+              Number(length?.[1]) === Buffer.byteLength(expected) && raw.slice(boundary + 4) === expected;
+            if (!completeRefusal) return;
+            attempted = true;
+            gate.actions = true;
+            socket.write(request);
+          }
+        });
+        socket.on('close', () => resolve());
+      });
+      expect(completeRefusal).toBe(true);
+      expect(attempted).toBe(true);
+      expect(raw).toContain('HTTP/1.1 403');
+      expect(raw).not.toContain('HTTP/1.1 202');
+      expect(sends).not.toHaveBeenCalled();
+      expect(await outbox()).toEqual([]);
+      expect((await post('/v1/inputs', JSON.parse(body))).status).toBe(202);
+    } finally {
+      socket.destroy();
+      sends.mockRestore();
+    }
+  });
   it.each([false, true])('refuses a missing token, a wrong token, an Origin and a foreign Host (actions on: %s)', async (on) => {
     gate.actions = on;
     const body = JSON.stringify(sendBody());
@@ -411,7 +549,10 @@ describe('the request body', () => {
   });
 
   it('invites the body of an action that passed every check, and only that one', async () => {
-    const accepted = await call('POST', '/v1/inputs', { body: JSON.stringify(sendBody()), headers: { expect: '100-continue, x-other' } });
+    // Node's HTTP parser emits checkContinue for the valid sole expectation.
+    // A comma-separated extra expectation is unsupported, and Node may return
+    // 417 before the application even sees the request.
+    const accepted = await call('POST', '/v1/inputs', { body: JSON.stringify(sendBody()), headers: { expect: '100-continue' } });
     expect(accepted.continued).toBe(true);
     expect(accepted.status).toBe(202);
     await seed([]);
@@ -1305,6 +1446,119 @@ describe('stopping an answer', () => {
       expect(stops).not.toHaveBeenCalled();
     } finally {
       stops.mockRestore();
+    }
+  });
+});
+
+describe('controlling automation of an exact session', () => {
+  const route = (id: string) => '/v1/sessions/' + id + '/automation';
+  const change = (id: string, conversationId: string, mode: string) => post(route(id), { conversationId, mode });
+
+  it('uses the durable app switch for Goal, Loop and Normal without changing another session', async () => {
+    const chat = randomUUID(), other = randomUUID();
+    const sessionId = await makeSession('API automation', chat);
+    await makeSession('Unaffected', other);
+    for (const mode of ['goal', 'loop', 'off', 'off']) {
+      const reply = await change(sessionId, chat, mode);
+      expect(reply.status).toBe(200);
+      expect(reply.body).toMatchObject({ conversationId: chat, live: { automation: mode } });
+      expect(goal.goalSwitchFor(chat)).toMatchObject({ own: true, enabled: mode !== 'off' });
+      expect((await call('GET', '/v1/sessions/' + sessionId + '?live=1')).body.live.automation).toBe(mode);
+      expect(goal.goalSwitchFor(other).own).toBe(false);
+    }
+    await flushDurable();
+    const saved = JSON.parse(await fs.readFile(path.join(dir, 'state', 'goal-switches.json'), 'utf8'));
+    expect(saved.switches).toContainEqual(expect.objectContaining({ conversationId: chat, enabled: false, mode: 'loop' }));
+    expect(await outbox()).toEqual([]);
+  });
+
+  it('rejects malformed bodies, unauthorized calls, stale identities, missing and non-controllable sessions', async () => {
+    const chat = randomUUID(), sessionId = await makeSession('API automation validation', chat);
+    expect((await post(route(sessionId), { conversationId: chat, mode: 'normal' })).body.error).toBe('invalid_body');
+    expect((await post(route(sessionId), { mode: 'goal' })).body.error).toBe('invalid_body');
+    expect((await post(route(sessionId), { conversationId: chat, mode: 'goal', objective: 'unexpected' })).body.error).toBe('invalid_body');
+    expect((await call('POST', route(sessionId), { auth: false, body: JSON.stringify({ conversationId: chat, mode: 'goal' }) })).status).toBe(401);
+    expect((await call('GET', route(sessionId))).status).toBe(405);
+    expect((await change('nosuchsession', chat, 'goal')).body.error).toBe('session_not_found');
+    expect((await change('INVALID-ID', chat, 'goal')).status).toBe(404);
+    expect((await change(sessionId, randomUUID(), 'goal')).body.error).toBe('conversation_changed');
+    const unattached = await makeSession('Unattached', null);
+    expect((await change(unattached, chat, 'goal')).body.error).toBe('no_chat');
+    for (const kind of ['worker', 'helper']) {
+      const child = randomUUID();
+      const id = await makeSession(kind, child, { kind, fromSessionId: sessionId, agentId: kind, task: 't' });
+      expect((await change(id, child, 'goal')).body.error).toBe('session_not_controllable');
+      expect((await change(id, child, 'off')).body.error).toBe('session_not_controllable');
+    }
+    const replacement = randomUUID();
+    expect(await rebindSession(sessionId, chat, replacement)).toBe(true);
+    expect((await change(sessionId, chat, 'goal')).body.error).toBe('conversation_changed');
+    expect(goal.goalSwitchFor(replacement).own).toBe(false);
+  });
+
+  it('does not enable blocked chats or undo an exact Stop; a newer turn can be enabled deliberately', async () => {
+    const chat = randomUUID(), sessionId = await answeringSession('Stop-fenced API chat', chat, 'stopped-turn');
+    setChatBlocked(chat, true);
+    try {
+      expect((await change(sessionId, chat, 'goal')).body.error).toBe('chat_blocked');
+      expect((await change(sessionId, chat, 'loop')).body.error).toBe('chat_blocked');
+      expect((await change(sessionId, chat, 'off')).status).toBe(200);
+    } finally { setChatBlocked(chat, false); }
+    expect(await markHostStopRequestedTurn(sessionId, chat, 'stopped-turn')).toBe(true);
+    expect((await change(sessionId, chat, 'goal')).body.error).toBe('stop_pending');
+    expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+    await appendEvent(sessionId, { kind: 'turn_end', source: 'extension', time: Date.now(), turnId: 'stopped-turn', outcome: 'stopped' });
+    await appendEvent(sessionId, { kind: 'turn_start', source: 'extension', time: Date.now(), turnId: 'new-turn' });
+    expect((await change(sessionId, chat, 'goal')).status).toBe(200);
+    expect((await change(sessionId, chat, 'off')).status).toBe(200);
+  });
+
+  it('keeps an unfinished named Goal save fenced rather than arming it through the API', async () => {
+    const chat = randomUUID(), sessionId = await makeSession('Named Goal save', chat);
+    await goal.beginNamedGoalSave(chat, 'goal');
+    expect(goal.goalObjectiveSavePending(chat)).toBe(true);
+    expect((await change(sessionId, chat, 'goal')).body.error).toBe('goal_objective_pending');
+    expect((await change(sessionId, chat, 'loop')).body.error).toBe('goal_objective_pending');
+    expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+    expect(goal.goalObjectiveSavePending(chat)).toBe(true);
+    expect((await change(sessionId, chat, 'off')).status).toBe(200);
+    expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+  });
+
+  it.each(['permissions', 'block', 'stop'] as const)('rejects On if %s is revoked while its real durable write is in flight', async reason => {
+    const chat = randomUUID(), sessionId = await answeringSession('Race API chat', chat, 'turn-race');
+    const pause = faultGate(), rename = fs.rename.bind(fs);
+    let first = true;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (first && path.basename(String(to)) === 'goal-switches.json') {
+        first = false;
+        await pause.hold();
+      }
+      return rename(from, to);
+    });
+    const request = change(sessionId, chat, 'goal');
+    let stopping: Promise<SessionControlsView> | undefined;
+    try {
+      await pause.entered;
+      if (reason === 'permissions') gate.actions = false;
+      if (reason === 'block') setChatBlocked(chat, true);
+      if (reason === 'stop') stopping = bridge.stopSessionTurn(sessionId, 'turn-race');
+      pause.release();
+      const answer = await request;
+      expect(answer.status).toBe(reason === 'permissions' ? 403 : 409);
+      expect(answer.body.error).toBe(reason === 'permissions' ? 'actions_disabled' : reason === 'block' ? 'chat_blocked' : 'stop_pending');
+      if (stopping) await stopping;
+      expect(goal.goalSwitchFor(chat).enabled).toBe(false);
+      await flushDurable();
+      const saved = JSON.parse(await fs.readFile(path.join(dir, 'state', 'goal-switches.json'), 'utf8'));
+      expect(saved.switches).not.toContainEqual(expect.objectContaining({ conversationId: chat, enabled: true }));
+    } finally {
+      pause.release();
+      await request.catch(() => undefined);
+      await stopping?.catch(() => undefined);
+      spy.mockRestore();
+      gate.actions = true;
+      if (reason === 'block') setChatBlocked(chat, false);
     }
   });
 });

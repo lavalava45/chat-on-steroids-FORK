@@ -103,6 +103,23 @@ function showConnection(): void {
   const surface = status.surfaces.find(item => item.id === 'plugins');
   const { box, body } = dialog(() => t("Plugin setup"));
   body.append(el('p', '', () => t("Connect once. Your enabled plugins share this one plugin in ChatGPT.")));
+  const limits = snapshot.publicationLimits ?? { maxTools: 256, schemaBytes: 250000 };
+  const catalogLimits = document.createElement('details');
+  catalogLimits.className = 'plugin-about';
+  catalogLimits.append(disclosureSummary(() => t("Published tools budget")));
+  catalogLimits.append(el('p', 'hint', () => t("Full server catalogs stay locally discovered. This budget controls only publication to ChatGPT; the browser may reject oversized catalogs.")));
+  const maxTools = field(catalogLimits, () => t("Maximum published tools"), String(limits.maxTools));
+  maxTools.type = 'number'; maxTools.min = '1'; maxTools.max = '2048'; maxTools.step = '1';
+  const schemaBytes = field(catalogLimits, () => t("Maximum schema bytes"), String(limits.schemaBytes));
+  schemaBytes.type = 'number'; schemaBytes.min = '4096'; schemaBytes.max = String(8 * 1024 * 1024); schemaBytes.step = '1';
+  catalogLimits.append(button(() => t("Save publication limits"), async () => {
+    const next = { maxTools: Number(maxTools.value), schemaBytes: Number(schemaBytes.value) };
+    if (!Number.isInteger(next.maxTools) || next.maxTools < 1 || next.maxTools > 2048
+      || !Number.isInteger(next.schemaBytes) || next.schemaBytes < 4096 || next.schemaBytes > 8 * 1024 * 1024)
+      throw new Error(t("Enter valid publication limits."));
+    await mutate(window.api.pluginsPublicationLimits(next));
+  }));
+  body.append(catalogLimits);
   const connectionStatus = el('p', 'plugin-setup-status'); connectionStatus.id = 'pluginSetupStatus'; body.append(connectionStatus);
   const copy = (label: string, value: string) => {
     const input = field(body, label, value); input.readOnly = true;
@@ -290,6 +307,17 @@ function showConfigure(plugin: PluginView): void {
   const extraKey = field(body, () => t("Additional credential name (optional)"), '', false, () => t("Environment variable for local servers; header name for remote servers.")); const extraValue = field(body, () => t("Additional credential value"), '', true);
   const longestCall = field(body, () => t("Longest call (seconds)"), String(plugin.longestCallSeconds ?? 120), false, () => t("1–1800 seconds per call; default 120. Changing only this limit does not restart the plugin."));
   longestCall.type = 'number'; longestCall.min = '1'; longestCall.max = '1800'; longestCall.step = '1';
+  const ownership = document.createElement('label');
+  ownership.className = 'plugin-field';
+  ownership.append(el('span', '', () => t("Live session ownership")));
+  const scope = document.createElement('select');
+  for (const [value, caption] of [['shared', t("Shared between chats (default)")],
+    ['conversation', t("One verified chat until plugin Restart")]] as const) {
+    const option = document.createElement('option'); option.value = value; option.textContent = caption; scope.append(option);
+  }
+  scope.value = plugin.sessionScope ?? 'shared';
+  ownership.append(scope, el('small', 'muted', () => t("Use exclusive ownership for stateful analysis servers. A timeout does not release the owner. Disable the plugin before changing this setting.")));
+  body.append(ownership);
   body.append(button(() => t("Save"), async () => {
     const longestCallSeconds = Number(longestCall.value);
     if (!longestCall.value.trim() || !Number.isInteger(longestCallSeconds) || longestCallSeconds < 1 || longestCallSeconds > 1800) {
@@ -305,10 +333,16 @@ function showConfigure(plugin: PluginView): void {
     const otherChanges = name.value !== plugin.name || sourceChanged || Object.keys(credentials).length > 0 ||
       Object.entries(configuredValues).some(([key, value]) => value !== (plugin.config[key] ?? '') ||
         (Object.hasOwn(additions, key) && !Object.hasOwn(plugin.config, key)));
-    const limitOnly = longestCallSeconds !== (plugin.longestCallSeconds ?? 120) && !otherChanges;
-    if (await mutate(window.api.pluginsConfigure(plugin.id, limitOnly ? { longestCallSeconds } : { name: name.value,
+    const scopeChanged = scope.value !== (plugin.sessionScope ?? 'shared');
+    const policyOnly = (longestCallSeconds !== (plugin.longestCallSeconds ?? 120)
+      || scopeChanged) && !otherChanges;
+    const sessionScope = scopeChanged ? { sessionScope: scope.value as 'shared' | 'conversation' } : {};
+    if (await mutate(window.api.pluginsConfigure(plugin.id, policyOnly ? {
+      ...(longestCallSeconds !== (plugin.longestCallSeconds ?? 120) ? { longestCallSeconds } : {}),
+      ...sessionScope } : { name: name.value,
       ...(sourceChanged ? { source: configuredSource } : {}),
-      config: configuredValues, credentials, longestCallSeconds }), !limitOnly)) box.close();
+      config: configuredValues, credentials, longestCallSeconds,
+      ...sessionScope }), !policyOnly)) box.close();
   }, true));
 }
 function showCatalog(): void {
@@ -350,6 +384,15 @@ function showCustom(kind: PluginSource['kind'], path = ''): void {
   select.value = kind; label.append(select); body.append(label);
   const location = field(body, () => t("Package, executable, URL or bundle path"), path); const version = field(body, () => t("Version (npm / Python)"), '', false, () => t("Pin a published version for reproducible installation."));
   const args = field(body, () => t("Arguments (JSON array)"), '[]', false, () => t("Example: [\"--port\", \"9876\"]. Passed directly, without a shell."));
+  const longestCall = field(body, () => t("Longest call (seconds)"), '120', false,
+    () => t("REA: 900 seconds. Long work runs through MCP directly; Code Mode exec remains limited to 60 seconds."));
+  longestCall.type = 'number'; longestCall.min = '1'; longestCall.max = '1800';
+  const environment = field(body, () => t("Server environment (JSON object)"), '{}', false,
+    () => t("REA/Ghidra example: {\"REA_GHIDRA_STARTUP_TIMEOUT_MS\":\"600000\"}."));
+  const exclusive = document.createElement('label'); exclusive.className = 'plugin-field';
+  const checkbox = document.createElement('input'); checkbox.type = 'checkbox';
+  exclusive.append(checkbox, el('span', '', () => t("Reserve this stateful server session for one ChatGPT chat until Restart")));
+  body.append(exclusive);
   // Remote servers can sign in through the provider instead of a static header; the backend
   // already supports `auth: "oauth"`, so only the choice was missing here.
   const authLabel = el('label', 'plugin-field'); authLabel.append(el('span', '', () => t("Authentication"))); const auth = document.createElement('select');
@@ -362,11 +405,22 @@ function showCustom(kind: PluginSource['kind'], path = ''): void {
   body.append(el('p', 'hint', () => t("Remote servers must support MCP Streamable HTTP. GitHub links require a known recipe or supported manifest. Local servers run outside the CoS folder sandbox.")), button(() => t("Install and connect"), async () => {
     const selected = select.value as PluginSource['kind']; const value = location.value.trim(); if (!value) throw new Error(t("Enter the server location first."));
     const parsed: unknown = JSON.parse(args.value); if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) throw new Error(t("Arguments must be a JSON array of strings."));
+    const longestCallSeconds = Number(longestCall.value);
+    if (!Number.isInteger(longestCallSeconds) || longestCallSeconds < 1 || longestCallSeconds > 1800)
+      throw new Error(t("Enter a whole number from 1 to 1800 seconds."));
+    const extra: unknown = JSON.parse(environment.value);
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)
+      || !Object.entries(extra).every(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string'))
+      throw new Error(t("Server environment must be a JSON object of string values."));
     const source: PluginSource = { kind: selected, args: parsed };
     if (selected === 'remote' || selected === 'github') source.url = value; else if (selected === 'mcpb') source.path = value; else if (selected === 'command') source.command = value; else { source.package = value; if (version.value.trim()) source.version = version.value.trim(); }
     const signIn = oauth(); if (signIn) source.auth = 'oauth';
     const before = new Set(snapshot.plugins.map(plugin => plugin.id));
-    if (await mutate(window.api.pluginsInstall({ name: name.value, source, credentials: !signIn && key.value.trim() && credential.value ? { [key.value.trim()]: credential.value } : {} }))) {
+    if (await mutate(window.api.pluginsInstall({ name: name.value, source,
+      ...(Object.keys(extra).length ? { config: extra as Record<string, string> } : {}),
+      ...(longestCallSeconds !== 120 ? { longestCallSeconds } : {}),
+      ...(checkbox.checked ? { sessionScope: 'conversation' as const } : {}),
+      credentials: !signIn && key.value.trim() && credential.value ? { [key.value.trim()]: credential.value } : {} }))) {
       box.close();
       // Like a catalog OAuth recipe: land on the new plugin, where its Sign in button is.
       const installed = signIn ? snapshot.plugins.find(plugin => !before.has(plugin.id)) : undefined; if (installed) showPlugin(installed);

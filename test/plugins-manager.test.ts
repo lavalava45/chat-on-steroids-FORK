@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createServer, type ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { Client, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client';
 import { zipSync, strToU8 } from 'fflate';
 import sharp from 'sharp';
@@ -25,6 +26,9 @@ import { PluginOAuth, PluginNeedsAuth } from '../src/main/plugins/oauth.js';
 import * as pluginInstaller from '../src/main/plugins/installer.js';
 import * as exposureModule from '../src/main/plugins/exposure.js';
 import * as durableModule from '../src/main/durable.js';
+import * as sessionStore from '../src/main/session/store.js';
+import * as recorder from '../src/main/session/recorder.js';
+import { emptyEvidence, runInCallContext, trackInFlight, type CallContext } from '../src/main/mcp/call-context.js';
 
 const fixture = `const readline=require('node:readline');
 const tools=[{name:'Echo.Mixed',description:'Echo fixture',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},outputSchema:{type:'object',properties:{value:{type:'string'}},required:['value']}}];
@@ -138,6 +142,252 @@ afterEach(async () => {
   await removeTempDir(dir);
 });
 describe('external plugin authority', () => {
+  it('holds exactly one command plugin, rejects ambiguous active calls, and only republishes admission after verified release', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id;
+    const otherEntry = path.join(dir, 'other.cjs');
+    await fs.writeFile(otherEntry, fixture.replaceAll('Echo.Mixed', 'Other.Exact'));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [otherEntry] } });
+    const other = manager.snapshot().plugins.find(p => p.id !== id)!.id;
+    const operation = '00000000-0000-4000-8000-000000000001';
+    const publications: boolean[] = [];
+    manager.onChanged(() => publications.push(manager.publicationMaintenanceActive()));
+    const context = (fields: Partial<CallContext>): CallContext => ({ startedAt: Date.now(), transportKey: null, agent: null,
+      caller: { transportKey: null, requestId: null, conversationId: 'other-chat' }, outcome: null, evidence: emptyEvidence(), ...fields });
+    const during = async (fields: Partial<CallContext>, check: () => Promise<unknown>) => {
+      let release!: () => void;
+      const pending = trackInFlight(context(fields), () => new Promise<void>(resolve => { release = resolve; }));
+      try { await check(); } finally { release(); await pending; }
+    };
+    for (const fields of [{ tool: 'unknown-nonempty' }, { tool: 'unknown', surface: 'core' },
+      { tool: 'Other.Exact', surface: 'plugins' }, { tool: 'Other.Exact', surface: 'plugins', pluginId: id },
+      { tool: 'Echo.Mixed', surface: 'plugins', pluginId: id }, { tool: 'exec', surface: 'plugins' },
+      { tool: 42, surface: 'core' }] as Partial<CallContext>[]) {
+      await during(fields, () => expect(manager.maintenanceStep(id, operation, 'hold', randomUUID())).rejects.toThrow('plugin_maintenance_ambiguous_call'));
+    }
+    await during({ tool: 'Other.Exact', surface: 'plugins', pluginId: other }, async () => {
+      expect(await manager.maintenanceStep(id, operation, 'hold', randomUUID())).toMatchObject({ phase: 'held', enabled: true });
+    });
+    expect(publications.at(-1)).toBe(true);
+    expect((await manager.call('Echo.Mixed', { value: 'must not dispatch' })).isError).toBe(true);
+    expect((await manager.call('Other.Exact', { value: 'other works' })).isError).toBe(false);
+    expect(() => manager.restart(id)).toThrow('plugin_maintenance_held');
+    expect(() => manager.setEnabled(id, true)).toThrow('plugin_maintenance_held');
+    expect(() => manager.configure(id, { name: 'racing configuration' })).toThrow('plugin_maintenance_held');
+    await expect(manager.maintenanceStep(id, 'wrong-owner', 'stop', randomUUID())).rejects.toThrow('plugin_maintenance_owner_mismatch');
+    await during({ tool: 'exec_command', surface: 'core' }, async () => {
+      expect(await manager.maintenanceStep(id, operation, 'stop', randomUUID())).toMatchObject({ phase: 'stopped', enabled: false });
+    });
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
+    expect(await manager.maintenanceStep(id, operation, 'start', randomUUID())).toMatchObject({ phase: 'started', status: 'ready' });
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
+    expect((await manager.call('Echo.Mixed', { value: 'still held' })).isError).toBe(true);
+    expect(await manager.maintenanceStep(id, operation, 'release', randomUUID())).toMatchObject({ phase: 'released', status: 'ready', enabled: true });
+    expect(publications.at(-1)).toBe(false);
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(true);
+    expect((await manager.call('Echo.Mixed', { value: 'now admitted' })).isError).toBe(false);
+  });
+  it('serializes concurrent transitions and retains exact results across delayed duplicates and later holds', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id, operation = randomUUID();
+    const step = (action: Parameters<PluginManager['maintenanceStep']>[2], requestId = randomUUID(), op = operation) => manager.maintenanceStep(id, op, action, requestId);
+    const holdId = randomUUID(), stopId = randomUUID(), startId = randomUUID(), releaseId = randomUUID();
+    const held = await step('hold', holdId);
+    expect(await step('hold', holdId)).toEqual(held);
+    const internals = manager as unknown as { disconnect: (...args: any[]) => Promise<void>; connect: (...args: any[]) => Promise<void> };
+    const disconnect = internals.disconnect.bind(manager), connect = internals.connect.bind(manager);
+    let enter!: () => void, unblock!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    const stopSpy = vi.spyOn(internals, 'disconnect').mockImplementationOnce(async (...args) => { enter(); await blocked; return disconnect(...args); });
+    const startSpy = vi.spyOn(internals, 'connect').mockImplementation((...args) => connect(...args));
+    const first = step('stop', stopId);
+    await entered;
+    const duplicate = step('stop', stopId), anotherStop = step('stop'), start = step('start', startId);
+    let settled = false; void duplicate.then(() => { settled = true; });
+    try {
+      expect((await step('status')).phase).toBe('stopping');
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(settled).toBe(false);
+      expect((await manager.call('Echo.Mixed', { value: 'held' })).isError).toBe(true);
+    } finally { unblock(); }
+    const stopped = await first;
+    expect(await duplicate).toEqual(stopped);
+    expect(await anotherStop).toMatchObject({ phase: 'stopped' });
+    expect(await start).toMatchObject({ phase: 'started' });
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    // A delayed stop replay after startup must not stop the candidate.
+    expect(await step('stop', stopId)).toEqual(stopped);
+    expect((await step('status')).phase).toBe('started');
+    await expect(step('start', stopId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    let releaseEnter!: () => void, releaseUnblock!: () => void;
+    const releaseEntered = new Promise<void>(resolve => { releaseEnter = resolve; });
+    const releaseBlocked = new Promise<void>(resolve => { releaseUnblock = resolve; });
+    const saved = durableModule.writeDurableNow;
+    const saveSpy = vi.spyOn(durableModule, 'writeDurableNow').mockImplementationOnce(async (...args) => { releaseEnter(); await releaseBlocked; return saved(...args); });
+    const releasing = step('release', releaseId);
+    await releaseEntered;
+    const releaseDuplicate = step('release', releaseId), releaseOther = step('release');
+    try {
+      expect((await step('status')).phase).toBe('releasing');
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect((await manager.call('Echo.Mixed', { value: 'still held' })).isError).toBe(true);
+    } finally { releaseUnblock(); }
+    const release = await releasing;
+    expect(await releaseDuplicate).toEqual(release);
+    expect(await releaseOther).toEqual(release);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    saveSpy.mockRestore();
+    expect(await step('release', releaseId)).toEqual(release);
+    expect(await step('status')).toEqual(release);
+    const lateReleaseId = randomUUID(), statusId = randomUUID();
+    expect(await step('release', lateReleaseId)).toEqual(release);
+    await expect(step('status', lateReleaseId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    await expect(step('start', lateReleaseId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    await expect(step('status', stopId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    expect(await step('status', statusId)).toEqual(release);
+    expect(await step('status', statusId)).toEqual(release);
+    await expect(step('release', statusId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    expect((await manager.call('Echo.Mixed', { value: 'released' })).isError).toBe(false);
+    const later = randomUUID();
+    await step('hold', randomUUID(), later);
+    expect(await step('status')).toEqual(release);
+    await expect(step('hold')).rejects.toThrow('plugin_maintenance_already_released');
+    expect((await step('status', randomUUID(), later)).phase).toBe('held');
+    await step('release', randomUUID(), later);
+  });
+  it('never allocates receipt slots for thousands of rejected holds and keeps live status IDs separate from transition capacity', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id;
+    const op = randomUUID(), holdId = randomUUID(), statusId = randomUUID();
+    const step = (action: Parameters<PluginManager['maintenanceStep']>[2], requestId = randomUUID(), operation = op) => manager.maintenanceStep(id, operation, action, requestId);
+    const internals = manager as unknown as { maintenanceReceipts: Map<string, unknown> };
+    const initial = internals.maintenanceReceipts.size;
+    for (let i = 0; i < 4100; i++) {
+      await expect(manager.maintenanceStep(randomUUID(), randomUUID(), 'hold', randomUUID())).rejects.toThrow();
+    }
+    expect(internals.maintenanceReceipts.size).toBe(initial);
+    await step('hold', holdId);
+    for (let i = 0; i < 4100; i++) {
+      await expect(step('hold', randomUUID(), randomUUID())).rejects.toThrow('plugin_maintenance_held');
+    }
+    expect(internals.maintenanceReceipts.size).toBe(initial + 1);
+    expect((await step('status', statusId)).phase).toBe('held');
+    await expect(step('stop', statusId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    await expect(step('status', holdId)).rejects.toThrow('plugin_maintenance_request_conflict');
+    for (let i = 0; i < 63; i++) await step('status');
+    await expect(step('status')).rejects.toThrow('plugin_maintenance_request_capacity');
+    await step('stop');
+    expect((await step('status', statusId)).phase).toBe('stopped');
+    await step('start');
+    expect((await step('status', statusId)).phase).toBe('started');
+    const released = await step('release');
+    expect(await step('status', statusId)).toEqual(released);
+    const next = randomUUID();
+    await step('hold', randomUUID(), next);
+    await step('release', randomUUID(), next);
+    expect(internals.maintenanceReceipts.size).toBe(initial + 2);
+  });
+  it('does not release a candidate whose live transport closes during the durable enable write', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const id = manager.snapshot().plugins[0]!.id, op = randomUUID();
+    const step = (action: Parameters<PluginManager['maintenanceStep']>[2]) => manager.maintenanceStep(id, op, action, randomUUID());
+    await step('hold'); await step('stop'); await step('start');
+    const live = (manager as unknown as { live: Map<string, { client: Client }> }).live.get(id)!;
+    let enter!: () => void, unblock!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    const saved = durableModule.writeDurableNow;
+    const spy = vi.spyOn(durableModule, 'writeDurableNow').mockImplementationOnce(async (...args) => { enter(); await blocked; return saved(...args); });
+    const release = step('release');
+    const rejection = expect(release).rejects.toThrow('plugin_maintenance_start_failed');
+    await entered;
+    try { await live.client.close(); }
+    finally { unblock(); }
+    await rejection;
+    spy.mockRestore();
+    expect((await step('status')).phase).toBe('started');
+    expect((await durableModule.readDurable<any[]>('plugins'))?.find(p => p.id === id).enabled).toBe(false);
+    expect((await manager.call('Echo.Mixed', { value: 'not admitted' })).isError).toBe(true);
+    await step('stop'); await step('start'); await step('release');
+    expect((await manager.call('Echo.Mixed', { value: 'admitted' })).isError).toBe(false);
+  });
+  it.each([
+    ['photoshop_guard_review_image', 'chat-a', { 'paintpilot/review-context': 'chat-a' }],
+    ['photoshop_guard_review_image', 'chat-b', { 'paintpilot/review-context': 'chat-b' }],
+    ['photoshop_guard_review_image', null, undefined],
+    ['Echo.Mixed', 'chat-a', undefined],
+  ] as const)('forwards verified PaintPilot review identity only to Guard: %s / %s', async (name, conversationId, expected) => {
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', name));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const authored = { value: 'unchanged' };
+    expect((await manager.call(name, authored, undefined, undefined, conversationId)).isError).toBe(false);
+    const params = upstream.mock.calls.at(-1)![0];
+    expect(params.arguments).toEqual(authored);
+    expect(params._meta).toEqual(expected);
+  });
+
+  it('dispatches Guard mutations without Host Stop environment or token and retains exact review provenance', async () => {
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', 'photoshop_guard_cycle_auto').replace('process.env.TEST_SECRET||m.params.arguments.value',"String(['COS_HOST_STOP_ENDPOINT','COS_HOST_STOP_KEY','PHOTOSHOP_COS_HOST_STOP_REQUIRED'].some(k=>process.env[k]!==undefined))"));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const witness = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const call = () => runInCallContext({
+      startedAt: Date.now(), transportKey: null, agent: null, outcome: null, evidence: emptyEvidence(),
+      caller: { transportKey: null, conversationId: 'chat-a', requestId: 'request-1', sessionId: 'session-1' },
+    }, () => manager.call('photoshop_guard_cycle_auto', { value: 'safe' }, undefined, undefined, 'chat-a', 'request-1'));
+    const result = await call();
+    expect(result.isError).toBe(false);
+    expect(result.content[0]).toMatchObject({ type: 'text', text: 'false' });
+    const meta = upstream.mock.calls.at(-1)![0]._meta;
+    expect(meta?.['paintpilot/review-context']).toBe('chat-a');
+    expect(meta?.['paintpilot/review-generation']).toMatch(/^[a-f0-9]{64}$/);
+    expect(meta?.['cos/stop-call-token']).toBeUndefined();
+    witness.mockReturnValue(null);
+    expect((await call()).isError).toBe(false);
+    expect(upstream.mock.calls.at(-1)![0]._meta).toEqual({ 'paintpilot/review-context': 'chat-a' });
+  });
+
+  it('never inherits a review generation after loss of exact native turn proof or session rebinding', async () => {
+    const name = 'photoshop_guard_review_image';
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', name));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const witness = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue('turn-1');
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const call = async (sessionId: string, requestId: string) => {
+      const result = await runInCallContext({
+        startedAt: Date.now(), transportKey: null, agent: null, outcome: null, evidence: emptyEvidence(),
+        caller: { transportKey: null, conversationId: 'chat-a', requestId, sessionId },
+      }, () => manager.call(name, { value: 'review' }, undefined, undefined, 'chat-a', requestId));
+      expect(result.isError).toBe(false);
+      return upstream.mock.calls.at(-1)![0]._meta;
+    };
+    const first = await call('session-1', 'request-1');
+    expect(first?.['paintpilot/review-generation']).toMatch(/^[a-f0-9]{64}$/);
+    expect((await call('session-1', 'request-2'))?.['paintpilot/review-generation']).toBe(first?.['paintpilot/review-generation']);
+    witness.mockReturnValue(null);
+    expect(await call('session-1', 'request-3')).toEqual({ 'paintpilot/review-context': 'chat-a' });
+    witness.mockReturnValue('turn-2');
+    const next = await call('session-1', 'request-4');
+    expect(next?.['paintpilot/review-generation']).not.toBe(first?.['paintpilot/review-generation']);
+    expect((await call('session-2', 'request-5'))?.['paintpilot/review-generation']).not.toBe(next?.['paintpilot/review-generation']);
+  });
+
+  it('does not require the optional Photoshop Host Stop proof for ordinary plugin dispatch', async () => {
+    await fs.writeFile(entry, fixture.replaceAll('Echo.Mixed', 'photoshop_apply_local_deformation'));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const proof = vi.spyOn(recorder, 'liveRequestTurn').mockReturnValue(null);
+    const upstream = vi.spyOn(Client.prototype, 'callTool');
+    const result = await manager.call('photoshop_apply_local_deformation', { value: 'fixture' },
+      undefined, undefined, 'conversation-1', 'request-1');
+    expect(result.isError).toBe(false);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(upstream.mock.calls[0]![0]._meta).toBeUndefined();
+    expect(proof).not.toHaveBeenCalled();
+  });
   it.each(['read', 'exec_command', 'write_stdin', 'agents'] as const)('names the Core connector for %s without dispatching or implying a disabled permission', async (name) => {
     const upstream = vi.spyOn(Client.prototype, 'callTool');
     const outcome = vi.fn();
@@ -260,6 +510,109 @@ describe('external plugin authority', () => {
     // Switching tools off frees room for the next ones.
     await manager.setToolEnabled(id, 'big_0', false);
     expect(manager.tools().map(tool => tool.name)).toContain(firstLeftOut);
+    await manager.close();
+    manager = new PluginManager();
+    await manager.initialize(dir);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(manager.snapshot().plugins[0]?.tools).toHaveLength(300);
+  });
+
+  it('allows larger publication limits to be configured durably without discarding a live server', async () => {
+    const tools = Array.from({ length: 170 }, (_, index) => ({
+      name: 'rea_' + index, description: 'x'.repeat(10_000), inputSchema: { type: 'object' },
+    }));
+    await fs.writeFile(entry, fixture.replace(/const tools=.*?;\n/, `const tools=${JSON.stringify(tools)};\n`));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    expect(manager.tools().length).toBeLessThan(170);
+    const state = await manager.configurePublicationLimits({ maxTools: 256, schemaBytes: 3 * 1024 * 1024 });
+    expect(state.publicationLimits).toEqual({ maxTools: 256, schemaBytes: 3 * 1024 * 1024 });
+    expect(manager.tools()).toHaveLength(170);
+    await manager.close();
+    manager = new PluginManager();
+    await manager.initialize(dir);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(manager.tools()).toHaveLength(170);
+  });
+
+  it('can bind one persistent plugin session to a verified conversation without cross-chat reuse', async () => {
+    const row = (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] },
+      sessionScope: 'conversation', longestCallSeconds: 900 })).plugins[0]!;
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'unattributed' }))).toContain('PLUGIN_SESSION_UNATTRIBUTED');
+    expect((await manager.call('Echo.Mixed', { value: 'first chat' }, undefined, undefined, 'chat-1')).structuredContent)
+      .toEqual({ value: 'first chat' });
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'wrong chat' }, undefined, undefined, 'chat-2')))
+      .toContain('PLUGIN_SESSION_OWNED');
+    expect((await manager.call('Echo.Mixed', { value: 'same server' }, undefined, undefined, 'chat-1')).structuredContent)
+      .toEqual({ value: 'same server' });
+    expect(manager.snapshot().plugins[0]?.status).toBe('ready');
+    manager.rebindSessionOwners('chat-1', 'chat-resumed');
+    expect((await manager.call('Echo.Mixed', { value: 'resumed' }, undefined, undefined, 'chat-resumed')).structuredContent).toEqual({ value: 'resumed' });
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'old' }, undefined, undefined, 'chat-1'))).toContain('PLUGIN_SESSION_OWNED');
+    await manager.restart(row.id);
+    expect((await manager.call('Echo.Mixed', { value: 'rebound' }, undefined, undefined, 'chat-2')).structuredContent)
+      .toEqual({ value: 'rebound' });
+  });
+
+  it('fork lifecycle: keeps a real stateful MCP process and its counter through the actual continuation transaction', async () => {
+    const continuation = await import('../src/main/session/continuation.js');
+    const goal = await import('../src/main/goal.js');
+    const { SAMPLE_BRIEF } = await import('./helpers.js');
+    configModule.initConfigPath(dir);
+    sessionStore.initSessionStore(dir);
+    await configModule.saveConfig(configModule.defaultConfig());
+    const source = 'chat-stateful-plugin-a', destination = 'chat-stateful-plugin-b';
+    const session = await sessionStore.createSession({ title: 'Stateful plugin transfer', conversationId: source });
+    // A counter held in the child process distinguishes a preserved runtime from
+    // a transparent restart. The manager and the durable rebind are both real.
+    await fs.writeFile(entry, fixture.replace('const tools=', 'let calls=0;const tools=')
+      .replace('structuredContent:{value:m.params.arguments.value}', 'structuredContent:{value:String(++calls)+":"+m.params.arguments.value}'));
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] }, sessionScope: 'conversation' });
+    continuation.setContinuationRecoveryHooks({ movePluginOwners: (from, to) => manager.rebindSessionOwners(from, to) });
+    try {
+      expect((await manager.call('Echo.Mixed', { value: 'before' }, undefined, undefined, source)).structuredContent).toEqual({ value: '1:before' });
+      await goal.setGoalObjectiveNow(source, 'Preserve the running plugin');
+      await goal.setGoalSwitchNow(source, 'goal', true);
+      const ticket = await continuation.openContinuationNow(session.id, source);
+      await continuation.attachSummary(ticket.token, SAMPLE_BRIEF);
+      expect(await continuation.claimContinuationNow(ticket.token, 'stateful-page')).not.toBeNull();
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'too early' }, undefined, undefined, destination))).toContain('PLUGIN_SESSION_OWNED');
+      expect(await continuation.commitContinuation(ticket.token, destination)).toBe(true);
+      expect((await sessionStore.getSession(session.id))?.conversationId).toBe(destination);
+      expect(goal.goalObjectiveFor(destination)).toBe('Preserve the running plugin');
+      expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'old page' }, undefined, undefined, source))).toContain('PLUGIN_SESSION_OWNED');
+      expect((await manager.call('Echo.Mixed', { value: 'after' }, undefined, undefined, destination)).structuredContent).toEqual({ value: '2:after' });
+    } finally {
+      continuation.resetContinuationsForTests();
+      goal.resetGoalStateForTests();
+      sessionStore.resetSessionStoreForTests();
+      await durableModule.flushDurable();
+    }
+  });
+
+  it('refuses to assign a still-running shared server to one chat without an explicit disconnect', async () => {
+    const row = (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;
+    expect(manager.snapshot().plugins[0]?.status).toBe('ready');
+    await expect(manager.configure(row.id, { sessionScope: 'conversation' })).rejects.toThrow('Disable this plugin');
+    expect(manager.snapshot().plugins[0]?.sessionScope).toBe('shared');
+    expect((await manager.call('Echo.Mixed', { value: 'unchanged' })).structuredContent).toEqual({ value: 'unchanged' });
+    await manager.setEnabled(row.id, false);
+    await manager.configure(row.id, { sessionScope: 'conversation' });
+    await manager.setEnabled(row.id, true);
+    expect(JSON.stringify(await manager.call('Echo.Mixed', { value: 'not attributed' }))).toContain('PLUGIN_SESSION_UNATTRIBUTED');
+    expect((await manager.call('Echo.Mixed', { value: 'new owner' }, undefined, undefined, 'chat-1')).structuredContent)
+      .toEqual({ value: 'new owner' });
+  });
+
+  it('forwards provider progress messages without claiming they represent percentage completion', async () => {
+    await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
+    const real = Client.prototype.callTool;
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation(async function (this: Client, params, options) {
+      options?.onprogress?.({ progress: 7, message: 'Waiting for Ghidra startup' });
+      return real.call(this, params, options);
+    });
+    const updates: Array<{ progress: number; message?: string }> = [];
+    await manager.call('Echo.Mixed', { value: 'ready' }, undefined, update => updates.push(update));
+    expect(updates).toEqual([{ progress: 7, message: 'Waiting for Ghidra startup' }]);
   });
 
   it('keeps a server failure distinct from a disabled tool on subsequent cached calls', async () => {

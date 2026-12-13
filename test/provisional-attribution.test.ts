@@ -6,10 +6,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as store from '../src/main/session/store.js';
 import { getLog } from '../src/main/logger.js';
 import { positionOf } from '../src/shared/chronology.js';
-import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
+import { defaultConfig, getConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { flushDurable, initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { observeProviderSessionRequest, requestCorrelation, restoreRequestCorrelations, resetCorrelationRegistryForTests } from '../src/main/session/correlation.js';
-import { captureRecordingContext, flushRecorder, freshCallOrigin, onSessionChange, recordChatObservations,
+import { captureRecordingContext, flushRecorder, freshCallOrigin, liveRequestTurn, onSessionChange, recordChatObservations,
   recordRequestEvidence, recordToolCall, recordingContextCurrent, repairDeterministicAttribution,
   resetRecorderForTests, sessionForConversation } from '../src/main/session/recorder.js';
 import { flushSessions, getSession, indexedSessions, initSessionStore, readAsset, readEvents, rebindSession,
@@ -48,6 +48,61 @@ afterEach(async () => {
   resetRecorderForTests(); resetSessionStoreForTests(); unsetSessionRootForTests(); resetDurableForTests();
   vi.useRealTimers();
   await rm(directory, { recursive: true, force: true });
+});
+
+it('requires the page to identify the exact request and live turn for a delayed Stop check', async () => {
+  const session = await begin();
+  const requestId = 'page-chat-a-turn-a';
+  expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
+  await recordRequestEvidence('chat-a', [{ kind: 'tool_evidence', time: Date.now(), turnId: 'turn-a',
+    fiberConversationId: 'chat-a', calls: [{ tool: '', messageId: 'msg', requestId, order: 0, answered: false }] }]);
+  expect(liveRequestTurn(session, 'chat-a', requestId)).toBe('turn-a');
+  expect(liveRequestTurn(session, 'chat-a', 'other')).toBeNull();
+  await recordChatObservations('chat-a', [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-b' }]);
+  expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
+});
+
+it('traces an unbound request and its later exact page turn without changing the verdict', async () => {
+  const before = getConfig();
+  await saveConfig({ ...before, ui: { ...before.ui, traceStopTurns: true } });
+  try {
+    const session = await begin();
+    const requestId = 'page-chat-a-turn-a';
+    expect(liveRequestTurn(session, 'chat-a', requestId)).toBeNull();
+    await recordRequestEvidence('chat-a', [{ kind: 'tool_evidence', time: Date.now(), turnId: 'turn-a',
+      fiberConversationId: 'chat-a', calls: [{ tool: '', messageId: 'msg', requestId, order: 0, answered: false }] }]);
+    expect(liveRequestTurn(session, 'chat-a', requestId)).toBe('turn-a');
+    const lines = getLog().map(row => row.message).filter(message => message.startsWith('stop-turn trace ' + requestId));
+    expect(lines).toEqual(expect.arrayContaining([
+      expect.stringContaining('live-request-turn: sameSession=true active=turn-a proven=none'),
+      expect.stringContaining('recorder: owner=same offered=turn-a accepted=turn-a'),
+      expect.stringContaining('live-request-turn: sameSession=true active=turn-a proven=turn-a')
+    ]));
+  } finally { await saveConfig(before); }
+});
+
+it('does not attribute a late request to a newer turn, even with concurrent requests', async () => {
+  const chat = 'aaaaaaaa-1111-4111-8111-111111111111', sessionId = await begin(chat);
+  const proveTurn = (requestId: string, turnId: string) => recordRequestEvidence(chat, [{
+    kind: 'tool_evidence', time: Date.now(), turnId, fiberConversationId: chat,
+    calls: [{ tool: 'read', messageId: 'msg-' + requestId, requestId, order: 0, answered: false }]
+  }]);
+  const oldRequest = `page-${chat}-turn-a`;
+  await proveTurn(oldRequest, 'turn-a');
+  expect(liveRequestTurn(sessionId, chat, oldRequest)).toBe('turn-a');
+  await recordChatObservations(chat, [{ kind: 'turn_end', time: Date.now(), turnId: 'turn-a', outcome: 'completed' },
+    { kind: 'turn_start', time: Date.now() + 1, turnId: 'turn-b' }]);
+  await proveTurn('new-request', 'turn-b');
+  await Promise.all([proveTurn('parallel-request-1', 'turn-b'), proveTurn('parallel-request-2', 'turn-b')]);
+  expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
+  for (const requestId of ['new-request', 'parallel-request-1', 'parallel-request-2'])
+    expect(liveRequestTurn(sessionId, chat, requestId)).toBe('turn-b');
+  expect(liveRequestTurn(sessionId, chat, oldRequest)).toBeNull();
+  await begin('chat-other');
+  expect(liveRequestTurn(sessionId, chat, 'page-chat-other-turn-a')).toBeNull();
+  await proveTurn(oldRequest, 'turn-b');
+  expect(liveRequestTurn(sessionId, chat, oldRequest)).toBeNull();
+  expect(liveRequestTurn(sessionId, chat, 'new-request')).toBe('turn-b');
 });
 
 it('records the unexposed second id in the sole evidenced turn without granting caller proof', async () => {

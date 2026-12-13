@@ -10,6 +10,8 @@ import { initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { flushRecorder } from '../src/main/session/recorder.js';
 import { startMcpServer, type McpEndpoint } from '../src/main/mcp/server.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
+import { pluginSchemaFingerprint } from '../src/main/plugin-refresh.js';
+import { getLog } from '../src/main/logger.js';
 import * as recorder from '../src/main/session/recorder.js';
 import * as input from '../src/main/session/input.js';
 import * as agents from '../src/main/agents.js';
@@ -68,6 +70,24 @@ it('publishes exact external JSON schemas only on the separately tokenized Plugi
     expect((await rpc(surface, 'tools/call', { name: plugin.declaration.name, arguments: { name: 'scene' } })).error).toBeDefined();
   }
   expect(plugin.call).not.toHaveBeenCalled();
+});
+it('serves the changed visible schema through MCP tools/list with the publication fingerprint', async () => {
+  const original = plugin.declaration.inputSchema;
+  const before = (await rpc('plugins', 'tools/list')).result.tools;
+  try {
+    plugin.declaration.inputSchema = { ...original, properties: { ...original.properties,
+      footprint_only: { type: 'boolean' }, action: { enum: ['plan', 'record_footprint', 'plan_footprints'] } } } as typeof original;
+    let published = '';
+    endpoint.publication!('plugins', (_name, _version, _instructions, tools) => { published = pluginSchemaFingerprint(tools); });
+    const actual = (await rpc('plugins', 'tools/list')).result.tools;
+    expect(actual[0].inputSchema.properties).toMatchObject({
+      footprint_only: { type: 'boolean' }, action: { enum: ['plan', 'record_footprint', 'plan_footprints'] }
+    });
+    expect(pluginSchemaFingerprint(actual)).toBe(published);
+    expect(published).not.toBe(pluginSchemaFingerprint(before));
+    expect(getLog().some(entry => entry.message.includes(`plugin tools/list served schema=${published.slice(0, 12)} tools=${actual.length}`))).toBe(true);
+    expect(plugin.call).not.toHaveBeenCalled();
+  } finally { plugin.declaration.inputSchema = original; }
 });
 it('preserves structured results, resource blocks and metadata through the shared dispatcher and recorder', async () => {
   const response = await rpc('plugins', 'tools/call', { name: plugin.declaration.name, arguments: { name: 'credential-fixture' } });
@@ -240,6 +260,8 @@ it('preserves an upstream exec tool instead of replacing its individual contract
     expect(listed.result.tools).toEqual([plugin.declaration]);
     const result = await rpc('plugins', 'tools/call', { name: 'exec', arguments: { name: 'scene' } });
     expect(result.result.structuredContent).toEqual({ count: 2 });
-    expect(plugin.call).toHaveBeenCalledWith('exec', { name: 'scene' }, expect.any(Function));
+    // The dispatcher now also forwards internal progress and caller context;
+    // those additions must not replace the provider's own exec contract.
+    expect(plugin.call.mock.calls[0]?.slice(0, 3)).toEqual(['exec', { name: 'scene' }, expect.any(Function)]);
   } finally { plugin.declaration.name = name; }
 });

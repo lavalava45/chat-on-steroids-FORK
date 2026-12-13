@@ -7,8 +7,8 @@ import { isChatBlocked } from './blocked-chats.js';
 // The one worker-wait rule, owned where worker state lives: the page asks the same question
 // over HTTP for `/goal/draft`, and the two must not be able to disagree about it.
 import { waitingForSubAgents } from '../agents.js';
-import { draftFastFollowup, conversationMessages, automaticFinishEnabled, goalDrivingMode, goalObjectiveFor, goalProgressFor, onGoalChange } from '../goal.js';
-import { hasEligibleToolInput, finishNeedsBrowserInput, onInputChange, listInputs, enqueueInput } from './input.js';
+import { draftFastFollowup, conversationMessages, automaticFinishEnabled, goalDrivingMode, goalObjectiveFor, goalProgressFor, onGoalChange, goalCompletionRevisionFor, goalCompletionCurrent } from '../goal.js';
+import { hasEligibleToolInput, finishNeedsBrowserInput, onInputChange, listInputs, enqueueInput, competesForDelivery as dueUserInstruction } from './input.js';
 
 import { logInfo, logWarn } from '../logger.js';
 import { checkAutomaticSend } from '../send-check.js';
@@ -29,9 +29,9 @@ export function sessionFinishDeadline(startedAt: number): number {
   return startedAt + 25_000;
 }
 export async function sessionFinishWaiting(sessionId: string, turnId: string | null | undefined, conversationId: string | null): Promise<boolean> {
-  return !!turnId && finishCalls.has(`${sessionId}:${turnId}`) &&
-    await sessionFinishHeld(sessionId, turnId, conversationId) &&
-    !(await listInputs()).some(entry => entry.sessionId === sessionId && ['queued', 'browser', 'tool'].includes(entry.state));
+  if (!turnId || !finishCalls.has(`${sessionId}:${turnId}`) || !await sessionFinishHeld(sessionId, turnId, conversationId)) return false;
+  const session = await getSession(sessionId);
+  return !(await listInputs()).some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, session) && ['queued', 'browser', 'tool'].includes(entry.state));
 }
 const REMAINING = 'Process any user input attached to this result.';
 
@@ -53,9 +53,11 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
   const key = `${sessionId}:${turnId}`;
   const mode = goalDrivingMode(session.conversationId);
   const objective = goalObjectiveFor(session.conversationId);
+  const completionRevision = goalCompletionRevisionFor(session.conversationId);
   const settingsCurrent = () => getConfig() === configuration &&
     automaticFinishEnabled(session.conversationId!) === automatic &&
-    goalDrivingMode(session.conversationId!) === mode && goalObjectiveFor(session.conversationId!) === objective;
+    goalDrivingMode(session.conversationId!) === mode && goalObjectiveFor(session.conversationId!) === objective &&
+    (mode !== 'goal' || goalCompletionRevisionFor(session.conversationId!) === completionRevision);
   const existing = running.get(key);
   if (existing) {
     const finish = (await getSession(sessionId))?.finishTurn;
@@ -80,7 +82,7 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
         await sessionFinishHeld(sessionId, turnId, session.conversationId);
     };
     const inputs = await listInputs();
-    if (inputs.some(entry => entry.sessionId === sessionId && ['queued', 'browser', 'tool'].includes(entry.state)))
+    if (inputs.some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, session) && ['queued', 'browser', 'tool'].includes(entry.state)))
       return 'Queued user instructions take priority over finish notices and automatic Goal work.';
     let notification = automatic || userRequested ? 'Automatic Goal check.' : 'This turn’s finish notice was already requested; no notification was repeated.';
     if (!userRequested && !automatic && !notified) {
@@ -112,13 +114,13 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
     // authored context; tool-only work cannot change the provider's next decision input.
     const appInput = inputs.filter(entry => entry.sessionId === sessionId && entry.purpose !== 'decision' && !entry.finishOwner &&
       ['tool', 'sent'].includes(entry.state)).slice(-5).map(entry => ({ id: entry.id, text: entry.text }));
-    const inputRevision = createHash('sha256').update(JSON.stringify({ mode, objective, appInput })).digest('hex');
+    const inputRevision = createHash('sha256').update(JSON.stringify({ mode, objective, appInput, ...(mode === 'goal' ? { completionRevision } : {}) })).digest('hex');
     if (authority.decisionRevision && authority.workSeq <= authority.decisionSeq && authority.decisionInputRevision === inputRevision) {
       return `${result} No new work has been recorded since the previous Goal decision; no follow-up was repeated.`;
     }
     const context = await conversationMessages(sessionId, appInput.map(entry => entry.text), generated);
     if (!(await stillCurrent())) return 'The turn or settings changed; the Goal check was discarded.';
-    const revision = createHash('sha256').update(JSON.stringify({ mode, objective, context })).digest('hex');
+    const revision = createHash('sha256').update(JSON.stringify({ mode, objective, context, ...(mode === 'goal' ? { completionRevision } : {}) })).digest('hex');
     const progressId = `finish-goal:${turnId}:${revision}`;
     if (authority.decisionRevision === revision) {
       // A repeated streaming snapshot advanced the source cursor without changing content.
@@ -137,7 +139,7 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
     const controller = new AbortController();
     const knownInputs = new Set(inputs.map(entry => entry.id));
     const currentDecision = async () => await stillCurrent() && !(await listInputs()).some(entry =>
-      entry.sessionId === sessionId && !entry.finishOwner && !knownInputs.has(entry.id) &&
+      entry.sessionId === sessionId && !entry.finishOwner && !knownInputs.has(entry.id) && dueUserInstruction(entry, session) &&
       ['queued', 'browser', 'tool', 'sent'].includes(entry.state));
     const checkDecision = () => {
       // Revoke before awaiting IO: Off/On or Goal/Loop/Goal cannot revive a request.
@@ -169,8 +171,12 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
         void recordProgress(sessionId, progressId, draft.text, anchor, turnId);
       });
       if (!(await currentDecision())) result = 'The turn changed or new user instructions took priority; the old Goal follow-up was discarded.';
-      else if (reply) {
-        if ((await listInputs()).some(entry => entry.sessionId === sessionId && ['queued', 'browser', 'tool'].includes(entry.state))) {
+      else if (reply && typeof reply !== 'string') {
+        // A user-only wait can end the turn, but must not release After Goal inputs.
+        await releaseSessionFinish(sessionId, turnId, 'end', completionRevision, false);
+        result = 'Goal is waiting for a step only the user can take. No automatic follow-up was queued; the finish hold was released without recording Goal completion.';
+      } else if (reply) {
+        if ((await listInputs()).some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, session) && ['queued', 'browser', 'tool'].includes(entry.state))) {
           result = `${notification} New user instructions took priority; the automatic follow-up was discarded.`;
         } else {
           const hash = createHash('sha256').update(`${sessionId}:${progressId}`).digest('hex');
@@ -211,7 +217,8 @@ async function prepareNotice(sessionId: string, summary: string, userRequested =
         }
         result = `Goal helper says the goal is met, which is unverified. The finish hold was kept. ${notification} ${REMAINING}`;
       } else if (mode === 'goal') {
-        await releaseSessionFinish(sessionId, turnId);
+        if (!goalCompletionCurrent(session.conversationId!, completionRevision)) throw new Error('Goal controls changed before release');
+        await releaseSessionFinish(sessionId, turnId, 'end', completionRevision);
         result = 'Goal found no remaining requested work. The finish hold was released; ChatGPT may complete its answer.';
       }
     } catch (error) {
@@ -244,7 +251,7 @@ async function finishReleased(sessionId: string, turnId: string, conversationId:
   if (finish?.turnId !== turnId) throw new Error('This turn’s finish authority could not be recovered');
   return finish.conversationId === conversationId && finish.released;
 }
-export async function releaseSessionFinish(sessionId: string, expectedTurnId: string, reason: 'end' | 'stop' = 'end'): Promise<void> {
+export async function releaseSessionFinish(sessionId: string, expectedTurnId: string, reason: 'end' | 'stop' = 'end', goalCompletionRevision?: string, recordGoalCompletion = true): Promise<void> {
   const session = await getSession(sessionId);
   if (!session?.conversationId || session.activeTurnId !== expectedTurnId) throw new Error('The active turn changed; refresh before ending it');
   // #2082: a person's Stop never waits on finish bookkeeping. A turn whose finish record does not
@@ -253,14 +260,19 @@ export async function releaseSessionFinish(sessionId: string, expectedTurnId: st
     logInfo(`finish: Stop of turn ${expectedTurnId} in ${session.conversationId} — no finish hold was recorded for this turn; nothing to release`);
     return;
   }
-  if (await finishReleased(sessionId, expectedTurnId, session.conversationId)) return;
+  if (await finishReleased(sessionId, expectedTurnId, session.conversationId)) {
+    if (goalCompletionRevision) throw new Error('Goal finish hold was already released');
+    return;
+  }
   const latest = await getSession(sessionId);
   if (latest?.activeTurnId !== expectedTurnId || latest.conversationId !== session.conversationId) throw new Error('The active turn changed; refresh before ending it');
+  if (goalCompletionRevision && !goalCompletionCurrent(session.conversationId, goalCompletionRevision)) throw new Error('Goal controls changed before release');
   const message = reason === 'stop'
     ? 'Stop requested. The finish hold was released; ChatGPT has not yet confirmed that generation stopped.'
     : 'Finish hold released. ChatGPT may finish its answer; generation has not been stopped.';
   const receipt = await recordProgress(sessionId, `finish-release:${expectedTurnId}`, message,
-    undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId });
+    undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId, ...(goalCompletionRevision && recordGoalCompletion ? { goalCompletionRevision } : {}) },
+    undefined, goalCompletionRevision ? () => goalCompletionCurrent(session.conversationId!, goalCompletionRevision) : undefined);
   if (!receipt) throw new Error('End turn could not be saved; this turn remains held');
   for (const listener of releaseListeners) listener();
 }
@@ -319,7 +331,7 @@ export async function announceSessionFinish(sessionId: string, summary: string, 
   const key = `${sessionId}:${session.activeTurnId}`;
   finishCalls.set(key, (finishCalls.get(key) ?? 0) + 1);
   try {
-    const queued = (await listInputs()).some(entry => entry.sessionId === sessionId && ['queued', 'browser', 'tool'].includes(entry.state));
+    const queued = (await listInputs()).some(entry => entry.sessionId === sessionId && dueUserInstruction(entry, session) && ['queued', 'browser', 'tool'].includes(entry.state));
     const automatic = automaticFinishEnabled(session.conversationId);
     let notice = 'Queued user instructions are ready.';
     if (!queued && automatic) {

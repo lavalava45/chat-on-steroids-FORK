@@ -14,7 +14,17 @@ import { moveChatGroup } from './chat-groups.js';
 import type { ChatGroupsState } from '../shared/chat-groups.js';
 import { logInfo, logWarn } from './logger.js';
 import { isListedChatgptProject } from './chatgpt-project-catalog.js';
-import { CHATGPT_PROJECT_ID, MAX_RELATED_FOLDERS, PROJECT_COLORS, type ChatgptProjectLink, type LocalProject, type ProjectColor, type RelatedFolderView } from '../shared/projects.js';
+import {
+  CHATGPT_PROJECT_ID,
+  MAX_RELATED_FOLDERS,
+  PROJECT_COLORS,
+  PROJECT_PERMISSION_MODES,
+  type ChatgptProjectLink,
+  type LocalProject,
+  type ProjectColor,
+  type ProjectPermissionMode,
+  type RelatedFolderView
+} from '../shared/projects.js';
 
 const at = z.number().finite().nonnegative();
 const requestId = z.string().uuid();
@@ -29,6 +39,7 @@ const chatgptSchema = z.discriminatedUnion('state', [
 const projectSchema = z.object({
   id: z.string().uuid(), name: z.string().min(1).max(160), path: z.string().min(1).max(32768),
   color: z.enum(PROJECT_COLORS).optional(),
+  permissionMode: z.literal('read-plus-plugins').optional(),
   createdAt: z.number().finite().nonnegative(), ungrouped: z.boolean().optional(), secretsShieldOff: z.boolean().optional(),
   chatgpt: chatgptSchema.optional(),
   remote: z.object({ host: z.string().min(1).max(255), port: z.number().int().min(1).max(65535).optional(), path: z.string().min(1).max(4096) }).optional(),
@@ -212,6 +223,30 @@ export function createChatgptProjectFor(projectId: string, options: { replace?: 
 }
 
 /**
+ * Project-local model permissions are a restriction layer over the global settings.
+ * inherit is represented by absence on disk so older catalogs and future defaults keep
+ * their historical meaning.
+ */
+export function setProjectPermissionMode(projectId: string, mode: ProjectPermissionMode): Promise<LocalProject> {
+  const operation = mutations.then(async () => {
+    z.string().uuid().parse(projectId);
+    const normalized = z.enum(PROJECT_PERMISSION_MODES).parse(mode);
+    const projects = await listProjects();
+    const project = projects.find(row => row.id === projectId);
+    if (!project) throw new Error('Project not found');
+    const { permissionMode: _, ...withoutPermissionMode } = project;
+    const updated: LocalProject = normalized === 'inherit'
+      ? withoutPermissionMode
+      : { ...withoutPermissionMode, permissionMode: normalized };
+    if ((project.permissionMode ?? 'inherit') === normalized) return project;
+    await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
+    return updated;
+  });
+  mutations = operation.catch(() => undefined);
+  return operation;
+}
+
+/**
  * Takes a project's ChatGPT Project link away (Haz on #1757): its new chats start outside any
  * ChatGPT Project until another is chosen. Nothing in ChatGPT changes; the Project and its chats
  * stay there. Never while a new one is being created.
@@ -232,6 +267,18 @@ export function unlinkChatgptProject(projectId: string): Promise<LocalProject> {
   });
   mutations = operation.catch(() => undefined);
   return operation;
+}
+
+/** Fail closed for a session that still names a project row which is unexpectedly unavailable. */
+export async function projectPermissionMode(projectId: string | null | undefined): Promise<ProjectPermissionMode> {
+  if (!projectId) return 'inherit';
+  const project = await getProject(projectId);
+  return project?.permissionMode ?? (project ? 'inherit' : 'read-plus-plugins');
+}
+
+/** Used only to decide whether mutating calls need exact caller identity before admission. */
+export async function hasRestrictedProjectPermissions(): Promise<boolean> {
+  return (await listProjects()).some(project => project.permissionMode === 'read-plus-plugins');
 }
 
 /** Remove only the grouping. One catalog commit also covers unloaded sessions and

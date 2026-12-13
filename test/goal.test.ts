@@ -13,6 +13,8 @@
 
 import { BROWSER_PICKUP_ATTEMPT_LIMIT } from '../src/shared/recovery.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { recordLoopMcpProof } from './goal-mcp-proof.js';
 import * as prompts from '../src/shared/goal.js';
 
@@ -62,7 +64,7 @@ function stream(chunks: string[]): Response {
 const delta = (text: string): string => `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n`;
 
 /** The non-streaming strict response shape requested from OpenRouter in production. */
-function decision(action: 'stop' | 'continue', reply = ''): Response {
+function decision(action: 'stop' | 'await_user' | 'continue', reply = ''): Response {
   return Response.json({
     choices: [{ message: { content: JSON.stringify({ action, reply }) } }]
   });
@@ -528,8 +530,8 @@ describe('what leaves this machine', () => {
   });
 
   // #2346: a chat that registered its plan with the Core plan tool and left every step pending was judged "done" by
-  // the helper, four times in a row, because planning the work looked like having done it. The plan is the chat's own
-  // statement of what is left, so the helper is told about it, and told a request with unfinished steps is not complete.
+  // the helper, four times in a row, because planning the work looked like having done it. Keep the plan as progress
+  // context, but do not turn every open item into an independent obligation that overrides the latest user scope.
   it.each([
     ['pending steps', [{ step: 'Audit the importer', status: 'pending' }, { step: 'Write the migration', status: 'in_progress' }, { step: 'Plan the work', status: 'completed' }], true],
     ['all steps completed', [{ step: 'Audit the importer', status: 'completed' }], false],
@@ -556,11 +558,57 @@ describe('what leaves this machine', () => {
       expect(system).toContain('- Audit the importer (pending)');
       expect(system).toContain('- Write the migration (in progress)');
       expect(system).not.toContain('Plan the work');
-      expect(system).toContain('not complete');
-      expect(getLog().some(entry => entry.message.includes("the chat's plan in c-goal-plan has unfinished steps"))).toBe(true);
+      expect(system).toContain('progress context, not a separate user instruction');
+      expect(system).toContain('original user request, subsequent user corrections');
+      expect(system).toContain('latest explicit instruction controls any explicit narrowing');
+      expect(system).toContain('Continue only with steps that are necessary');
+      expect(system).toContain('writing a plan alone is not execution');
+      expect(system).not.toContain('request is not complete while any');
+      expect(getLog().some(entry => entry.message.includes("the chat's plan in c-goal-plan has unfinished steps") &&
+        entry.message.includes('reconcile them with the latest request'))).toBe(true);
     } else {
       expect(system).not.toContain('unfinished steps');
     }
+  });
+
+  it('keeps stale plan items subordinate to a narrowed latest user request', async () => {
+    await saveConfig({
+      ...defaultConfig(),
+      goal: { ...defaultConfig().goal, backend: 'api', loopBackend: 'api', enabled: true, model: 'deepseek/deepseek-v4-flash' }
+    });
+    const session = await createSession({ title: 'goal', conversationId: 'c-goal-plan-scope' });
+    const { updateSessionPlan } = await import('../src/main/session/store.js');
+    expect(await updateSessionPlan(session.id, 'c-goal-plan-scope', { plan: [
+      { step: 'Create the Windows EXE', status: 'in_progress' },
+      { step: 'Update the architecture documentation', status: 'pending' },
+      { step: 'Commit the release changes', status: 'pending' },
+      { step: 'Run the separate operator acceptance checklist', status: 'pending' }
+    ] }, 1_050)).toBe(true);
+    const originalRequest = 'Prepare the Windows release: create the EXE, update the docs, commit the changes, and run the 39-tool operator acceptance.';
+    const latestRequest = 'Only create the Windows EXE now; leave documentation and operator acceptance for later.';
+    await appendEvent(session.id, { time: 900, source: 'extension', kind: 'user_message',
+      message: { text: originalRequest, truncated: false, chars: originalRequest.length } });
+    await appendEvent(session.id, { time: 1_000, source: 'extension', kind: 'user_message',
+      message: { text: latestRequest, truncated: false, chars: latestRequest.length } });
+    await appendEvent(session.id, { time: 1_100, source: 'extension', kind: 'assistant_message', final: true,
+      message: { text: 'The EXE is ready.', truncated: false, chars: 17 } });
+    let sent: any = null;
+    globalThis.fetch = (async (_url: string, init: RequestInit) => { sent = JSON.parse(String(init.body)); return decision('stop', 'The requested EXE is ready.'); }) as never;
+    goal.startGoalDraft({ sessionId: session.id, conversationId: 'c-goal-plan-scope', turnId: 'g-plan-scope' });
+    await settled('c-goal-plan-scope');
+    const messages = sent.messages as Array<{ role: string; content: string }>;
+    const system = messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
+    const userContext = messages.filter(message => message.role === 'user').map(message => message.content).join('\n');
+    expect(userContext).toContain(originalRequest);
+    expect(userContext).toContain(latestRequest);
+    expect(system).toContain('- Create the Windows EXE (in progress)');
+    expect(system).toContain('- Update the architecture documentation (pending)');
+    expect(system).toContain('- Commit the release changes (pending)');
+    expect(system).toContain('- Run the separate operator acceptance checklist (pending)');
+    expect(system).toContain('latest explicit instruction controls any explicit narrowing');
+    expect(system).toContain('Do not pursue stale, superseded, optional, unrelated, or operator-only steps');
+    expect(system).toContain('if the requested outcome is already achieved, stop');
+    expect(system).not.toContain('request is not complete while any');
   });
 
   it('sends the whole conversation with the instruction in front of it', async () => {
@@ -1067,7 +1115,7 @@ describe('the reply', () => {
     expect(goal.goalDraftBusy(id)).toBe(false);
   });
 
-  it('tells the helper that NO_REPLY also fits work only the person can do (#2357)', () => {
+  it('tells the helper to distinguish completion from work only the person can do (#2357)', () => {
     // A Goal whose last open step needs a human action (a manual switch, an approval) had the helper
     // keep writing "wait for the owner" instructions; no message to the executor can carry that step.
     for (const trailer of [prompts.GOAL_SYSTEM_TRAILER, prompts.GOAL_OBJECTIVE_TRAILER]) {
@@ -1075,6 +1123,7 @@ describe('the reply', () => {
       // The closing reminder says it is the one exception to the stored Goal rule, so the two never disagree.
       expect(trailer).toMatch(/one exception to the Goal rule/i);
       expect(trailer).toMatch(/NO_REPLY/);
+      expect(trailer).toMatch(/WAIT_FOR_USER/);
     }
     // Loop never answers NO_REPLY, so its reminder is unchanged.
     expect(prompts.GOAL_LOOP_TRAILER).not.toMatch(/only the user can take/i);
@@ -1088,6 +1137,189 @@ describe('the reply', () => {
     const view = await settled('c-done');
     expect(view.stage).toBe('no-reply');
     expect(view.reply).toBe('');
+  });
+
+  it.each(['structured', 'legacy', 'leaked sentinel', 'stop with wait sentinel'])('pauses for the person without recording completion (%s)', async format => {
+    const conversationId = 'c-wait-for-person', turnId = 'g-wait-person';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-wait', turnId, eventSeq: 1, blocked: false });
+    globalThis.fetch = (async () => format === 'structured' ? decision('await_user')
+      : format === 'legacy' ? stream([delta('WAIT_FOR_USER'), 'data: [DONE]\n'])
+      : decision(format === 'leaked sentinel' ? 'continue' : 'stop', 'WAIT_FOR_USER')) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    const view = await settled(conversationId);
+    expect(view).toMatchObject({ stage: 'failed', error: 'goal_awaiting_user', retryable: false, reply: '' });
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    expect(goal.goalOutcomeFor(conversationId)).toBeFalsy();
+    const snapshot = goal.snapshotGoalReplies();
+    expect(snapshot.replies.find(row => row.conversationId === conversationId)).toMatchObject({ state: 'handled' });
+    goal.restoreGoalReplies(snapshot);
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+  });
+
+  it('keeps a user-only wait distinct from native finish completion', async () => {
+    const sessionId = await seed('c-native-wait-person');
+    globalThis.fetch = (async () => decision('await_user')) as never;
+    expect(await goal.draftFastFollowup(sessionId, undefined, undefined, undefined, 'goal')).toEqual({ awaitingUser: true });
+  });
+
+  it.each([
+    ['structured', 'Complete the independent tests; do not wait for user approval yet.'],
+    ['legacy', 'Complete the independent tests; do not wait for user approval yet.'],
+    ['structured', 'Check the WAIT_FOR_USER implementation and run its tests.'],
+    ['legacy', 'Check the WAIT_FOR_USER implementation and run its tests.']
+  ])('preserves a real continuation containing wait words (%s, %s)', async (format, instruction) => {
+    const conversationId = 'c-continue-wait-words', turnId = 'g-continue-wait';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-continue', turnId, eventSeq: 1, blocked: false });
+    globalThis.fetch = (async () => format === 'structured' ? decision('continue', instruction)
+      : stream([delta(instruction), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    const view = await settled(conversationId);
+    expect(view).toMatchObject({ stage: 'ready', error: null, reply: goal.humanReply(instruction) });
+    expect(goal.goalPendingReplyFor(conversationId)?.turnId).toBe(turnId);
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    goal.restoreGoalReplies(goal.snapshotGoalReplies());
+    expect(goal.goalPendingReplyFor(conversationId)?.turnId).toBe(turnId);
+    expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    expect(await goal.draftFastFollowup(sessionId, undefined, undefined, undefined, 'goal')).toBe(instruction);
+  });
+
+  it('records verified Goal STOP as a durable, restart-safe queue release but not a generic no-reply', async () => {
+    const conversationId = 'c-goal-completion-ledger', turnId = 'g-verified-complete';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({
+      conversationId, sessionId, replyId: 'final-goal-1', turnId,
+      eventSeq: 1, blocked: false
+    });
+    const admittedAt = Date.now() - 1;
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(false);
+    globalThis.fetch = (async () => stream([delta('NO_REPLY'), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    expect((await settled(conversationId)).stage).toBe('no-reply');
+    for (let tries = 0; tries < 100 && !goal.goalCompletedAfter(conversationId, admittedAt); tries++)
+      await new Promise(resolve => setTimeout(resolve, 5));
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(true);
+    const snapshot = goal.snapshotGoalReplies();
+    goal.restoreGoalReplies(snapshot);
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(true);
+    expect(goal.goalCompletedAfter(conversationId, Date.now() + 30_000)).toBe(false);
+  });
+
+  it('does not discharge the owed reply when the STOP receipt cannot be written', async () => {
+    const conversationId = 'c-goal-stop-disk-failure', turnId = 'g-disk-failure';
+    const sessionId = await seed(conversationId);
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-disk', turnId, eventSeq: 1, blocked: false });
+    const rename = fs.rename.bind(fs);
+    const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) === 'goal-replies.json') throw new Error('disk failure');
+      return rename(from, to);
+    });
+    try {
+      globalThis.fetch = (async () => stream([delta('NO_REPLY'), 'data: [DONE]\n'])) as never;
+      goal.startGoalDraft({ sessionId, conversationId, turnId });
+      expect((await settled(conversationId)).stage).toBe('failed');
+      expect(goal.snapshotGoalReplies().replies.find(row => row.conversationId === conversationId)).toMatchObject({ state: 'pending' });
+      expect(goal.goalCompletedAfter(conversationId, 0)).toBe(false);
+    } finally { fault.mockRestore(); }
+  });
+
+  it('invalidates a durable STOP when the objective changes and changes back', async () => {
+    const conversationId = 'c-goal-revision', turnId = 'g-revision';
+    const sessionId = await seed(conversationId);
+    await goal.setGoalObjectiveNow(conversationId, 'First objective');
+    await goal.acceptGoalReplyNow({ conversationId, sessionId, replyId: 'final-revision', turnId, eventSeq: 1, blocked: false });
+    const admittedAt = Date.now() - 1;
+    globalThis.fetch = (async () => stream([delta('NO_REPLY'), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId, conversationId, turnId });
+    expect((await settled(conversationId)).stage).toBe('no-reply');
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(true);
+    await goal.setGoalObjectiveNow(conversationId, 'Other objective');
+    await goal.setGoalObjectiveNow(conversationId, 'First objective');
+    expect(goal.goalCompletedAfter(conversationId, admittedAt)).toBe(false);
+  });
+
+  it('E.26: a completed Painter final cannot silently discharge an exactly attributed unfinished Guard turn', async () => {
+    const id = 'c-paint-e26-unresolved', turnId = 'g-paint-e26';
+    const sessionId = await seed(id);
+    await appendEvent(sessionId, {
+      time: 1200, source: 'mcp', kind: 'tool_call', turnId,
+      call: {
+        callId: 'e26-guard', tool: 'photoshop_guard_cycle_auto', requestId: 'request-paint-e26',
+        conversationId: id, attribution: 'request_id', attributionMethod: 'request_id',
+        args: { text: '{}', chars: 2, truncated: false },
+        result: { text: '{"next_state":"continue_required","next_required_action":"correct form"}', chars: 72, truncated: false },
+        outcome: 'ok', durationMs: 2, summary: { kind: 'other', title: 'Guard continued', tone: 'neutral' }
+      }
+    });
+    await appendEvent(sessionId, {
+      time: 1300, source: 'extension', kind: 'assistant_message', turnId, messageId: 'e26-finished-painter',
+      final: true, message: { text: 'Saved the PSD; all done for now.', chars: 32, truncated: false }
+    });
+    const requests: unknown[] = [];
+    let calls = 0;
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      calls += 1;
+      return calls === 1 ? decision('stop') : decision('continue', 'Correct the disconnected silhouette on its existing owner; inspect the exact pixels, preserve history and repeat the Critic review.');
+    });
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId });
+    const view = await settled(id);
+    expect(view.stage).toBe('ready');
+    expect(view.reply).toContain('Correct the disconnected silhouette');
+    expect(calls).toBe(2);
+    expect(JSON.stringify(requests)).toContain('Verified local PaintPilot Guard evidence');
+    expect(JSON.stringify(requests)).not.toContain('request-paint-e26');
+    expect(JSON.stringify(requests)).not.toContain('next_required_action');
+  });
+
+  it('E.26: repeated unsupported Goal STOP on unfinished Guard becomes an explicit blocker, never goal-met', async () => {
+    const id = 'c-paint-e26-fail', turnId = 'g-paint-e26-fail';
+    const sessionId = await seed(id);
+    await appendEvent(sessionId, {
+      time: 1200, source: 'mcp', kind: 'tool_call', turnId,
+      call: {
+        callId: 'e26-guard-fail', tool: 'photoshop_guard_cycle_auto', requestId: 'request-paint-e26-fail',
+        conversationId: id, attribution: 'request_id', attributionMethod: 'request_id',
+        args: { text: '{}', chars: 2, truncated: false },
+        result: { text: '{"next_state":"continue_required"}', chars: 34, truncated: false },
+        outcome: 'ok', durationMs: 2, summary: { kind: 'other', title: 'Guard continued', tone: 'neutral' }
+      }
+    });
+    globalThis.fetch = vi.fn(async () => decision('stop'));
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId });
+    const view = await settled(id);
+    expect(view.stage).toBe('failed');
+    expect(view.error).toBe('painting_guard_unresolved_no_action');
+    expect(view.retryable).toBe(false);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(goal.goalOutcomeFor(id)).toBeNull();
+  });
+
+  it.each(['reply', 'silence'] as const)('checks native completion evidence against the exact source of a canonical %s id', async kind => {
+    const id = `c-native-${kind}-alias`, turnId = `g-native-${kind}-alias`;
+    const sessionId = await seed(id);
+    const args = JSON.stringify({ cmd: 'npm test', workdir: '/repo' });
+    await appendEvent(sessionId, {
+      time: 1200, source: 'mcp', kind: 'tool_call', turnId,
+      call: { callId: 'native-failed-test', tool: 'exec_command', requestId: 'native-exact-request',
+        conversationId: id, attribution: 'request_id', attributionMethod: 'request_id',
+        args: { text: args, chars: args.length, truncated: false },
+        result: { text: 'failed', chars: 6, truncated: false },
+        outcome: 'process_exit_nonzero', durationMs: 2, summary: { kind: 'other', title: 'Test failed', tone: 'neutral' } }
+    });
+    await appendEvent(sessionId, { time: 1300, source: 'extension', kind: 'assistant_message', turnId,
+      messageId: 'native-reply-final', final: true, message: { text: 'Done', chars: 4, truncated: false } });
+    const draftTurnId = kind === 'reply' ? 'reply:native-reply-final' : 'g-native-silence-ticket';
+    if (kind === 'silence') {
+      const eventSeq = (await readRecentEvents(sessionId, 1))[0]!.seq;
+      await goal.acceptGoalReplyNow({ conversationId: id, sessionId, replyId: 'silence:native', turnId: draftTurnId, silenceSourceTurnId: turnId, eventSeq, blocked: false });
+      expect(goal.goalPendingReplyFor(id)?.turnId).toBe(draftTurnId);
+    }
+    globalThis.fetch = vi.fn(async () => decision('stop'));
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId: draftTurnId });
+    expect(await settled(id)).toMatchObject({ stage: 'failed', error: 'goal_completion_evidence_unresolved' });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
 
   // #2286: the run is over when the helper says the goal is met, so the app can let go of the session's browser tabs.
@@ -3093,7 +3325,7 @@ describe('the loop that never stops', () => {
     // Stopping is available again, and it was asked exactly once.
     expect(view.stage).toBe('no-reply');
     expect(body.messages[0].content).toBe(goal.goalObjectivePrompt());
-    expect(body.response_format.json_schema.schema.properties.action.enum).toEqual(['stop', 'continue']);
+    expect(body.response_format.json_schema.schema.properties.action.enum).toEqual(['stop', 'await_user', 'continue']);
   });
 
   /**
@@ -3285,8 +3517,8 @@ describe('a custom OpenAI-compatible provider', () => {
     expect((await settled('c-format-1')).stage).toBe('ready');
     expect(sent.map(body => body.response_format?.type)).toEqual(['json_schema', 'json_object']);
     // The JSON is asked for in words too: json_object carries no schema.
-    expect(sent[1].messages.at(-1)).toEqual({ role: 'system', content: expect.stringContaining('{"action": "stop" or "continue"') });
-    expect(sent[0].messages.some((message: any) => message.content.includes('{"action": "stop" or "continue"'))).toBe(false);
+    expect(sent[1].messages.at(-1)).toEqual({ role: 'system', content: expect.stringContaining('{"action": "stop" or "await_user" or "continue"') });
+    expect(sent[0].messages.some((message: any) => message.content.includes('{"action": "stop" or "await_user" or "continue"'))).toBe(false);
     // The next decision for this endpoint goes straight to what it accepts.
     goal.startGoalDraft({ sessionId: (await userSession('c-format-2')).id, conversationId: 'c-format-2', turnId: 'g-1' });
     expect((await settled('c-format-2')).stage).toBe('ready');

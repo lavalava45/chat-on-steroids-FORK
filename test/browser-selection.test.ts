@@ -26,6 +26,24 @@ it('uses the persisted Edge choice for cold minimized discovery without an optio
   expect(launch).not.toHaveBeenCalled();
 });
 
+it('saves the silent Chrome mode and applies it only on the next COS-launched Chrome process', async () => {
+  const config = defaultConfig();
+  expect(config.ui.chromeSilentDebugger).toBe(false);
+  await saveConfig({ ...config, ui: { ...config.ui, chatBrowser: 'chrome', chromeSilentDebugger: true } });
+  expect((await loadConfig()).ui.chromeSilentDebugger).toBe(true);
+  const browser = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const launch = vi.fn(async (_file: string, _args: readonly string[], _cwd: string) => ({ pid: 1 }));
+  await openInPreferredBrowser('https://chatgpt.com/', { platform: 'win32',
+    env: { ProgramFiles: 'C:\\Program Files' }, usable: file => file === browser, launch });
+  expect(launch.mock.calls[0]?.[1]).toContain('--silent-debugger-extension-api');
+  expect(launch.mock.calls[0]?.[1]).toContain('--disable-renderer-backgrounding');
+  expect(launch.mock.calls[0]?.[1]).toContain('--disable-background-timer-throttling');
+  await saveConfig({ ...config, ui: { ...config.ui, chatBrowser: 'chrome', chromeSilentDebugger: false } });
+  await openInPreferredBrowser('https://chatgpt.com/', { platform: 'win32',
+    env: { ProgramFiles: 'C:\\Program Files' }, usable: file => file === browser, launch });
+  expect(launch.mock.calls[1]?.[1]).not.toContain('--silent-debugger-extension-api');
+});
+
 it('migrates a config without a browser choice to Chrome without losing its other settings', async () => {
   const old = defaultConfig();
   delete old.ui.chatBrowser;

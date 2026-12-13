@@ -95,6 +95,18 @@
   "content_chat_blocked_tip": {
     "message": "Cuộc trò chuyện này bị chặn trong ứng dụng Chat On Steroids: các lệnh gọi công cụ bị từ chối, còn Goal, Loop và tự động thu gọn đều tắt. Để bỏ chặn, mở menu ⋯ của cuộc trò chuyện này ở thanh bên của ứng dụng và chọn “Bỏ chặn”."
   },
+  "content_manual_plugins_button": {
+    "message": "Plugins cho tin nhắn nhập thủ công trong cuộc trò chuyện này"
+  },
+  "content_manual_plugins_off": {
+    "message": "Bật Plugins cho tin nhắn thủ công trong cuộc trò chuyện này. Mã ứng dụng sẽ xuất hiện trong bản nháp. Không gửi tin nhắn."
+  },
+  "content_manual_plugins_on": {
+    "message": "Plugins đã bật cho cuộc trò chuyện này. Bản nháp thủ công mới có mã ứng dụng hiển thị. Nhấp để tắt; bạn có thể xóa mã đã chèn."
+  },
+  "content_manual_plugins_unavailable": {
+    "message": "ChatGPT chưa xác nhận ứng dụng Plugins của máy này. Chọn trong menu @ hoặc đợi danh sách ứng dụng."
+  },
   "content_chat_still_opening": {
     "message": "cuộc trò chuyện này vẫn đang mở — hãy thử lại"
   },
@@ -1144,6 +1156,9 @@
   },
   "content_goal_error_nothing_to_open_with": {
     "message": "Trợ lý không tạo tin nhắn mở đầu. Hãy làm tác vụ cụ thể hơn rồi thử lại."
+  },
+  "content_goal_error_goal_awaiting_user": {
+    "message": "Goal đang chờ một hành động mà chỉ bạn có thể thực hiện. Không có tin nhắn tiếp theo được gửi; mục tiêu chưa được đánh dấu hoàn thành."
   },
   "content_goal_error_goal_helper_stop_unverified": {
     "message": "Trợ lý cho biết mục tiêu đã hoàn thành nhưng điều đó chưa được kiểm tra. Chưa gửi phản hồi tiếp theo. Hãy kiểm tra cuộc trò chuyện và tiếp tục nếu còn việc."

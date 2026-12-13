@@ -153,6 +153,8 @@ export interface UiPrefs {
   defaultChatModel?: string;
   /** Preferred reasoning for a fresh ordinary chat; omitted keeps the model's normal fallback. */
   defaultChatReasoning?: ReasoningEffort;
+  /** Only on the next cold Google Chrome launch from CoS: suppress the chrome.debugger warning infobar without disabling debugger leases. */
+  chromeSilentDebugger?: boolean;
   /** Maintenance may reuse existing tabs but cannot open helpers or missing chats. */
   browserOnly?: boolean;
   backgroundChats?: boolean;
@@ -174,6 +176,8 @@ export interface UiPrefs {
   finishHoldOnStop?: boolean;
   finishLeadMinutes?: number;
   developerMode?: boolean;
+  /** Opt-in, bounded diagnostic logging of exact browser request/turn evidence. */
+  traceStopTurns?: boolean;
   /** Rotating joke words instead of "Working" in a chat's status line. Off by default. */
   playfulStatus?: boolean;
   /** Screen readers hear "Reply finished" when a turn completes in the open chat. Off by default. */

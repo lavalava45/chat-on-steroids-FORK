@@ -18,6 +18,32 @@ afterEach(async () => {
   if (directory) await removeTempDir(directory);
 });
 describe('finish producer to durable injection integration', () => {
+  it.each([false, true])('keeps After Goal queued until completion, not a user-only wait (wait=%s)', async waiting => {
+    directory = await makeTempDir('clf-finish-after-goal-');
+    initConfigPath(directory); initDurableStore(directory); initSessionStore(directory);
+    await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, finishTool: true, finishAction: 'goal' } });
+    const conversationId = randomUUID();
+    const session = await createSession({ conversationId, title: 'Goal barrier' });
+    hooks.caller = { sessionId: session.id, conversationId };
+    await appendEvent(session.id, { source: 'extension', kind: 'turn_start', turnId: 'held-turn', time: 1000 });
+    await observeSessionModel(session.id, conversationId, 'gpt-6-pro', 1500);
+    await setGoalSwitchNow(conversationId, 'goal', true);
+    const row = await enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Next goal', mode: 'after-turn', afterGoal: true, dueAt: 0, model: null, reasoningEffort: null });
+    hooks.followup.mockReset().mockResolvedValue(waiting ? { awaitingUser: true } : null);
+    expect(await announceSessionFinish(session.id, 'Requested work complete', Date.now() + 2000)).toMatch(/^RELEASED:/);
+    await settleSessionFinishForTests();
+    expect(hooks.followup).toHaveBeenCalledOnce();
+    const { getSession } = await import('../src/main/session/store.js');
+    const finish = (await getSession(session.id))?.finishTurn;
+    expect(finish?.released).toBe(true);
+    if (waiting) expect(finish?.goalCompletion).toBeUndefined();
+    else expect(finish?.goalCompletion).toMatchObject({ at: expect.any(Number) });
+    expect(await pendingBrowserInputs()).toEqual([]);
+    await appendEvent(session.id, { source: 'extension', kind: 'turn_end', turnId: 'held-turn', outcome: 'completed', time: Date.now() + 1 });
+    expect(await pendingBrowserInputs()).toEqual(waiting ? [] : [expect.objectContaining({ id: row.id })]);
+    if (waiting) expect((await listInputs()).find(input => input.id === row.id)?.state).toBe('queued');
+  });
+
   it('releases the held answer for an after-turn head without letting a later finish checkpoint overtake', async () => {
     directory = await makeTempDir('clf-finish-queue-');
     initConfigPath(directory); initDurableStore(directory); initSessionStore(directory);

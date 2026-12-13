@@ -154,18 +154,29 @@ it('does not learn the library as cwd even through a broad overlapping native ro
     expect((await resolveCwd(withManagedSkills(ctx), undefined)).virtual).toBe('/project');
   });
 });
-it('keeps selected skill text complete and ordered before expendable AGENTS, with explicit followups', async () => {
+it('keeps selected skill text complete and ordered before expendable AGENTS', async () => {
   const authored = '/prompt review\nKeep my complete task';
   const opening = await prepareSessionPrompt(authored);
   expect(userPromptText(opening)).toBe(authored);
   expect(opening).toContain('FULL_SKILL_TEXT');
-  const followup = await prepareSkillFollowup(authored, authored);
-  expect(followup).toContain('FULL_SKILL_TEXT'); expect(followup).not.toContain('# Local tools');
   const core = 'CORE\nFULL_SKILL_TEXT';
   const fitted = fitSessionPrompt(authored, core, { directory: '/project', text: 'AGENTS'.repeat(20000), truncated: false }, { maxChars: 1200, maxBytes: 1800 });
   expect(fitted).toContain(core); expect(userPromptText(fitted)).toBe(authored);
   expect(fitted.indexOf('FULL_SKILL_TEXT')).toBeLessThan(fitted.indexOf('# AGENTS'));
+});
+
+it('includes the complete selected skill in an explicit followup without duplicating local tools', async () => {
+  const authored = '/prompt review\nKeep my complete task';
+  const followup = await prepareSkillFollowup(authored, authored);
+  expect(followup).toContain('FULL_SKILL_TEXT'); expect(followup).not.toContain('# Local tools');
+});
+
+it('refuses a selected skill followup that cannot fit the delivery budget', async () => {
+  const authored = '/prompt review\nKeep my complete task';
   await expect(prepareSkillFollowup(authored, authored, { maxChars: 20, maxBytes: 20 })).rejects.toThrow(/limit/);
+});
+
+it('refuses a followup naming a missing skill', async () => {
   await expect(prepareSkillFollowup('/missing task', '/missing task')).rejects.toThrow();
 });
 

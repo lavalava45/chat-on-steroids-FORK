@@ -69,6 +69,7 @@ const {
   continuationForSession,
   dispatchContinuationDestinationSendNow,
   dispatchContinuationSourceSendNow,
+  releaseUndeliveredSourceDispatchNow,
   openContinuationNow,
   recoverContinuationFromRecordedBootstrap,
   releaseContinuationDestinationSendNow,
@@ -300,6 +301,19 @@ describe('capturing the brief', () => {
     const { sessionId, token } = await readyContinuation();
     expect(await abortContinuationNow(token, 'cancelled')).toBe(true);
     expect((await getSession(sessionId))?.autoCompactionRefusal).toBeUndefined();
+  });
+
+  it('persists the cancellation source and pre-abort phase across WAL restore', async () => {
+    const { token } = await readyContinuation();
+    expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+    expect(await abortContinuationNow(token, 'cancelled', undefined, false, 'user-page-cancel')).toBe(true);
+    const before = continuationByToken(token)?.abortEvidence;
+    expect(before).toMatchObject({ source: 'user-page-cancel', phase: 'awaiting-chat', at: expect.any(Number) });
+    const snapshot = snapshotContinuations();
+    expect(snapshot.entries.find(row => row.token === token)?.abortEvidence).toEqual(before);
+    await restoreContinuations(null);
+    await restoreContinuations(snapshot);
+    expect(continuationByToken(token)?.abortEvidence).toEqual(before);
   });
 
   it('retains the automatic ticket if its cancellation refusal cannot be persisted', async () => {
@@ -628,6 +642,8 @@ describe('claiming', () => {
 describe('committing', () => {
   it('moves the session, its history, workspace and saved Goal objective together', async () => {
     const { sessionId, token } = await readyContinuation();
+    const movePluginOwners = vi.fn();
+    setContinuationRecoveryHooks({ movePluginOwners });
     const before = await sessionForConversation(CHAT_A);
     expect(before).toBe(sessionId);
     setWorkspaceFor(`chat:${CHAT_A}`, { virtual: '/workspace/project', real: dir });
@@ -638,7 +654,9 @@ describe('committing', () => {
     await claimContinuationNow(token, 'tab-1');
     const committedHandoffId = continuationForSession(sessionId)?.handoffId;
 
+    expect(movePluginOwners).not.toHaveBeenCalled();
     expect(await commitContinuation(token, CHAT_B)).toBe(true);
+    expect(movePluginOwners).toHaveBeenCalledExactlyOnceWith(CHAT_A, CHAT_B);
 
     const moved = await getSession(sessionId);
     expect(moved?.conversationId).toBe(CHAT_B);
@@ -1309,6 +1327,8 @@ describe('the swarm handover', () => {
     vi.useFakeTimers();
     const openedAt = Date.now();
     const summary = await createSession({ title: 'expired restore', conversationId: CHAT_A });
+    const { getLog } = await import('../src/main/logger.js');
+    const logStart = getLog().length;
     spawn({ workers: [{ task: 'read the tests' }], caller: { conversationId: CHAT_A } });
 
     vi.setSystemTime(openedAt + CONTINUATION_WRITING_TTL_MS + 1);
@@ -1335,9 +1355,44 @@ describe('the swarm handover', () => {
     // Recovery must not mint a fresh transfer lease for a transaction whose writing
     // deadline already elapsed. The reusable worker run is independent of that expired
     // continuation, so losing the prime browser view pauses the run rather than destroying it.
-    expect(continuationByToken('expired-wait-token')).toBeNull();
+    // A recovered terminal is now retained for the UI's failure explanation;
+    // it must never become an open transaction or renew its transfer lease.
+    expect(continuationByToken('expired-wait-token')).toMatchObject({
+      state: 'aborted', error: 'Recovery found the continuation had already expired.',
+      abortEvidence: { source: 'recovery', phase: 'awaiting-summary' }
+    });
+    expect(getLog().slice(logStart).some(entry => entry.message.includes(
+      'durably abandoned during recovery — Recovery found the continuation had already expired. (source=recovery, phase=awaiting-summary)'
+    ))).toBe(true);
+    expect(continuationForSession(summary.id)).toBeNull();
+    expect(compactingConversation(CHAT_A)).toBeNull();
     expect(primeConversationGone(CHAT_A)).toBe(false);
     expect(swarmRunning()).toBe(true);
+  });
+
+  it('does not log a recovered abort as durable when the repaired WAL write fails', async () => {
+    vi.useFakeTimers();
+    const openedAt = Date.now();
+    const summary = await createSession({ title: 'failed expired restore', conversationId: CHAT_A });
+    const durable = await import('../src/main/durable.js');
+    const { getLog } = await import('../src/main/logger.js');
+    const logStart = getLog().length;
+    vi.setSystemTime(openedAt + CONTINUATION_WRITING_TTL_MS + 1);
+    vi.spyOn(durable, 'writeDurableNow').mockRejectedValueOnce(new Error('disk full'));
+    await restoreContinuations({
+      version: 1,
+      savedAt: openedAt,
+      entries: [{
+        token: 'failed-expired-wait-token', sessionId: summary.id, from: CHAT_A, to: null, openedAt,
+        state: 'awaiting-summary', summary: '', handoffId: null, claimedBy: null, armed: false, error: null
+      }]
+    });
+    expect(continuationByToken('failed-expired-wait-token')).toMatchObject({
+      state: 'aborted', abortEvidence: { source: 'recovery', phase: 'awaiting-summary' }
+    });
+    const messages = getLog().slice(logStart).map(entry => entry.message);
+    expect(messages.some(message => message.includes('continuation recovery could not persist its repaired snapshot'))).toBe(true);
+    expect(messages.some(message => message.includes('durably abandoned during recovery'))).toBe(false);
   });
 
   it('keeps an automatic ticket open past ordinary continuation deadlines and restart', async () => {
@@ -1380,6 +1435,31 @@ describe('restart lifetime recovery', () => {
       sourceSend: { state: 'dispatched-unresolved' }
     });
     expect(await dispatchContinuationSourceSendNow(opened.token)).toBe(false);
+  });
+
+  it('retains the original automatic deadline after a released Send and repeated restart', async () => {
+    vi.useFakeTimers();
+    const session = await createSession({ title: 'released automatic Send', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A, true);
+    await beginContinuationSourceSendNow(opened.token);
+    const askedAt = Date.now();
+    expect(await dispatchContinuationSourceSendNow(opened.token, 'before')).toBe(true);
+    vi.setSystemTime(askedAt + 20_000);
+    expect(await releaseUndeliveredSourceDispatchNow(opened.token, 'before', askedAt + 10_000)).toMatchObject({ state: 'attempted-unresolved' });
+    for (let restart = 0; restart < 2; restart++) {
+      const saved = snapshotContinuations();
+      resetContinuationsForTests();
+      await restoreContinuations(saved);
+      expect(continuationByToken(opened.token)).toMatchObject({ askedAt, sourceSend: { state: 'attempted-unresolved' } });
+    }
+    vi.setSystemTime(askedAt + AUTOMATIC_HANDOVER_TTL_MS - 1);
+    expect(continuationForSession(session.id)?.token).toBe(opened.token);
+    const saved = snapshotContinuations();
+    vi.setSystemTime(askedAt + AUTOMATIC_HANDOVER_TTL_MS);
+    resetContinuationsForTests();
+    await restoreContinuations(saved);
+    expect(continuationForSession(session.id)).toBeNull();
+    expect(continuationByToken(opened.token)?.state).toBe('aborted');
   });
 
   it('gives up an automatic handover that never lands, so the source chat gets its tools back', async () => {

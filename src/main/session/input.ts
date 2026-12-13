@@ -27,7 +27,7 @@ import { seedBranchHistory } from './branch-history.js';
 import { DEFAULT_HELPER_CHAT_MODEL, isAstraModel, isProModel } from '../../shared/chat-models.js';
 import { inFlightToolCalls } from '../mcp/call-context.js';
 import { automaticPauseRefusal, automaticSendRefusal } from '../chats-at-once.js';
-import { automaticFinishEnabled, goalDrivingMode, consumeGoalReplyForInputNow } from '../goal.js';
+import { automaticFinishEnabled, goalDrivingMode, consumeGoalReplyForInputNow, goalCompletedAfter, goalCompletionCurrent, goalArmedFor, goalSwitchFor } from '../goal.js';
 import { finishInstruction } from '../../shared/finish.js';
 import { CONVERSATION_DELETED } from '../../shared/chat-error.js';
 import { attachmentSchema, validateInputAttachments, normalizeInputAttachments } from './input-attachments.js';
@@ -62,6 +62,8 @@ export const inputArgs = z.object({
   sessionId: z.string().min(8).max(64).nullable(),
   text: z.string().trim().min(1).max(MAX_CHATGPT_MESSAGE_CHARS),
   mode: z.enum(['auto', 'after-turn', 'finish']),
+  /** Wait for a verified, durably recorded Goal STOP instead of one completed answer. */
+  afterGoal: z.literal(true).optional(),
   afterTurn: z.boolean().optional(),
   dueAt: z.number().int().nonnegative(),
   model: z.string().max(80).nullable(),
@@ -103,6 +105,8 @@ const entrySchema = inputArgs.extend({
   silenceBoundary: z.object({ turnId: z.string().min(1).max(256), conversationId: z.string().min(1).max(256), workSeq: z.number().int().nonnegative(), acceptedAt: z.number().nonnegative().optional(), listenUntil: z.number().nonnegative().optional(), nativeBusy: z.boolean().optional() }).optional(),
   /** The active turn at admission; its final may already be waiting in the browser journal. */
   queuedTurn: z.object({ conversationId: z.string().min(1).max(256), turnId: z.string().min(1).max(256) }).optional(),
+  /** Later authored tasks wait for a fresh Goal STOP after the previous COS task was sent. */
+  afterGoalBarrierAt: z.number().int().positive().optional(),
   /** Shared unfinished-response fallback belongs to this question in every mode. */
   /** An automatic Continue the app sent on as an ordinary message (`continueAsOrdinaryMessage`). */
   continuedFrom: z.literal('recovery').optional(),
@@ -353,7 +357,33 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
 }
 /** How late a page may report a deliberate tab close after the person closed it. */
 const CLOSE_REPORT_GRACE_MS = 5_000;
+/** Waiting user intent follows the durable session; a completion and Send are still
+ * owned by its current exact frontend. A retired chat's STOP cannot release this row. */
+export function afterGoalReleased(entry: InputEntry, session: SessionSummary | null): boolean {
+  if (!entry.afterGoal) return true;
+  if (!session?.conversationId || session.id !== entry.sessionId || !entry.conversationId ||
+      (entry.conversationId !== session.conversationId && !session.chatIds?.includes(entry.conversationId))) return false;
+  const barrier = Math.max(entry.createdAt, entry.afterGoalBarrierAt ? entry.afterGoalBarrierAt + 1 : 0,
+    ...Object.values(session.retiredChatAt ?? {}));
+  const finish = session.finishTurn;
+  return goalCompletedAfter(session.conversationId, barrier, session.id) ||
+    (!!finish?.released && finish.conversationId === session.conversationId && !!finish.goalCompletion &&
+      finish.goalCompletion.at >= barrier && goalCompletionCurrent(session.conversationId, finish.goalCompletion.revision));
+}
+
+/** A conditional task is not yet competing for delivery. A claim that already
+ * crossed into browser/tool custody is never skipped, even if Goal changes. */
+export function competesForDelivery(entry: InputEntry, session: SessionSummary | null): boolean {
+  return entry.state !== 'queued' || afterGoalReleased(entry, session);
+}
+
+async function queueGoalSession(rows: InputEntry[], sessionId: string): Promise<SessionSummary | null> {
+  return rows.some(row => row.sessionId === sessionId && row.state === 'queued' && row.afterGoal)
+    ? getSession(sessionId) : null;
+}
+
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
+  if (entry.afterGoal && !afterGoalReleased(entry, entry.sessionId ? await getSession(entry.sessionId) : null)) return false;
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
@@ -431,7 +461,8 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
   return serial(async () => {
     const current = ordered(await load());
     if (current.some(row => row.sessionId === sessionId && row.state === 'browser')) return false;
-    const head = current.find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && ['queued', 'tool'].includes(row.state));
+    const session = await queueGoalSession(current, sessionId);
+    const head = current.find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && ['queued', 'tool'].includes(row.state) && competesForDelivery(row, session));
     for (const row of current) {
       // A scheduled run is owned exclusively by the browser route, including
       // when it is still 'auto' and a tool call happens before its page Send.
@@ -515,8 +546,10 @@ export function deliveryProof(row: Readonly<InputEntry>): DeliveryProof {
 const preparable = (row: InputEntry): boolean => row.state === 'queued' ||
   (row.state === 'browser' && row.requiresAuthorization === true && row.sendAuthorizedAt === undefined);
 /** A schedule is appended behind authored work and may not jump its delivery custody. */
-function hasPendingUserInput(rows: InputEntry[], sessionId: string, now = Date.now()): boolean {
+async function hasPendingUserInput(rows: InputEntry[], sessionId: string, now = Date.now()): Promise<boolean> {
+  const session = await queueGoalSession(rows, sessionId);
   return rows.some(row => row.sessionId === sessionId && !row.scheduled && row.purpose !== 'decision' &&
+    competesForDelivery(row, session) &&
     (row.state === 'browser' || row.state === 'tool' || (row.state === 'queued' && row.dueAt <= now)));
 }
 const needsHistory = (row: InputEntry): boolean => row.purpose !== 'decision' && !row.historyRecorded &&
@@ -757,7 +790,7 @@ async function heldUntil(row: InputEntry): Promise<number> {
 async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
   if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
   try {
-    if (row.sessionId && hasPendingUserInput(current, row.sessionId)) return false;
+    if (row.sessionId && await hasPendingUserInput(current, row.sessionId)) return false;
     if (queuedFollowup(row) && !await completedStageBoundary(row, current)) return false;
     if (!await browserInputAllowed(row)) return false;
     const conversationId = await target(row);
@@ -986,17 +1019,27 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
-type InputCommitOptions = { notify?: boolean; stillCurrent?: () => boolean };
+type InputCommitOptions = { notify?: boolean; stillCurrent?: () => boolean | Promise<boolean>; onStale?: () => InputEntry[] };
+/** The native ChatGPT Queue button promises After turn, not the desktop's
+ * optional Astra Session-finish transport. It also may be clicked just after
+ * a turn settles, before the user notices that the answer has finished. */
+type InputEnqueueOptions = InputCommitOptions & { nativeBrowserQueue?: string };
 async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<boolean> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
     ? { ...row, text: '[Temporary planner]', deliveryText: undefined, response: undefined } : row);
+  let accepted = true;
   try {
     await writeDurableNow(STATE, durableRows(next));
-    // A revoked rotation must not become claimable after its durable write.
-    if (options.stillCurrent && !options.stillCurrent()) {
-      await writeDurableNow(STATE, durableRows(entries ?? []));
-      return false;
+    // A write can outlast its authority. Resolve the stale attempt durably
+    // before exposing the resulting ledger to another caller.
+    const validity = options.stillCurrent?.() ?? true;
+    if (!(typeof validity === 'boolean' ? validity : await validity)) {
+      const fallback = options.onStale?.();
+      await writeDurableNow(STATE, durableRows(fallback ?? entries ?? []));
+      if (!fallback) return false;
+      next = fallback;
+      accepted = false;
     }
   }
   catch (error) {
@@ -1019,7 +1062,7 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
   if (options.notify !== false) {
     try { deliveryHooks?.changed(); } catch { /* a detached renderer does not undo a durable commit */ }
   }
-  return true;
+  return accepted;
 }
 /** Reserve the attempt durably before crossing into Goal's control ledger. The failed
  * row is the crash tombstone: an ambiguous settings write is never replayed after a
@@ -1220,9 +1263,9 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
 export function fileRotationInput(sessionId: string, turnId: string): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
-    if (current.some(row => row.sessionId === sessionId && !terminal(row))) return null;
     const session = await getSession(sessionId);
     if (!session?.conversationId || session.activeTurnId !== turnId || isChatBlocked(session.conversationId)) return null;
+    if (current.some(row => row.sessionId === sessionId && !terminal(row) && competesForDelivery(row, session))) return null;
     const policy = await sessionInputPolicy(sessionId);
     if (policy.directTurn?.id !== turnId) return null;
     const now = Date.now();
@@ -1247,16 +1290,13 @@ export function fileRotationContinueAfterStop(sessionId: string, turnId: string,
   const since = stillOwed.since ?? Date.now();
   return serial(async () => {
     const current = await load();
-    if (current.some(row => row.sessionId === sessionId && !terminal(row))) {
-      logInfo('turn rotation: after-Stop Continue not filed: a message is already waiting');
-      return null;
-    }
     if (current.some(row => afterStopRotation(row) && row.sessionId === sessionId && row.conversationId === expectedConversationId &&
         row.queuedTurn?.turnId === turnId && ['sent', 'unconfirmed'].includes(deliveryProof(row)))) {
       logInfo(`turn rotation: after-Stop Continue not filed: previous Send for this stopped turn may have reached ChatGPT`);
       return null;
     }
     return withSessionMutationFence(sessionId, async session => {
+      if (current.some(row => row.sessionId === sessionId && !terminal(row) && competesForDelivery(row, session))) return null;
       const refusal = session.conversationId !== expectedConversationId ? 'conversation changed'
         : session.activeTurnId ? 'a turn is running' : isChatBlocked(expectedConversationId) ? 'chat blocked'
         : !stillOwed() ? 'obligation withdrawn' : null;
@@ -1318,7 +1358,7 @@ export function withdrawUnsentRotation(id: string): Promise<'queued' | 'browser'
   });
 }
 
-export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputCommitOptions = {}): Promise<InputEntry> {
+export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputEnqueueOptions = {}): Promise<InputEntry> {
   return serial(async () => {
     const input = inputArgs.parse(raw);
     const localId = input.sessionId ?? input.id;
@@ -1336,8 +1376,17 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       throw new Error('Keep the complete plan below 12,000 characters');
     const current = await load();
     assertSessionNotRemoving(localId, 'enqueue input');
+    const expectedChat = options.nativeBrowserQueue;
+    const assertNativeOwner = (session: Readonly<SessionSummary> | null) => {
+      if (expectedChat && (!session || session.conversationId !== expectedChat ||
+          session.origin?.kind === 'worker' || isChatBlocked(expectedChat)))
+        throw new Error('This chat changed while queuing the message; refresh and try again');
+    };
+    const nativeSession = expectedChat && input.sessionId ? await getSession(input.sessionId) : null;
+    assertNativeOwner(nativeSession);
     const prior = current.find((entry) => entry.id === input.id);
     if (prior) {
+      if (expectedChat && prior.conversationId !== expectedChat) throw new Error('Message id belongs to another conversation');
       const comparablePrior = { ...prior, sessionId: prior.opening ? prior.requestedSessionId ?? null : prior.sessionId,
         mode: scheduled ? 'auto' as const : prior.requestedMode ?? prior.mode };
       if (scheduled) {
@@ -1349,16 +1398,31 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       if (!terminal(prior)) await materializeOpening(prior);
       return { ...prior };
     }
-    const requestedSession = input.sessionId ? await getSession(input.sessionId) : null;
+    const requestedSession = expectedChat ? nativeSession : input.sessionId ? await getSession(input.sessionId) : null;
+    if (input.afterGoal && (input.mode !== 'after-turn' || !requestedSession?.conversationId ||
+        requestedSession.origin?.kind === 'worker' || !goalArmedFor(requestedSession.conversationId) ||
+        goalSwitchFor(requestedSession.conversationId).mode !== 'goal'))
+      throw new Error('After Goal completion requires an existing chat with Goal enabled');
     // Explicit injection has its own recipient and can never spend a browser completion.
     const activity = requestedSession && input.delivery !== 'tool' && input.attachmentDelivery !== 'tool'
       ? deliveryHooks?.activity?.(requestedSession) : null;
     // Ordinary inputs can attach to an exact browser-observed turn. Scheduled
     // delivery has no tool/direct-turn route and requires a recorded boundary.
     const sourceTurn = requestedSession?.activeTurnId ?? (activity?.exact ? activity.turnId ?? null : null);
-    const queuedTurn = requestedSession?.conversationId && sourceTurn
+    let queuedTurn = requestedSession?.conversationId && sourceTurn
       ? { conversationId: requestedSession.conversationId, turnId: sourceTurn } : undefined;
     let policy = input.sessionId ? await sessionInputPolicy(input.sessionId) : null;
+    if (options.nativeBrowserQueue && input.mode === 'after-turn' && !input.afterGoal &&
+        !sourceTurn && requestedSession?.conversationId && policy?.settled && policy.browserAllowed) {
+      // A click can race the native answer's final. If the app has already
+      // confirmed that exact answer as complete, release the first queued
+      // message against it rather than waiting forever for another turn. Its
+      // durable source identity still prevents sending more than one message
+      // per completed turn, including after restart. Never invent a boundary.
+      const [end] = await readRecentEvents(input.sessionId!, 1, { kinds: ['turn_start', 'turn_end'] });
+      if (end?.kind === 'turn_end' && end.outcome === 'completed' && end.turnId)
+        queuedTurn = { conversationId: requestedSession.conversationId, turnId: end.turnId };
+    }
     // An unrecorded browser-only activity has no durable completion boundary;
     // leave it browser-only auto and wait for the idle transport fence.
     if (scheduled) input.mode = requestedSession?.activeTurnId ? 'after-turn' : 'auto';
@@ -1394,7 +1458,8 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       // Native files belong to the next browser message, never a tool-result injection.
       if (finishOwner) throw new Error('Automatic finish messages cannot attach files');
       if (input.mode === 'finish' || (input.mode === 'auto' && (policy?.canInject || policy?.directTurn))) input.mode = 'after-turn';
-    } else if (!scheduled && input.mode === 'after-turn' && policy?.queueAtFinish) input.mode = 'finish';
+    } else if (!scheduled && input.mode === 'after-turn' && !input.afterGoal && policy?.queueAtFinish &&
+               !options.nativeBrowserQueue) input.mode = 'finish';
     if (input.mode === 'finish' || input.stages?.length) {
       const session = input.sessionId ? await getSession(input.sessionId) : null;
       if ((input.mode === 'finish' && !session?.conversationId) || session?.origin?.kind === 'worker') throw new Error('Queue staged tasks in a normal chat');
@@ -1463,7 +1528,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     // User input supersedes only automatic work that has never been handed out.
     // Offered tool receipts retain their identity until a later request proves receipt.
-    const prioritized = !finishOwner ? current.map(row => row.sessionId === entry.sessionId &&
+    const prioritized = !finishOwner && !entry.afterGoal ? current.map(row => row.sessionId === entry.sessionId &&
       ((row.finishOwner && row.state === 'queued') || (row.recovery && !terminal(row) && row.sendAuthorizedAt === undefined) ||
         (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined))
       ? { ...row, state: 'cancelled' as const, error: 'Replaced by your new instruction before delivery.' } : row) : current;
@@ -1472,7 +1537,24 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // checkpoint atomically; no composer text or first-send receipt owns its life.
     if (entry.mode === 'finish') next = materializeStages(next, entry);
     assertSessionNotRemoving(localId, 'enqueue input');
-    await commit(next, options);
+    if (expectedChat) {
+      // Preparation above reads the journal, so acquire the session fence only
+      // at publication. Both the validation and durable outbox write precede
+      // any competing rebind. Already admitted rows may follow the session.
+      if (!input.sessionId || entry.conversationId !== expectedChat) throw new Error('This chat changed while queuing the message');
+      await withSessionMutationFence(input.sessionId, async session => {
+        assertSessionNotRemoving(localId, 'enqueue input');
+        assertNativeOwner(session);
+        if (await conversationWasSuperseded(expectedChat) ||
+            (await findSessionByConversation(expectedChat, { requireUnique: true }))?.id !== session.id)
+          throw new Error('This chat is no longer uniquely attached');
+        assertSessionNotRemoving(localId, 'enqueue input');
+        assertNativeOwner(session);
+        if (input.afterGoal && (!goalArmedFor(expectedChat) || goalSwitchFor(expectedChat).mode !== 'goal'))
+          throw new Error('After Goal completion requires an existing chat with Goal enabled');
+        await commit(next, options);
+      });
+    } else await commit(next, options);
     try { await materializeOpening(entry); }
     catch (error) {
       const failed = { ...entry, error: ('Local chat setup failed: ' + (error as Error).message).slice(0, 200) };
@@ -1636,10 +1718,12 @@ async function publishHistory(): Promise<void> {
     catch { /* the durable delivery receipt remains; canonical retry is idempotent */ }
   }
 }
-export function cancelInput(id: string): Promise<boolean> {
+export function cancelInput(id: string, expectedConversationId?: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const selected = current.find((entry) => entry.id === id);
+    if (expectedConversationId !== undefined && (!selected?.sessionId || selected.state !== 'queued' ||
+        (await getSession(selected.sessionId))?.conversationId !== expectedConversationId || isChatBlocked(expectedConversationId))) return false;
     const found = selected && (companionOf(current, selected) ?? selected);
     if (!found || !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
     await commit(current.map((entry) => sameDelivery(found, entry) ? { ...entry, state: 'cancelled', cancelledByUser: true,
@@ -1736,17 +1820,20 @@ async function settleToolInputFromFinal(row: InputEntry): Promise<InputEntry> {
 
 /** Editing is possible only before handout. Recovery shares delivery custody,
  * but its frozen message and source never belong to the authored task order. */
-export function reorderQueuedInputs(sessionId: string, ids: string[]): Promise<boolean> {
+export function reorderQueuedInputs(sessionId: string, ids: string[], expectedConversationId?: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
+    if (expectedConversationId !== undefined && ((await getSession(sessionId))?.conversationId !== expectedConversationId || isChatBlocked(expectedConversationId))) return false;
     const queue = current.filter(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && !row.recovery && row.state === 'queued');
     // A stale snapshot must not move claimed input or omit newly queued work.
     if (!ids.length || ids.length !== queue.length || new Set(ids).size !== ids.length ||
         queue.some(row => !ids.includes(row.id))) return false;
     const positions = new Map(ids.map((id, index) => [id, index]));
     const ticket = queue.find(row => row.silenceBoundary)?.silenceBoundary;
+    const session = await queueGoalSession(queue, sessionId);
+    const firstEligible = ids.find(id => competesForDelivery(queue.find(row => row.id === id)!, session));
     await commit(current.map(row => positions.has(row.id) ? { ...row, queueOrder: positions.get(row.id)!,
-      ...(ticket ? { silenceBoundary: row.id === ids[0] ? ticket : undefined } : {}) } : row));
+      ...(ticket ? { silenceBoundary: row.id === firstEligible ? ticket : undefined } : {}) } : row));
     return true;
   });
 }
@@ -1763,12 +1850,13 @@ export function cancelFinishInputs(periodicOnly: boolean): Promise<void> {
   });
 }
 
-export function editQueuedInput(id: string, text: string, afterTurn?: boolean): Promise<boolean> {
+export function editQueuedInput(id: string, text: string, afterTurn?: boolean, expectedConversationId?: string): Promise<boolean> {
   return serial(async () => {
     const value = inputArgs.shape.text.parse(text);
     const current = await load();
     const row = current.find(entry => entry.id === id && entry.state === 'queued' && queuedFollowup(entry) && !entry.recovery);
     if (!row) return false;
+    if (expectedConversationId !== undefined && (!row.sessionId || (await getSession(row.sessionId))?.conversationId !== expectedConversationId || isChatBlocked(expectedConversationId))) return false;
     if (current.filter(entry => !terminal(entry)).reduce((sum, entry) => sum + Buffer.byteLength(entry === row ? value : entry.text), 0) > 1024000) throw new Error('Queued messages exceed the text limit');
     await commit(current.map(entry => entry === row ? { ...row, text: value, authoredSource: 'text',
       ...(afterTurn === undefined ? {} : { afterTurn }), deliveryText: undefined, autoSkills: undefined } : entry));
@@ -1784,7 +1872,7 @@ export function editQueuedInput(id: string, text: string, afterTurn?: boolean): 
 export function sendQueuedInputNow(id: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
-    const row = current.find(entry => entry.id === id && !entry.scheduled && entry.state === 'queued' && entry.mode === 'after-turn' && queuedFollowup(entry) &&
+    const row = current.find(entry => entry.id === id && !entry.scheduled && entry.state === 'queued' && !entry.afterGoal && entry.mode === 'after-turn' && queuedFollowup(entry) &&
       !entry.recovery && !entry.finishOwner && !entry.attachments?.length && !entry.images?.length && !entry.stages?.length && !!entry.sessionId);
     if (!row) return false;
     const policy = await sessionInputPolicy(row.sessionId!);
@@ -1803,7 +1891,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
     if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
-    if (row.scheduled && row.sessionId && hasPendingUserInput(current, row.sessionId)) {
+    if (row.scheduled && row.sessionId && await hasPendingUserInput(current, row.sessionId)) {
       // Authored work can arrive after this scheduled row was claimed. The claim
       // has no Send authority yet, so release the same UUID and let user work go first.
       await commit(current.map(entry => sameDelivery(row, entry)
@@ -1858,7 +1946,21 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
         throw error;
       }
     }
-    await commit(current.map(entry => sameDelivery(row, entry) ? { ...entry, sendAuthorizedAt: Date.now() } : entry));
+    const sessionId = row.sessionId;
+    const followsSession = (manualInput(row) || row.scheduled) && !row.opening && !row.branch &&
+      !row.edit && !row.directTurn && !row.silenceBoundary && !row.recovery;
+    const authorized = await commit(current.map(entry => sameDelivery(row, entry)
+      ? { ...entry, sendAuthorizedAt: Date.now() } : entry), sessionId && row.purpose !== 'decision' ? {
+      stillCurrent: async () => (await getSession(sessionId))?.conversationId === conversationId,
+      // No authorization was returned to the old page. Release the root and
+      // any companion together, keeping the authored rows and queue positions.
+      ...(followsSession ? { onStale: () => current.map(entry => sameDelivery(row, entry)
+        ? { ...entry, state: 'queued', owner: null, offeredAt: undefined, requiresAuthorization: undefined,
+          completedTurnId: undefined, deliveryText: undefined, companionInputId: undefined,
+          scheduledPickupSince: undefined, error: undefined }
+        : entry) } : {})
+    } : {});
+    if (!authorized) return false;
     // Recorder work is serialized independently and can arrive during the durable
     // claim write. Keep the spent claim, but never publish stale Send permission.
     if (row.recovery && !await recoveryCurrent(row)) return false;
@@ -1957,6 +2059,7 @@ export function noteInputStartupError(id: string, error: string | null): Promise
 /** The same exact source boundary must still apply at claim and final Send authorization. */
 async function eligibleStageEnd(entry: InputEntry): Promise<string | null> {
   if (!entry.sessionId) return null;
+  if (entry.afterGoal && !afterGoalReleased(entry, await getSession(entry.sessionId))) return null;
   if (entry.recovery) return await recoveryCurrent(entry) &&
     ['ready', 'resumed'].includes(entry.recovery.phase) && (entry.silenceBoundary?.listenUntil ?? 0) <= Date.now()
     ? entry.silenceBoundary!.turnId : null;
@@ -2010,6 +2113,7 @@ function queuedAfterTurn(row: InputEntry, session: SessionSummary): boolean {
   const astra = session.selectedModel?.conversationId === session.conversationId &&
     isAstraModel(session.selectedModel.model, session.selectedModel.reasoningEffort);
   return !row.scheduled && row.sessionId === session.id && (queuedFollowup(row) || (manualInput(row) && row.offeredAt === undefined)) && row.state === 'queued' && row.dueAt <= Date.now() &&
+    afterGoalReleased(row, session) &&
     (row.mode !== 'finish' || row.afterTurn === true || !astra);
 }
 export function hasQueuedAfterTurnInput(sessionId: string): Promise<boolean> {
@@ -2028,14 +2132,15 @@ export function pendingQueuedPickups(): Promise<Array<{ inputId: string; convers
     // Scheduled runs are ordinary browser deliveries, never silence/Goal pickups.
     const pending = ordered(rows).filter(row => row.sessionId && !row.scheduled && row.purpose !== 'decision' && ['queued', 'browser', 'tool'].includes(row.state));
     for (const sessionId of new Set(pending.map(row => row.sessionId))) {
-      const candidates = pending.filter(row => row.sessionId === sessionId);
+      const session = await getSession(sessionId!);
+      if (!session?.conversationId) continue;
+      const candidates = pending.filter(row => row.sessionId === sessionId && competesForDelivery(row, session));
       const row = candidates.find(row => manualInput(row) && row.silenceBoundary) ?? candidates[0]!;
-      if (!row.sessionId) continue;
+      if (!row?.sessionId) continue;
       if (row.state !== 'queued' || (!queuedFollowup(row) && !manualInput(row)) || row.dueAt > Date.now()) continue;
       // A held send is waiting for the send check, not for a page that failed to pick it up.
       if (heldBySendCheck(row)) continue;
-      const session = await getSession(row.sessionId);
-      if (!session?.conversationId || !queuedAfterTurn(row, session)) continue;
+      if (!queuedAfterTurn(row, session)) continue;
       const probe = row.silenceBoundary ? { ...row, silenceBoundary: { ...row.silenceBoundary, listenUntil: undefined } } : row;
       const sourceTurnId = await eligibleStageEnd(probe);
       if (!sourceTurnId || rows.some(other => other.sessionId === row.sessionId &&
@@ -2068,7 +2173,9 @@ function consumedTurn(row: InputEntry, turnId: string): boolean {
 export function inputBeforeGoal(sessionId: string, sourceTurnId?: string): Promise<'queued' | 'consumed' | null> {
   return serial(async () => {
     const rows = await load();
+    const session = await queueGoalSession(rows, sessionId);
     if (rows.some(row => row.sessionId === sessionId && row.purpose !== 'decision' &&
+      competesForDelivery(row, session) &&
       ['queued', 'browser', 'tool'].includes(row.state))) return 'queued';
     return sourceTurnId && rows.some(row => row.sessionId === sessionId && consumedTurn(row, sourceTurnId)) ? 'consumed' : null;
   });
@@ -2077,11 +2184,11 @@ export function inputBeforeGoal(sessionId: string, sourceTurnId?: string): Promi
 /** A native-only queue head needs the held answer to finish before it can send. */
 export function finishNeedsBrowserInput(sessionId: string): Promise<boolean> {
   return serial(async () => {
-    const head = ordered(await load()).find(row => row.sessionId === sessionId && !row.scheduled && row.purpose !== 'decision' &&
+    const session = await getSession(sessionId);
+    const head = ordered(await load()).find(row => row.sessionId === sessionId && !row.scheduled && row.purpose !== 'decision' && competesForDelivery(row, session) &&
       ['queued', 'browser', 'tool'].includes(row.state));
     if (!head || head.state !== 'queued' || head.dueAt > Date.now() ||
       !(head.mode === 'after-turn' || (head.attachments?.length && head.attachmentDelivery !== 'tool'))) return false;
-    const session = await getSession(sessionId);
     return !!session && queuedAfterTurn(head, session);
   });
 }
@@ -2166,7 +2273,8 @@ export function fileRecoveryInput(sessionId: string, conversationId: string, tur
   return serial(async () => {
     const current = await load();
     // Never overtake authored input, retry an ambiguous send, or reuse a spent source.
-    if (current.some(row => row.sessionId === sessionId && !terminal(row))) return refused('an earlier message of this session is still awaiting delivery');
+    const session = await queueGoalSession(current, sessionId);
+    if (current.some(row => row.sessionId === sessionId && !terminal(row) && competesForDelivery(row, session))) return refused('an earlier message of this session is still awaiting delivery');
     const question = await readLatestUserMessage(sessionId, turnId);
     const [work] = await readRecentEvents(sessionId, 1, { kinds: RECOVERY_WORK_KINDS });
     if (!question?.messageId) return refused('the session has no recorded question to continue');
@@ -2243,7 +2351,7 @@ export function fileSilenceInput(sessionId: string, conversationId: string, turn
     if (current.some(row => row.sessionId === sessionId &&
       (consumedTurn(row, turnId) || (row.silenceBoundary?.turnId === turnId && row.state === 'browser')))) return true;
     if (current.some(row => row.sessionId === sessionId && (row.state === 'browser' || row.state === 'tool'))) return false;
-    const candidates = ordered(current).filter(row => row.sessionId === sessionId && !row.scheduled && row.state === 'queued');
+    const candidates = ordered(current).filter(row => row.sessionId === sessionId && !row.scheduled && row.state === 'queued' && competesForDelivery(row, session));
     const row = candidates.find(row => manualInput(row) && row.offeredAt === undefined && row.dueAt <= Date.now()) ?? candidates.find(queuedFollowup);
     if (!row || !queuedAfterTurn(row, session)) return false;
     if (row.recovery) return true; // Its frozen source and conditional busy deadline belong to the outbox.
@@ -2340,19 +2448,20 @@ export function revokeSilenceInputs(sessionId: string): Promise<void> {
 /** Metadata only. Text is disclosed to one document only after an exclusive durable claim. */
 async function completedStageBoundary(entry: InputEntry, current: InputEntry[]): Promise<string | null> {
   if (!entry.sessionId || !queuedFollowup(entry)) return null;
-  // Match the displayed order. A finish-only/file/delayed head cannot be silently
-  // skipped by a later after-turn row just because that transport is ready first.
+  const session = await queueGoalSession(current, entry.sessionId);
+  // Preserve order among competing tasks. Only an unreleased After Goal condition
+  // removes a queued row from this election; other transport/due-time gates stay.
   const first = ordered(current).find(row => row.sessionId === entry.sessionId && !!row.scheduled === !!entry.scheduled &&
-    queuedFollowup(row) && row.state === 'queued');
+    queuedFollowup(row) && row.state === 'queued' && competesForDelivery(row, session));
   if (first?.id !== entry.id || first.dueAt > Date.now() || !await browserInputAllowed(first)) return null;
   const turnId = await eligibleStageEnd(entry);
   if (!turnId) return null;
   // A deferred ticket still owns this boundary. Later queue rows cannot overtake it.
   if (current.some(row => row !== entry && row.sessionId === entry.sessionId && row.state === 'queued' &&
-      row.silenceBoundary?.turnId === turnId)) return null;
+      row.silenceBoundary?.turnId === turnId && competesForDelivery(row, session))) return null;
   if (current.some(row => row.sessionId === entry.sessionId && (consumedTurn(row, turnId) || row.state === 'tool' || row.state === 'browser'))) return null;
   if (current.some(row => row.sessionId === entry.sessionId && !row.scheduled && !queuedFollowup(row) && row.purpose !== 'decision' &&
-      row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
+      row.dueAt <= Date.now() && competesForDelivery(row, session) && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
 export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
@@ -2368,7 +2477,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
       };
       if (companionOf(current, entry)) { pauseScheduledPickup(); continue; }
       if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) { pauseScheduledPickup(); continue; }
-      if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
+      if (entry.scheduled && entry.sessionId && await hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
       if (queuedFollowup(entry) && !(entry.state === 'browser' && entry.completedTurnId) && !(await completedStageBoundary(entry, current))) { pauseScheduledPickup(); continue; }
       if (!(await browserInputAllowed(entry))) { pauseScheduledPickup(); continue; }
       try {
@@ -2438,14 +2547,18 @@ export function queuedInputOfferBlocker(id: string): Promise<string | null> {
     if (!preparable(entry)) return 'it cannot be prepared for the browser';
     if (entry.dueAt > Date.now()) return 'it is not due yet';
     if (heldBySendCheck(entry)) return `the send check holds it (${entry.sendCheck?.reason ?? 'no answer yet'})`;
-    if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) {
+    if (entry.scheduled && entry.sessionId && await hasPendingUserInput(current, entry.sessionId)) {
+      const session = await queueGoalSession(current, entry.sessionId);
       const earlier = ordered(current).find(row => row.sessionId === entry.sessionId && !row.scheduled && row.purpose !== 'decision' &&
+        competesForDelivery(row, session) &&
         (row.state === 'browser' || row.state === 'tool' || (row.state === 'queued' && row.dueAt <= Date.now())));
       return earlier ? `an earlier user message (${earlier.id}) goes first` : 'an earlier user message goes first';
     }
     if (queuedFollowup(entry) && !await completedStageBoundary(entry, current)) {
+      const session = entry.sessionId ? await queueGoalSession(current, entry.sessionId) : null;
       const first = ordered(current).find(row => row.sessionId === entry.sessionId && !!row.scheduled === !!entry.scheduled &&
-        queuedFollowup(row) && row.state === 'queued');
+        queuedFollowup(row) && row.state === 'queued' && competesForDelivery(row, session));
+      if (!competesForDelivery(entry, session)) return await notAllowedReason(entry);
       if (first && first.id !== entry.id) return `an earlier queued message of this chat (${first.id}) goes first`;
       if (!await browserInputAllowed(entry)) return await notAllowedReason(entry);
       const turnId = await eligibleStageEnd(entry);
@@ -2458,7 +2571,7 @@ export function queuedInputOfferBlocker(id: string): Promise<string | null> {
         }
         return 'the turn it follows has not ended';
       }
-      if (current.some(row => row !== entry && row.sessionId === entry.sessionId && row.state === 'queued' && row.silenceBoundary?.turnId === turnId))
+      if (current.some(row => row !== entry && row.sessionId === entry.sessionId && row.state === 'queued' && row.silenceBoundary?.turnId === turnId && competesForDelivery(row, session)))
         return 'another queued message owns the same turn';
       const other = current.find(row => row.sessionId === entry.sessionId && (consumedTurn(row, turnId) || row.state === 'tool' || row.state === 'browser'));
       if (other) return other.state === 'browser' || other.state === 'tool'
@@ -2480,6 +2593,7 @@ async function notAllowedReason(entry: InputEntry): Promise<string> {
   if (entry.error?.startsWith('Local chat setup failed:')) return 'its local chat setup failed';
   if (entry.delivery === 'tool' || entry.attachmentDelivery === 'tool') return 'it goes out with a tool result, not through the page';
   const session = entry.sessionId ? await getSession(entry.sessionId) : null;
+  if (entry.afterGoal && !afterGoalReleased(entry, session)) return 'it waits for verified Goal completion';
   if (session?.browserRecoveryDismissedAt !== undefined) return 'its chat\'s tab was closed';
   if (entry.silenceBoundary) return 'the turn it continues is no longer the chat\'s open turn';
   if (!session?.conversationId) return 'its chat has no ChatGPT conversation yet';
@@ -2809,7 +2923,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
     if (companionOf(current, entry)) return null;
-    if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) return null;
+    if (entry.scheduled && entry.sessionId && await hasPendingUserInput(current, entry.sessionId)) return null;
     if (await continuedInvalidReason(entry)) return null;
     const completedTurnId = entry.state === 'browser' ? entry.completedTurnId : queuedFollowup(entry)
       ? await completedStageBoundary(entry, current) : manualInput(entry) ? await eligibleStageEnd(entry) : undefined;
@@ -2842,7 +2956,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     // claim. Both authored rows remain intact and share one acceptance receipt.
     const queueHead = session && manualInput(entry) && entry.silenceBoundary && (entry.silenceBoundary.listenUntil ?? 0) <= Date.now() && entry.state === 'queued' &&
       await turnHasMcpCall(session.id, entry.silenceBoundary.conversationId, entry.silenceBoundary.turnId)
-      ? ordered(current).find(row => row.sessionId === entry.sessionId && !row.scheduled && queuedFollowup(row) && row.state === 'queued') : undefined;
+      ? ordered(current).find(row => row.sessionId === entry.sessionId && !row.scheduled && queuedFollowup(row) && row.state === 'queued' && competesForDelivery(row, session)) : undefined;
     let companion = entry.companionInputId ? current.find(row => row.id === entry.companionInputId)
       : queueHead && session && queuedAfterTurn(queueHead, session) && !queueHead.finishOwner && queueHead.purpose !== 'decision' && queueHead.attachmentDelivery !== 'tool' ? queueHead : undefined;
     if (entry.companionInputId && (!companion || companion.state !== 'browser' || companion.owner !== entry.owner || companion.sessionId !== entry.sessionId)) return null;
@@ -3003,9 +3117,17 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
       deliveredSessionId: delivered?.id ?? null, state: entry.state === 'cancelled' ? 'cancelled' : entry.purpose === 'decision' ? 'decision' : 'sent',
       ...(entry.state === 'cancelled' ? { error: 'Cancelled locally; delivery was later confirmed in ChatGPT.' } : {}),
       ...(messageId ? { messageId } : {}), deliveredAt: Date.now() };
+    // One completed Goal cannot release a whole backlog: later tasks need another
+    // verified STOP after this authored message was actually sent. Persist the barrier
+    // with the same atomic outbox receipt, including across app restart.
+    // A real Send starts newer work regardless of its visual queue position.
+    const laterAfterGoal = new Set(current.filter(row => row.sessionId === entry.sessionId &&
+      row.afterGoal && row.state === 'queued' && row.id !== entry.id).map(row => row.id));
     await transition(current, current.map((row) => row === entry ? acknowledged : row.id === entry.companionInputId ? { ...row,
       state: acknowledged.state, error: acknowledged.error, deliveredSessionId: acknowledged.deliveredSessionId,
-      messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : row),
+      messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : laterAfterGoal.has(row.id) ? {
+        ...row, afterGoalBarrierAt: Math.max(row.afterGoalBarrierAt ?? 0, acknowledged.deliveredAt!)
+      } : row),
       entry.state !== 'cancelled' && (entry.opening || !entry.sessionId) && entry.automation && deliveredConversation && entry.purpose !== 'decision' ? [acknowledged] : [], 'after-send');
     if (entry.completedTurnId && entry.sessionId && deliveredConversation)
       await consumeGoalReplyForInputNow(deliveredConversation, entry.sessionId, entry.completedTurnId);
@@ -3054,7 +3176,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const current = await load();
     // A claimed browser send owns this session until its send outcome is known.
     if (current.some((entry) => entry.sessionId === sessionId && entry.state === 'browser')) return batch;
-    const head = ordered(current).find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) &&
+    const head = ordered(current).find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && competesForDelivery(row, session) &&
       ['queued', 'tool'].includes(row.state) && !terminal(toolInputReceipt(row, sessionId, conversationId, startedAt)));
     const delivered: string[] = [];
     let inputTaken = false;

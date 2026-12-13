@@ -1,4 +1,5 @@
 import { logInfo } from '../logger.js';
+import { getConfig } from '../config.js';
 
 /**
  * #1752 diagnostics. A connector call can carry a request id that no page reported as its turn's
@@ -10,6 +11,25 @@ import { logInfo } from '../logger.js';
 export interface RequestTrace { requestId: string; path: string }
 
 const MAX = 256;
+const stopTraceStates = new Map<string, string>();
+
+/** The saved developer setting is the only authority; the wire value retains the existing protocol. */
+export function stopTurnTraceSelector(): string {
+  if (getConfig().ui.traceStopTurns === true) return '1';
+  stopTraceStates.clear();
+  return '';
+}
+
+/** Opt-in diagnostic only; never participates in request or Stop authority. */
+export function traceStopRequest(conversationId: string, requestId: string, stage: string, detail: string): void {
+  if (!stopTurnTraceSelector()) return;
+  const key = `${conversationId}/${requestId}/${stage}`;
+  if (stopTraceStates.get(key) === detail) return;
+  stopTraceStates.set(key, detail);
+  if (stopTraceStates.size > MAX) stopTraceStates.delete(stopTraceStates.keys().next().value!);
+  logInfo(`stop-turn trace ${requestId} chat=${conversationId} ${stage}: ${detail}`);
+}
+
 const traces = new Map<string, { conversationId: string; path: string }>();
 const unplaced = new Set<string>();
 /** Chats whose page has reported traces in this run: one line each, so a report shows tracing works. */
@@ -24,6 +44,10 @@ export function noteRequestTraces(conversationId: string, reported: readonly Req
     logInfo(`request attribution: the page of ${conversationId} reports the ids in its streams (tracing works, up to 16 new ids per message)`);
   }
   for (const { requestId, path } of reported) {
+    if (path.startsWith('stop-turn/')) {
+      traceStopRequest(conversationId, requestId, 'extension', path);
+      continue;
+    }
     if (traces.has(requestId)) continue;
     traces.set(requestId, { conversationId, path });
     if (traces.size > MAX) traces.delete(traces.keys().next().value!);
@@ -44,6 +68,7 @@ export function requestTraceNote(requestId: string): string {
 }
 
 export function resetRequestTracesForTests(): void {
+  stopTraceStates.clear();
   traces.clear();
   unplaced.clear();
   tracing.clear();

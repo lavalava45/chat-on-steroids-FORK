@@ -27,6 +27,7 @@ const { initSecretsPath, setSecret } = await import('../src/main/secrets.js');
 const {
   CHAT_SILENCE_MS,
   resetBridgeForTests,
+  setBrowserPairingApprover,
   shutdownBridge,
   startBridge,
   sweepStaleSwarm
@@ -159,6 +160,9 @@ afterAll(async () => {
 
 beforeEach(async () => {
   resetBridgeForTests();
+  // Test only the approved-browser recovery path; the security refusal has
+  // dedicated tests in bridge.test.ts and must not be disabled in production.
+  setBrowserPairingApprover(async () => true);
   resetRecorderForTests();
   writeDurableSoon('bridge-commands', null);
   await flushDurable();

@@ -1272,29 +1272,41 @@ it('discards pending in-memory notification and detail timers on simulated resta
 
   const staleDeliveries: unknown[] = [];
   const dropOldSub = onSessionChange(change => staleDeliveries.push(change));
-  notifyChanged(session.id);
-  await vi.waitFor(() => expect(staleDeliveries).toHaveLength(1), { timeout: 400 });
-  staleDeliveries.length = 0;
-
-  // Append a new persisted event before the simulated process restart. The writes come first and take as long as they take:
-  // the timers below are scheduled right before the reset, with no await between, so they are still pending when it runs.
-  await appendEvent(session.id, { time: 2_000, source: 'app', kind: 'note', message: { text: 'Persisted after crash', truncated: false, chars: 21 } });
-  await endSession(session.id);
-
-  notifyChanged(session.id); // Pending 180 ms recorder cooldown timer
-  first.emit({ allTranscripts: false, sessionIds: [session.id] }); // Pending 400 ms listTimer + detail refresh
-  first.mod.chatVisible(false);
-
-  // Simulate process restart: reset recorder/store timers and reload renderer module cleanly.
+  // Keep the recorder's monotonic clock and the UI timers stationary while real
+  // disk writes complete. Wall-clock I/O latency is not a simulated restart.
   resetRecorderForTests();
-  resetSessionStoreForTests();
-  vi.resetModules();
-  // The old subscriber stays attached through the reset: whatever it receives from here on is a timer that outlived the restart.
+  vi.useFakeTimers();
+  try {
+    notifyChanged(session.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(staleDeliveries).toHaveLength(1);
+    staleDeliveries.length = 0;
 
-  await new Promise(resolve => setTimeout(resolve, 250));
-  dropOldSub();
-  expect(oldReads.length).toBe(readsBeforeHide);
-  expect(staleDeliveries).toHaveLength(0);
+    const beforePending = vi.getTimerCount();
+    notifyChanged(session.id); // Pending 180 ms recorder cooldown timer
+    expect(vi.getTimerCount()).toBe(beforePending + 1);
+    first.emit({ allTranscripts: false, sessionIds: [session.id] }); // Pending list/detail refresh
+    first.mod.chatVisible(false);
+
+    // Append a new persisted event before simulated process restart.
+    await appendEvent(session.id, { time: 2_000, source: 'app', kind: 'note', message: { text: 'Persisted after crash', truncated: false, chars: 21 } });
+    await endSession(session.id);
+
+    const beforeReset = vi.getTimerCount();
+    resetRecorderForTests();
+    expect(vi.getTimerCount()).toBe(beforeReset - 1);
+    resetSessionStoreForTests();
+    vi.resetModules();
+
+    // Keep the old subscriber attached through the deadline, so a surviving
+    // notification actually fails the test instead of being hidden by unsubscribe.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(oldReads.length).toBe(readsBeforeHide);
+    expect(staleDeliveries).toHaveLength(0);
+  } finally {
+    dropOldSub();
+    vi.useRealTimers();
+  }
 
   const newReads: string[] = [];
   const restarted = await mount(newReads);

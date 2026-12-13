@@ -65,7 +65,7 @@ it('reports only bounded schema refusal reasons and clears them on a good read',
   expect(await read()).not.toBeNull();
   expect(reasons.at(-1)).toBeNull();
 });
-it.each([118, 257])('accepts %s declarations for the Plugins connector including its optional code-mode tool', async (count) => {
+it.each([118, 257, 2049])('accepts %s declarations for the Plugins connector including its optional code-mode tool', async (count) => {
   const { api, props } = page();
   props.connector.name = 'Chat On Steroids Plugins';
   props.actions = Array.from({ length: count }, (_, i) => ({ name: i === 256 ? 'exec' : `plugin_tool_${i}`, description: `Plugin tool ${i}`, description_model: null,
@@ -107,7 +107,7 @@ it('reads the Windows Desktop connector with all of its tools (#1763)', async ()
 it("keeps the own connectors' limit above every tool they declare, in both readers", async () => {
   const { SURFACES } = await import('../src/main/mcp/surfaces.js');
   const { OWN_CONNECTOR_MAX_TOOLS } = await import('../src/main/plugin-refresh.js');
-  const limits = [...`${source}\n${fiber}`.matchAll(/externalPlugins \? 257 : (\d+)/g)].map(match => Number(match[1]));
+  const limits = [...`${source}\n${fiber}`.matchAll(/externalPlugins \? 2049 : (\d+)/g)].map(match => Number(match[1]));
   expect(limits).toHaveLength(3);
   // The page readers and the app agree on the bound.
   expect(new Set([...limits, OWN_CONNECTOR_MAX_TOOLS]).size).toBe(1);
@@ -127,6 +127,44 @@ it('reads a Plugins catalog that fits the publication budget even with long sche
   const view = await api.pluginRefreshView('Chat On Steroids Plugins');
   expect(view?.tools).toHaveLength(82);
 });
+it.each(['legacy', 'native'])('reads a configured large Plugins publication through the real card readers (%s)', async route => {
+  const fixture = route === 'native' ? settingsPage() : page();
+  const connector = 'connector' in fixture ? fixture.connector : fixture.props.connector;
+  connector.name = 'Chat On Steroids Plugins';
+  const actions = Array.from({ length: 229 }, (_, i) => ({ name: `plugin_tool_${i}`,
+    description: 'External tool', description_model: null,
+    params: { type: 'object', description: 'x'.repeat(2000) } }));
+  if ('connector' in fixture) fixture.connector.actions = actions as any;
+  else fixture.props.actions = actions as any;
+  const expected = actions.map(({ name, description, params }) => ({ name, description, inputSchema: params }));
+  expect(Buffer.byteLength(JSON.stringify(expected))).toBeGreaterThan(480000);
+  expect((await fixture.api.pluginRefreshView(connector.name))?.tools).toEqual(expected);
+});
+it('does not reject a compact numeric schema within the configured 3 MiB publication', async () => {
+  const { api, connector } = settingsPage();
+  connector.name = 'Chat On Steroids Plugins';
+  const examples = Array(1_100_000).fill(0);
+  connector.actions[0]!.params = { type: 'object', properties: { points: { type: 'array', examples } } } as any;
+  expect(Buffer.byteLength(JSON.stringify(connector.actions))).toBeLessThan(3 * 1024 * 1024);
+  const view = await api.pluginRefreshView(connector.name);
+  expect(view?.tools[0].inputSchema.properties.points.examples).toHaveLength(examples.length);
+}, 15000);
+it('accounts for JSON string escapes, Unicode and projection framing at the exact external byte limit', async () => {
+  const { api, connector } = settingsPage();
+  connector.name = 'Chat On Steroids Plugins';
+  const description = 'a"\\\n\t\u0000\u000b\u00e9\u4e2d\ud83d\ude00\ud800';
+  const action = { name: 'fixture', description, description_model: null,
+    params: { type: 'object', properties: { '\u4e2d': { type: 'string', examples: [description] } }, examples: [''] } };
+  const size = () => Buffer.byteLength(JSON.stringify([{ name: action.name, description, inputSchema: action.params }]));
+  const limit = 8 * 1024 * 1024 + 65536;
+  action.params.examples[0] = 'x'.repeat(limit - size());
+  expect(size()).toBe(limit);
+  connector.actions = [action] as any;
+  expect((await api.pluginRefreshView(connector.name))?.tools[0].description).toBe(description);
+  action.params.examples[0] += 'x';
+  expect(size()).toBe(limit + 1);
+  expect(await api.pluginRefreshView(connector.name)).toBeNull();
+}, 15000);
 it.each(['legacy', 'native'])('reads a published Plugins schema with a dense numeric default (%s)', async route => {
   const { pluginExposure, PLUGIN_MAX_SCHEMA_BYTES } = await import('../src/main/plugins/exposure.js');
   const published = {
@@ -179,7 +217,7 @@ it('keeps the dense schema observation bounded and the Core node guard unchanged
   (props.actions[0]!.params as any).properties.values.default = Array(40_000).fill(12345678);
   expect(await api.pluginRefreshView(props.connector.name)).toBeNull();
 });
-it.each([['Chat On Steroids Plugins', 258], ['Chat On Steroids Core', 65]] as const)('retains the %s observation count guard', async (connector, count) => {
+it.each([['Chat On Steroids Plugins', 2050], ['Chat On Steroids Core', 65]] as const)('retains the %s observation count guard', async (connector, count) => {
   const { api, props } = page();
   props.connector.name = connector;
   props.actions = Array.from({ length: count }, (_, i) => ({ name: `tool_${i}`, description: `Tool ${i}`, description_model: null,
@@ -638,7 +676,7 @@ it('reads a renamed native Plugins catalog by the requested surface and durable 
   expect((await api.pluginRefreshView('Chat On Steroids Plugins', [], connector.id, 'plugins'))?.tools).toHaveLength(80);
   expect(await api.pluginRefreshView('Chat On Steroids Plugins', [], 'asdk_app_foreign', 'plugins')).toBeNull();
   expect(await api.pluginRefreshView('Chat On Steroids Plugins', [], connector.id, 'core')).toBeNull();
-  connector.actions = Array.from({ length: 258 }, (_, i) => ({ ...connector.actions[0]!, name: `tool_${i}` }));
+  connector.actions = Array.from({ length: 2050 }, (_, i) => ({ ...connector.actions[0]!, name: `tool_${i}` }));
   expect(await api.pluginRefreshView('Chat On Steroids Plugins', [], connector.id, 'plugins')).toBeNull();
 });
 it.each([false, true])('retains exact installed-ID navigation after a rename (hidden=%s)', hidden => {

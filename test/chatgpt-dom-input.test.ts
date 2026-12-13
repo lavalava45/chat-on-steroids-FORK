@@ -11,6 +11,7 @@ interface DomApi {
   setConnectorApps(value: { core?: Array<{ appId: string; linkId: string | null; name: string | null }> } | null): boolean;
   composer(): HTMLElement | null;
   composerText(box?: Element | null): string;
+  mentionInManualDraft(mention: { path: string; name: string }): boolean;
   composerActions(): { host: HTMLElement; before: HTMLElement | null } | null;
   generating(): boolean;
   sendButton(): HTMLButtonElement | null;
@@ -375,6 +376,42 @@ describe('native Project entry readiness', () => {
     expect(clicks).toHaveBeenCalledTimes(1);
   });
 
+  // Native sidebar compose icon; only the identifying path prefixes are needed.
+  const composeIcon = '<svg><path d="M6.33325 1.88379C6.58178 1.88379 6.78345 2.08546 6.78345 2.33398"/><path d="M10.8948 2.375C11.6494 1.63227 12.8628 1.63698 13.6116 2.38574"/></svg>';
+  it.each(['New chat in Sample project', 'Neuer Chat in Beispielprojekt', 'Новый чат в проекте'])('uses the exact native Project new-chat button regardless of label (%s)', async label => {
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const sidebar = document.createElement('aside');
+    sidebar.innerHTML = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${entry.id}" data-app-action-sidebar-project-label="Sample project" role="button"><button type="button" aria-label="Project actions for Sample project" aria-haspopup="menu"></button><button type="button" aria-label="${label}">${composeIcon}</button></div>`;
+    document.body.prepend(sidebar);
+    const buttons = sidebar.querySelectorAll('button');
+    const menu = vi.fn(); buttons[0]!.addEventListener('click', menu);
+    const open = vi.fn(() => { dom.reconfigure({ url: projectUrl }); });
+    buttons[1]!.addEventListener('click', open);
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await entered).toBe(true);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(menu).not.toHaveBeenCalled();
+  });
+
+  it.each(['wrong-project', 'duplicate-row', 'disabled-button', 'user-draft', 'unknown-glyph', 'menu-glyph', 'duplicate-button', 'hidden-button'])('does not use the new Project button with %s', async scenario => {
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = scenario === 'user-draft' ? 'Keep my draft' : '';
+    const sidebar = document.createElement('aside');
+    const project = scenario === 'wrong-project' ? 'g-p-99999999888877776666555555555555' : entry.id;
+    const button = `<button type="button" aria-label="New chat in Sample project" ${scenario === 'disabled-button' ? 'disabled' : scenario === 'menu-glyph' ? 'aria-haspopup="menu"' : scenario === 'hidden-button' ? 'hidden' : ''}>${scenario === 'unknown-glyph' ? '<svg><path d="M0 0"/></svg>' : composeIcon}</button>`;
+    const row = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${project}" data-app-action-sidebar-project-label="Sample project" role="button">${button}${scenario === 'duplicate-button' ? button : ''}</div>`;
+    sidebar.innerHTML = scenario === 'duplicate-row' ? row + row : row;
+    document.body.prepend(sidebar);
+    const open = vi.fn(); sidebar.querySelectorAll('button').forEach(button => button.addEventListener('click', open));
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await entered).toBe(false);
+    expect(open).not.toHaveBeenCalled();
+    if (scenario === 'user-draft') expect(box.textContent).toBe('Keep my draft');
+  });
+
   it('never uses an exact Project-home link rendered only inside a conversation turn', async () => {
     dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
     user('Earlier turn');
@@ -565,6 +602,35 @@ describe('native Project entry readiness', () => {
     expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=no-editor:clears=0:chips=0');
   });
 
+  it.each(['aria-hidden', 'inert', 'visible'] as const)(
+    'does not mistake a retained legacy editor for the current rich Project editor (%s)', async state => {
+      const link = sourceLink();
+      box.textContent = '';
+      const oldForm = box.closest('form')!;
+      let currentEditor!: HTMLElement;
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        dom.reconfigure({ url: projectUrl });
+        // The current native editor has no prompt-textarea id. A retained
+        // source editor can still contain text, even while its route is gone.
+        box.textContent = 'Retained source draft';
+        if (state === 'aria-hidden') oldForm.setAttribute('aria-hidden', 'true');
+        if (state === 'inert') oldForm.setAttribute('inert', '');
+        const form = document.createElement('form');
+        form.setAttribute('data-chatgpt-composer', '');
+        form.innerHTML = '<div contenteditable="true" role="textbox" data-composer-markdown class="ProseMirror"><p data-empty-paragraph="true"><br class="ProseMirror-trailingBreak"></p></div>';
+        document.body.append(form);
+        currentEditor = form.firstElementChild as HTMLElement;
+      });
+      const failure = vi.fn();
+      const entered = api.enterProject(entry, undefined, failure);
+      await vi.advanceTimersByTimeAsync(12_500);
+      expect(await entered).toBe(state !== 'visible');
+      expect(api.composer()).toBe(state === 'visible' ? null : currentEditor);
+      expect(box.textContent).toBe('Retained source draft');
+      if (state !== 'visible') expect(failure).not.toHaveBeenCalled();
+    });
+
   // #2068: within one tab ChatGPT keeps the Project home's text after it was sent, so the next resume
   // found its predecessor's brief there and gave up. Only a brief this page typed itself, unchanged, is
   // cleared (CodeRabbit on #2069); anything else stays and the entry fails as before.
@@ -737,8 +803,8 @@ describe('native Project entry readiness', () => {
   // ChatGPT may also put the draft back after it was cleared, so one clear is not enough.
   it.each([
     ['a brief an earlier page of this tab typed', 0, true],
-    ['that brief put back twice while the source turns are still going away', 2, true],
-    ['that brief put back four times (it stops, so a busy page cannot loop forever)', 4, false]
+    ['that brief offered back twice while the source turns are still going away', 2, true],
+    ['that brief offered back four times before the source turns leave', 4, true]
   ] as const)('on the Project home, clears %s', async (_name, restores, cleared) => {
     const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
     const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
@@ -761,6 +827,7 @@ describe('native Project entry readiness', () => {
     dom.window.eval(source);
     api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
     const put = () => box.replaceChildren(...brief.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    let clearedBeforeSourceGone = false;
     const link = sourceLink();
     link.addEventListener('click', event => {
       event.preventDefault();
@@ -768,13 +835,16 @@ describe('native Project entry readiness', () => {
       put();
       // The source chat's turns are still on the page for a moment, and ChatGPT puts the draft back meanwhile.
       user('Earlier turn');
-      for (let index = 1; index <= restores; index++) setTimeout(() => { if (box.textContent === '') put(); }, 400 * index);
+      for (let index = 1; index <= restores; index++) setTimeout(() => {
+        if (box.textContent === '') { clearedBeforeSourceGone = true; put(); }
+      }, 400 * index);
       setTimeout(() => { document.querySelector('[data-testid="conversation-turn-1"]')?.remove(); }, 400 * (restores + 1));
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
     await vi.advanceTimersByTimeAsync(12_500);
     expect(await entered).toBe(cleared);
+    expect(clearedBeforeSourceGone).toBe(false);
     // The app knows this brief and still gave up: the reason says it was the limit on clears, not the recognition.
     if (!cleared) expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:draft=brief-own:clears=3:chips=0:len=\d+:typed=\d+(:lens=\d+(\/\d+)*)?$/));
   });
@@ -1116,6 +1186,97 @@ describe('Core app mention on app-owned sends (#861)', () => {
       range.insertNode(template.content);
       return true;
     };
+  });
+  it('prepares a visible manual draft mention without submitting anything or replacing another app', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins (Windows)' };
+    let sends = 0;
+    button.addEventListener('click', () => { sends++; });
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    expect(sends).toBe(0);
+    expect(box.textContent).toContain('Exact app prompt');
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+    expect(box.querySelector('[app-mention-path]')?.getAttribute('app-mention-path')).toBe(plugins.path);
+    expect(api.mentionInManualDraft(plugins)).toBe(false);
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+    // A user removes the token; COS never intercepts the Send control.
+    box.querySelector('[app-mention-path]')?.remove();
+    expect(sends).toBe(0);
+    const other = document.createElement('span');
+    other.setAttribute('app-mention-path', 'app://asdk_app_other_computer');
+    other.textContent = 'Another app';
+    box.append(other);
+    expect(api.mentionInManualDraft(plugins)).toBe(false);
+    expect(box.querySelector('[app-mention-path]')).toBe(other);
+    expect(sends).toBe(0);
+  });
+  it('prefixes manual Plugins before the first typed letter and keeps the caret after that letter', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins' };
+    box.textContent = 'т';
+    box.focus();
+    const selection = document.getSelection()!;
+    const initial = document.createRange();
+    initial.selectNodeContents(box);
+    initial.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(initial);
+
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    expect(box.firstChild?.nodeType).toBe(1);
+    expect((box.firstChild as Element).getAttribute('app-mention-path')).toBe(plugins.path);
+    const continuation = document.createTextNode('о');
+    const caret = selection.getRangeAt(0);
+    caret.insertNode(continuation);
+    caret.setStartAfter(continuation);
+    caret.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(caret);
+    const withoutApp = box.cloneNode(true) as HTMLElement;
+    withoutApp.querySelector('[app-mention-path]')?.remove();
+    expect(withoutApp.textContent?.trim()).toBe('то');
+    expect(box.querySelectorAll('[app-mention-path]')).toHaveLength(1);
+  });
+  it('does not move a manual draft caret from the middle of existing text', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins' };
+    box.textContent = 'првет';
+    box.focus();
+    const selection = document.getSelection()!;
+    const initial = document.createRange();
+    initial.setStart(box.firstChild!, 2);
+    initial.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(initial);
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    const caret = selection.getRangeAt(0);
+    caret.insertNode(document.createTextNode('и'));
+    const withoutApp = box.cloneNode(true) as HTMLElement;
+    withoutApp.querySelector('[app-mention-path]')?.remove();
+    expect(withoutApp.textContent?.trim()).toBe('привет');
+    expect(box.firstElementChild?.getAttribute('app-mention-path')).toBe(plugins.path);
+  });
+  it('keeps a manual mention inside the first rich-text paragraph', () => {
+    const plugins = { path: 'app://asdk_app_plugins123', name: 'Chat On Steroids Plugins' };
+    box.innerHTML = '<p>т</p><p>другая строка</p>';
+    box.focus();
+    const selection = document.getSelection()!;
+    const firstParagraph = box.querySelector('p')!;
+    const initial = document.createRange();
+    initial.setStart(firstParagraph.firstChild!, 1);
+    initial.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(initial);
+    expect(api.mentionInManualDraft(plugins)).toBe(true);
+    expect(box.firstElementChild?.tagName).toBe('P');
+    expect(box.firstElementChild?.firstElementChild?.getAttribute('app-mention-path')).toBe(plugins.path);
+    selection.getRangeAt(0).insertNode(document.createTextNode('о'));
+    const withoutApp = box.cloneNode(true) as HTMLElement;
+    withoutApp.querySelector('[app-mention-path]')?.remove();
+    expect(withoutApp.querySelector('p')?.textContent?.trim()).toBe('то');
+    expect(withoutApp.querySelectorAll('p')[1]?.textContent).toBe('другая строка');
+  });
+  it('rejects a malformed Plugins identity and preserves the original text', () => {
+    expect(api.mentionInManualDraft({ path: 'https://wrong.example/app', name: 'Chat On Steroids Plugins' })).toBe(false);
+    expect(box.querySelector('[app-mention-path]')).toBeNull();
+    expect(box.textContent).toBe('Exact app prompt');
   });
   // The mention waits at least one task for the editor before Send.
   async function sendMention(options: Parameters<DomApi['send']>[0] = {}) {

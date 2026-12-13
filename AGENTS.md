@@ -981,6 +981,12 @@ messages and sequence anchors. Startup never restores exact ownership from provi
 Provisional placement retains the same request-id stream diagnostics as Unattributed activity:
 its log names an observed stream path, or says no matching trace was observed. A later trace
 is also logged through `request-trace.ts`; trace paths never establish caller ownership.
+
+For Stop and guarded Plugins writes, explicit browser request-to-turn evidence follows
+each native request owner in memory. A later request in the same chat cannot overwrite
+it. Contradictory turn claims disqualify the request. The guard still requires that
+the proven turn is presently active in the same session and checks Stop and Block.
+Conversation-only evidence and recovered history cannot authorize a turn.
 Storage failures during attribution repair use the existing repair timer for one delayed
 in-process retry (one second) per page-evidence/startup trigger. The retry rereads durable
 history and the exact correlation registry; it cannot promote calls without proof. A repeated
@@ -1318,6 +1324,15 @@ prime. Resume retains the same project binding without reinjecting its instructi
 chats receive no project file. Missing AGENTS is fine; an unsafe/unreadable/binary file fails
 preparation visibly. Full prompt budgeting and
 hidden framing are described in §6.
+
+The FORK's Read + Plugins restriction belongs only to local COS projects (`projects.ts`,
+`permissionMode`, admission in `mcp/kernel.ts`). Native ChatGPT Project membership does not
+add a second permissions gate. The former sidebar mirror, snapshot protocol and its policies
+are retired. Only `chatgpt-project-catalog.ts` owns durable `chatgpt-projects`; its author
+workspace-aware format is preserved. A legacy mirror array is never offered without fresh
+workspace evidence; its bytes are archived by `recoverDurable` before the first replacement.
+Existing session metadata and the retired chat catalog are left on disk, without being used
+for routing, grouping or permissions. Browser Queue and other FORK policies remain active.
 
 ### Projects on a server (SSH, #1469)
 
@@ -1868,22 +1883,24 @@ Browser Send puts a Chat On Steroids Core app mention in front of the text, beca
 (Plus in Chat mode, #861) attach the app to a message only when the message mentions it.
 `ui.mentionCore` (Settings › General, default on, delivered to the page with the activity reply) can
 leave the mention off the user's own prompts, which on other accounts start plain questions with a
-probe tool call (#952). Workers, Continue recovery, Goal and Loop always keep Core,
-because they need the app to answer. A Goal helper decision (`purpose: 'decision'`)
-never gets an app mention. A fresh-turn continue (`purpose: 'rotation'`, #1402)
-also keeps Core.
+probe tool call (#952). In this fork, workers, Continue/recovery, Finish owner,
+Goal, Loop and fresh-turn rotation **always keep Core**, even if the ordinary
+Core preference is off or an individual request supplies `coreMention: false`.
+A Goal helper decision (`purpose: 'decision'`) never gets an app mention.
 An independent default-off `ui.mentionPlugins` preference selects **Plugins instead of Core**
-for ordinary user-authored prompts COS sends; Goal/Loop and fresh-turn continues follow the
-Core mention as before, workers and recovery always select Core, and decision helpers still
-select neither. The Plugins token comes only from this page's provider system hints and
-must name exactly one of this installation's proven Plugins app IDs (`connectorApps`), so a
-provider rename keeps working and a same-named different ID cannot replace it. Before any
-Plugins ID is proven, the existing exact-name match (including the optional computer suffix)
-remains available, but only after the app has supplied this installation's connector names.
-Missing, duplicate or foreign IDs
-produce no Plugins token, never a guessed or other-computer attachment; the prompt then
-keeps the Core mention (when that is on), so an account that attaches apps only on mention
-(#861) never loses its tools to a missing Plugins app. App-managed
+only for ordinary COS-managed messages; it never overrides Goal/Loop, workers,
+recovery, Finish owners or fresh-turn rotation. Picture requests from ordinary
+messages may suppress app mentions. Decision helpers still select neither app.
+The Plugins identity must belong to this installation's proved Plugins surface
+(`connectorApps`) when one is known. Matching a unique proven App ID survives
+provider renames and works before configured names arrive; same-named foreign IDs
+never replace it. Before the first proven
+ID, an unambiguous exact configured Plugins name (including the computer suffix)
+may match the provider's app list. When the page never loads system hints, a
+unique already-proven Plugins ID under the configured name may be used only if
+there is no complete contradictory app list. Missing, duplicate or foreign IDs
+produce no invented Plugins token; ordinary managed prompts keep Core if enabled.
+App-managed
 picture requests still suppress mentions; directly typed ChatGPT messages are untouched.
 The provider can withhold or cache tool declarations even with an authentic mention;
 this is not a repair of stale tool catalogs or ChatGPT-side exposure decisions.
@@ -1947,6 +1964,12 @@ plain names. ChatGPT records a connector's calls under the exact name typed (cal
 and renderer. A native upload converted from `auto` to `after-turn` retains `requestedMode=auto`:
 show its pending delivery and Cancel control, never a task editor that main would reject.
 
+Web Queue preserves native Ask ChatGPT quotations as text with the follow-up. In the shell,
+both selection endpoints must belong to the same native assistant response slot and
+assistant-markdown body; legacy assistant message boundaries remain supported. The
+selection evidence belongs to the current conversation visit. An unproven new selection
+cannot reuse an earlier excerpt, and an unreadable quote leaves the draft unqueued.
+
 Browser delivery elects one exact tab/document/epoch and checks the right existing conversation
 or fresh-chat ownership. New-chat reuse requires a visible composer before election and after
 native preparation; unavailable surfaces are skipped so the first send can open one clean chat.
@@ -1964,6 +1987,13 @@ ended as `UNCONFIRMED_SEND` with no receipt (#2391), no images or attachments, n
 claimed message itself). The page re-reads it after model selection, where ChatGPT may restore it. The page compares with whitespace removed, also
 Markdown-unescaped, and replaces that text as a whole; edited or unlisted text stays the person's
 draft (#1922: a rotation continue left in the box refused every later message).
+An unsent after-Stop rotation Continue retains its original conversation identity. A session rebind retires its queued or not-yet-authorized browser claim; recheck that identity before claiming, and never retarget it to the replacement conversation.
+
+If a fresh-turn rotation cannot confirm its native Send receipt, it may withdraw only its exact
+untouched text in the same chat, even after one React composer remount. A trusted edit in a
+replacement form, changed text, attachment, navigation or ambiguous Send preserves the draft;
+cleanup never authorizes replay. `captureComposerDraft` observes trusted edits on the replacement
+form as well as the original editor.
 Browser repairs recognise one more leftover in an occupied composer (#2074): each repair offer
 carries `ownSent` (`ownSentResidue`: the app's own automatic sends in that chat that ChatGPT
 received, `automaticSendKind` with a `messageId`, as `{ text, messageId }`; no images, attachments or
@@ -3417,6 +3447,8 @@ Before history hydration, a bounded read of published React hook/compiler values
 native `renderedConversation`/`renderedTurns` snapshot. Its conversation owner, actual user and
 same turn object must match. Only the newest exact turn may add early request metadata from its
 explicit current-node parent path back to that user; no guessed child or unselected prose is read.
+Developer Trace distinguishes a missing conversation owner, snapshot shape, turn ID, exact turn
+object, and opening user when live metadata is absent. These labels are diagnostic only.
 The DOM's Fiber pointer can name the prior render. Read the committed root's child path and
 its current ancestors, including memoized children with old return pointers. Never choose the
 newer-looking alternate or mutate React. Path views are bounded and cached only within one
@@ -4024,6 +4056,16 @@ A responsive page flushes native progress and Stop before the main claim, then r
 captured work/question/document after the claim. An explicit veto or navigation prevents the
 browser action. An unresponsive page supplies no new proof; the original main-process grant
 still requires independent validation. These checks use existing RPC and repair owners.
+The page's tool guard distinguishes the app-wide `pendingTools` count from `pendingOwnTools`, the
+subset whose exact owner is this chat; both are returned even when `/activity` has no live recorder
+attachment. `/status` hands out `recoveryToolHold`, and `/repairs/claim` recomputes it immediately
+before action. Exact-owner calls and approval cards remain unbounded vetoes. Calls with unknown
+ownership get one three-minute clock (`UNKNOWN_CALL_HOLD_MS`) shared with the silence grant: the
+first silence sweep or pre-action authorization check starts it, an unattributed incident keeps
+its original start time, and repeated claims never reset it. The total `pendingTools` count still
+serves compaction's machine-settle barrier. A newer Extension uses the bridge's bounded boolean
+and exact count; if an older Bridge omits those fields, it conservatively falls back to total
+`pendingTools` rather than assuming no call is running.
 A veto names its reason (`why`: page-changed, stop-requested, tool-running, sending, page-busy,
 compaction, draft, changed). The extension reports it with `/status?repairHeld=<token>&why=`, which
 hands nothing out and changes no repair; the app logs each token and reason once (#820).
@@ -4275,15 +4317,26 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    Assistant ownership follows its recorded response generation, not an invented chat field.
    Legacy unscoped questions prove ownership only in a single-chat session; after a rebind unscoped ownership stays
    ambiguous. The bridge logs the number excluded and the ownership reason without text.
-   Unknown or same-question ownership stays in the ambiguity check. After #1205 resolves the native GPT-6 `dil` reference to its
+   Unknown or same-question ownership stays in the ambiguity check.
+   A consolidated shell final can render two DIL source messages after a steered Send.
+   Do not attach the mixed HTML to one source. Recover a distinct handoff terminal only
+   from its exact public typed DIL reference and the selected live native mapping:
+   the previous source belongs to an earlier question, the current completed final
+   belongs to the latest marked question. Otherwise withhold the terminal. A single
+   shell final cannot serve two marked questions, or a question after that final.
+   After #1205 resolves the native GPT-6 `dil` reference to its
    `fallbackMarkdown`, large stable finals can still have more than 120k of
    rendered HTML. The page attaches a bounded (256k), escaped visible-text
    rendering only with a unique, exact native/Fiber/selection message owner;
    duplicate, foreign and positional-only DOM associations never authorize it.
    Content and the `/events` parser preserve this larger final; the existing
    recorder cap spills full HTML to an overflow asset. The handoff reader retrieves
-   the whole authored text (and any overflow) before the existing 96k-character
-   replacement-prompt budget retains its beginning and end. Ordinary streaming
+   the whole authored text (and any overflow). A new handoff must fit the existing
+   96k-character replacement-prompt budget together with its frozen saved plan,
+   pending-request notice and exact resume framing; otherwise it is refused before
+   storage. Cutting the middle can discard user corrections or verification receipts
+   even when the beginning and end remain. Previously persisted summaries remain
+   readable and recoverable without rewriting their contents. Ordinary streaming
    markup keeps the 120k presentation cap. The user may edit the **content instructions** used to
    write that brief; continuation markers, send/provenance framing, tool-detail policy and the
    requirement that the compaction reply contain only the brief remain code-owned invariants.
@@ -4705,7 +4758,7 @@ The page reports how far it got with `/commands/step` (`{ id, client, step }`), 
 answering, a non-empty editor, or no usable editor yet; re-reported when the reason changes;
 older pages send `revival-waiting`), then
 `composer`, `model`, `composer-after-model`, `inserting`, `sending` from the redeeming page.
-Reports are fire-and-forget and advisory: they change no lease or outcome, a report from a page
+Reports other than a fresh worker's final `sending` step are advisory: a report from a page
 that does not own the command is ignored, and they never carry text, titles or addresses. Two
 change a worker's deadline. A later stage than the last reported one gives the ordinary
 `COMMAND_DEADLINE_MS` from that report, capped at `WORKER_BOOTSTRAP_LIMIT_MS`
@@ -4713,6 +4766,12 @@ change a worker's deadline. A later stage than the last reported one gives the o
 `sending` gives its receipt `WORKER_SENDING_GRACE_MS` from that report, which is not capped at that
 limit, because a page that pressed Send may already have delivered the task (#1086). The reply to a
 report that moved the deadline carries `expiresAt`, which the page keeps if later than its own (#2270).
+Before clicking Send for a fresh worker, the page must await a positive `sending` reply for
+the exact owned command and still-invited worker, then recheck its editor and route. A cancelled
+claimed bootstrap may have already reached ChatGPT; retain its bounded late-receipt identity.
+An exact late ACK of a cancelled launch retires that new chat durably, never rejoins the worker
+or grants report authority. Timeout-only late adoption is unchanged. Missing receipts and
+restart beyond the existing in-memory late-receipt window remain unproven.
 Expiry names the last one, or whether the browser or the OS opened the chat and no
 page picked it up, so "did not report back in time" says where a start stopped (#882 worker-11).
 ChatGPT announcements over a page (2026-10-30: "Premium seats just got better" over a fresh chat
@@ -4923,7 +4982,10 @@ policy derives from the configured master/default and objective. Deliberate On r
 latest eligible stable reply with a new acceptance identity; Off retires that obligation and
 its pending attempt. Objective text survives Off/completion for later reuse. Repeated On → Off
 → On → Off must operate on current durable authority, not an old callback's enabled snapshot.
-Master Off clears ordinary chat overrides while keeping internal helper-role records.
+Master Off clears ordinary chat overrides while keeping internal helper-role records. A staged
+named objective save is instead left explicitly Off with a durable revoked-token marker
+so repeated master stops cannot erase its fence and arm partially stored text by inheritance.
+A plain mode switch cannot lift this fence; retry the named objective save explicitly.
 
 **Durable control publication.** `setGoalSwitchNow` and `setGoalObjectiveNow` use
 `saveGoalControl`: serialize the save, stage its snapshot outside the accepted maps, and
@@ -5033,6 +5095,13 @@ fixes are steps within that work, not separate rounds. Explicitly narrow user re
 narrow. Goal stops at the requested outcome; Loop raises the quality of the same outcome without
 recursively shrinking to the latest detail or repeating settled reports. Verbatim old defaults
 live in `shared/goal-prompt-history.ts` only for exact-match migration; custom wording is preserved.
+The saved Core `update_plan` is progress context, not an independent user instruction or authority
+to broaden the task. Goal reconciles unfinished plan steps with the original user request,
+subsequent user corrections and the still-current objective; the latest explicit instruction
+controls an explicit narrowing or change of scope. Continue only with steps needed for that current
+outcome or an explicit retained commitment. A plan-only answer is not execution, but stale,
+unrelated, optional or operator-only open items do not prevent completion once the requested outcome
+is achieved. Keep genuine person-only obligations separate in the existing user-request mechanism.
 API model discovery is bounded and cached by endpoint/key; a list entry does not prove an
 execution succeeded. Search stays on that main-process catalogue: a bounded name/id query filters
 the complete cached listing before results are paged back to the renderer, while an empty query
@@ -6677,7 +6746,15 @@ null and ChatGPT its own selection), `POST /v1/inputs/{id}/cancel` (an unconfirm
 `stopSessionTurn` exactly as the Stop button does (Goal/Loop off, a 202 with the chat's `live`,
 409 `turn_not_running` when that answer is no longer running; the recorded `turn_end` is the proof
 it ended. When the record holds the turn open and no browser holds the chat, `endUnreachableTurn` ends it
-as `stopped` in the record, since no page ever will, and the Stop's own cleanup follows, #2284). They need a second switch, `controlApi.allowActions`, off by
+as `stopped` in the record, since no page ever will, and the Stop's own cleanup follows, #2284).
+`POST /v1/sessions/{id}/automation` takes the current `conversationId` plus `mode` (`off`, `goal`,
+`loop`). It uses the same `setSessionAutomation` owner as the app, with an exact-session
+mutation fence for the durable switch and live admission checks at staging and publication.
+Normal disables the mode current at that boundary. A stale or moving session, worker/helper,
+or revoked actions permission is refused; On also refuses a blocked chat, a Stop in admission
+or pending for that exact turn, or an unfinished named-objective save. It never changes the
+objective, Block or Stop authority, or starts a new chat. Success returns the current projected
+`live` mode, not proof of a Goal decision or subsequent Send. They need a second switch, `controlApi.allowActions`, off by
 default, which never outlives `enabled`: the config schema enforces it on load and on every write
 (`enabled:false` stores `allowActions:false`, and each field repairs on its own), and the settings
 merge mirrors it. Turning the API off revokes actions, and turning it back on leaves them off. The
@@ -6760,8 +6837,14 @@ It never calls `stopSessionTurn`: an outbox cancel and a native Stop are separat
 
 Disconnect immediately publishes `disconnecting` and coalesces repeated clicks into one
 transition. MCP drain protects only complete requests admitted to the adapter: idle TCP,
-partial headers and incomplete bodies are closed without waiting for HTTP timeouts. Accepted
-responses flush before tunnel retirement; no ordinary force timer truncates committed work.
+partial headers and incomplete bodies on never-completed transports are closed without waiting
+for HTTP timeouts. Accepted responses flush before tunnel retirement; no ordinary force timer
+truncates an active admitted operation. A response's `finish` is not a peer receipt: on Windows
+immediately destroying a just-idle socket can reset the entire HTTP response. Stop's idle sweep
+and post-finish release share the same retirement fence. After all admitted responses on that
+socket end, a completed-response transport gets the bounded receive window (100 ms on Windows),
+graceful FIN, and 2 s transport-only cleanup for a stuck peer. No new request or late body on a
+retiring socket may acquire tool admission. Normal running keep-alive behavior is unchanged.
 Final shutdown bypasses unfinished startup/keychain work and directly joins one shared teardown,
 including tunnel retirement. It can shorten an already-running HTTP drain to its final budget;
 it must not declare the phase complete while that drain or its transport cleanup is pending.
@@ -7233,6 +7316,14 @@ Record changes and actual checks in the PR description (Test, Live proof), never
 file in the PR (CONTRIBUTING.md "Clean contents"). Keep security reproductions/private
 session material out of public docs and fixtures; follow `SECURITY.md`. Do not package, install,
 commit or publish merely because a source/documentation task was requested.
+
+Settings → General → For developers → Trace turn identity is a separate opt-in diagnostic
+(`ui.traceStopTurns`, false for fresh, legacy and damaged settings). The config is authoritative;
+the Bridge projects its current value in /settings and /activity even without a recorder attachment.
+The companion resets its diagnostic deduplication on a setting change. The bounded trace in app.log
+covers shell mapping and request metadata, Fiber scans and exact request-to-turn admission;
+it records identifiers, decision codes and counts, not message content. Neither the trace nor
+its switch can prove ownership or grant tool access. A normal EXE launch needs no diagnostic script.
 
 Runtime data is under Electron userData: `%APPDATA%/chat-on-steroids` on Windows,
 `~/Library/Application Support/chat-on-steroids` on macOS and the XDG config location on Linux.

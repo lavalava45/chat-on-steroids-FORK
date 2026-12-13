@@ -5,6 +5,7 @@ import { finishInstruction } from '../src/shared/finish.js';
 import { initSkillsPath } from '../src/main/skills.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { positionOf } from '../src/shared/chronology.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -37,11 +38,11 @@ const { initSecretsPath } = await import('../src/main/secrets.js');
 const { initDurableStore, flushDurable, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
 const { createSession, getSession, rebindSession, initSessionStore, resetSessionStoreForTests } = await import('../src/main/session/store.js');
 const { registerIpc } = await import('../src/main/ipc.js');
-const { bridgePort, startBridge, stopBridge, stopRecoverySweepTimerForTests } = await import('../src/main/bridge.js');
+const { bridgePort, startBridge, stopBridge, stopRecoverySweepTimerForTests, setBrowserPairingApprover } = await import('../src/main/bridge.js');
 const input = await import('../src/main/session/input.js');
 const logger = await import('../src/main/logger.js');
 const goal = await import('../src/main/goal.js');
-const { makeTempDir, removeTempDir } = await import('./helpers.js');
+const { makeTempDir, removeTempDir, faultGate } = await import('./helpers.js');
 let directory: string;
 let bearer: string;
 const pushed = vi.fn();
@@ -62,6 +63,9 @@ beforeAll(async () => {
   // 30-second timer would read such a jump as the computer waking and push every deadline 90 s
   // (a flake under load: a silence repair was missing at the step that expects it).
   stopRecoverySweepTimerForTests();
+  // Pairing now requires an explicit trusted app-side approval; only the test
+  // harness supplies it, never an extension-controlled HTTP parameter.
+  setBrowserPairingApprover(async () => true);
   const paired = await post('/pair', {});
   expect(paired.status).toBe(200);
   bearer = paired.body.token;
@@ -71,6 +75,341 @@ beforeEach(async () => {
   await writeDurableNow('plugin-refresh', []);
   goal.resetGoalStateForTests(); input.resetInputForTests(); pushed.mockClear();
   await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, autoContinue: false }, goal: { ...defaultConfig().goal, enabled: false } });
+});
+
+it('queues from the native browser composer using the same durable outbox and idempotent input id', async () => {
+  const conversationId = randomUUID();
+  const session = await createSession({ title: 'Native page queue', conversationId });
+  const id = randomUUID();
+  const dueAt = Date.now();
+  const payload = { id, dueAt, conversationId, text: 'Next independent task', delivery: 'after-turn' };
+  const first = await post('/input/queue', payload);
+  expect(first).toMatchObject({ status: 200, body: { ok: true, id, state: 'queued' } });
+  expect(await post('/input/queue', payload)).toMatchObject({ status: 200, body: { ok: true, id } });
+  expect((await input.listInputs()).filter(row => row.id === id)).toHaveLength(1);
+  expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({
+    sessionId: session.id, text: payload.text, mode: 'after-turn', state: 'queued'
+  });
+  expect((await post('/input/queue', { ...payload, text: 'A different task' })).status).toBe(409);
+  expect((await post('/input/queue', { ...payload, conversationId: randomUUID() })).status).toBe(409);
+});
+
+it('rejects a stale native queue request when its session rebinds before enqueue admission', async () => {
+  const a = randomUUID(), b = randomUUID(), id = randomUUID();
+  const session = await createSession({ title: 'Native queue rebind', conversationId: a });
+  const store = await import('../src/main/session/store.js');
+  const original = store.conversationWasSuperseded;
+  const lookup = vi.spyOn(store, 'conversationWasSuperseded').mockImplementation(async chat => {
+    const superseded = await original(chat);
+    if (chat === a && !superseded) {
+      lookup.mockRestore();
+      expect(await rebindSession(session.id, a, b)).toBe(true);
+    }
+    return superseded;
+  });
+  try {
+    const result = await post('/input/queue', { id, conversationId: a, text: 'Old browser intent', delivery: 'after-turn', dueAt: Date.now() });
+    expect(result.status).toBe(409);
+    expect((await input.listInputs()).some(row => row.id === id)).toBe(false);
+  } finally { lookup.mockRestore(); }
+});
+
+it('serializes native queue publication with a rebind during its durable write', async () => {
+  const a = randomUUID(), b = randomUUID(), id = randomUUID();
+  const session = await createSession({ title: 'Queue publication fence', conversationId: a });
+  const gate = faultGate();
+  const original = fs.rename.bind(fs);
+  const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (path.basename(String(to)) === 'session-input.json') await gate.hold();
+    return original(from, to);
+  });
+  const payload = { id, conversationId: a, text: 'Before rebind', delivery: 'after-turn', dueAt: Date.now() };
+  const enqueue = post('/input/queue', payload);
+  let move: Promise<boolean> | undefined;
+  try {
+    await gate.entered;
+    move = rebindSession(session.id, a, b);
+    const early = await Promise.race([move.then(() => 'moved'), new Promise<string>(resolve => setTimeout(() => resolve('waiting'), 50))]);
+    expect(early).toBe('waiting');
+    expect((await getSession(session.id))?.conversationId).toBe(a);
+  } finally {
+    gate.release();
+    rename.mockRestore();
+    await Promise.allSettled([enqueue, move]);
+  }
+  expect((await enqueue).status).toBe(200);
+  expect(await move).toBe(true);
+  expect((await input.listInputs()).filter(row => row.id === id)).toHaveLength(1);
+  expect((await post('/input/queue', payload)).status).toBe(409);
+});
+
+it('keeps native After turn as a browser queue on active GPT-6 Pro instead of silently converting it into Session finish', async () => {
+  const conversationId = randomUUID(), turnId = randomUUID();
+  const session = await createSession({ title: 'Native Pro after-turn', conversationId });
+  await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, finishTool: true } });
+  expect((await post('/events', { conversationId, events: [
+    { kind: 'model_selection', model: 'gpt-6-pro', time: Date.now() },
+    { kind: 'user_message', messageId: randomUUID(), text: 'Original question', time: Date.now() },
+    { kind: 'turn_start', turnId, time: Date.now() }
+  ] })).status).toBe(200);
+  const id = randomUUID();
+  expect((await post('/input/queue', { id, conversationId, text: 'Next user task', delivery: 'after-turn', dueAt: Date.now() })).status).toBe(200);
+  const stored = (await input.listInputs()).find(row => row.id === id);
+  expect(stored).toMatchObject({ sessionId: session.id, mode: 'after-turn', state: 'queued',
+    queuedTurn: { conversationId, turnId } });
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(false);
+  expect((await post('/events', { conversationId, events: [
+    { kind: 'assistant_message', messageId: randomUUID(), turnId, text: 'Completed', state: 'final', final: true, time: Date.now() + 1 },
+    { kind: 'turn_end', turnId, outcome: 'completed', time: Date.now() + 2 }
+  ] })).status).toBe(200);
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(true);
+  expect(await input.claimBrowserInput(id, 'native-pro-document', conversationId, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(id, 'native-pro-document', conversationId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(id, 'native-pro-document', conversationId, randomUUID())).toBe(true);
+  expect((await input.listInputs()).find(row => row.id === id)?.state).toBe('sent');
+});
+
+it('releases a native After turn message queued just after an already settled answer, without waiting for another user turn', async () => {
+  const conversationId = randomUUID(), turnId = randomUUID();
+  await createSession({ title: 'Native idle queue', conversationId });
+  expect((await post('/events', { conversationId, events: [
+    { kind: 'model_selection', model: 'gpt-6', time: Date.now() - 200 },
+    { kind: 'user_message', messageId: randomUUID(), text: 'Finished question', time: Date.now() - 180 },
+    { kind: 'turn_start', turnId, time: Date.now() - 150 },
+    { kind: 'assistant_message', messageId: randomUUID(), turnId, text: 'Done', state: 'final', final: true, time: Date.now() - 100 },
+    { kind: 'turn_end', turnId, outcome: 'completed', time: Date.now() - 80 }
+  ] })).status).toBe(200);
+  const id = randomUUID();
+  expect((await post('/input/queue', { id, conversationId, text: 'Queued just after completion', delivery: 'after-turn', dueAt: Date.now() })).status).toBe(200);
+  expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({ mode: 'after-turn', state: 'queued' });
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(true);
+  expect(await input.claimBrowserInput(id, 'idle-document', conversationId, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(id, 'idle-document', conversationId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(id, 'idle-document', conversationId, randomUUID())).toBe(true);
+  expect((await input.listInputs()).find(row => row.id === id)?.state).toBe('sent');
+});
+
+it('sends only one native queued task for an already completed turn, then waits for another final across restart', async () => {
+  const conversationId = randomUUID(), firstTurn = randomUUID(), nextTurn = randomUUID();
+  await createSession({ title: 'Native queued FIFO after idle', conversationId });
+  expect((await post('/events', { conversationId, events: [
+    { kind: 'model_selection', model: 'gpt-6', time: Date.now() - 250 },
+    { kind: 'user_message', messageId: randomUUID(), text: 'First question', time: Date.now() - 220 },
+    { kind: 'turn_start', turnId: firstTurn, time: Date.now() - 200 },
+    { kind: 'assistant_message', messageId: randomUUID(), turnId: firstTurn, text: 'First answer', state: 'final', final: true, time: Date.now() - 120 },
+    { kind: 'turn_end', turnId: firstTurn, outcome: 'completed', time: Date.now() - 100 }
+  ] })).status).toBe(200);
+  const first = randomUUID(), second = randomUUID();
+  for (const [id, text] of [[first, 'Queue one'], [second, 'Queue two']]) {
+    expect((await post('/input/queue', { id, text, conversationId, delivery: 'after-turn', dueAt: Date.now() })).status).toBe(200);
+  }
+  expect((await input.pendingBrowserInputs()).map(row => row.id)).toEqual([first]);
+  expect(await input.claimBrowserInput(first, 'first-queue-document', conversationId, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(first, 'first-queue-document', conversationId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(first, 'first-queue-document', conversationId, randomUUID())).toBe(true);
+  input.resetInputForTests();
+  expect((await input.pendingBrowserInputs()).some(row => row.id === second)).toBe(false);
+  expect((await post('/events', { conversationId, events: [
+    { kind: 'turn_start', turnId: nextTurn, time: Date.now() + 10 },
+    { kind: 'assistant_message', messageId: randomUUID(), turnId: nextTurn, text: 'Second answer', state: 'final', final: true, time: Date.now() + 20 },
+    { kind: 'turn_end', turnId: nextTurn, outcome: 'completed', time: Date.now() + 30 }
+  ] })).status).toBe(200);
+  expect((await input.pendingBrowserInputs()).map(row => row.id)).toEqual([second]);
+});
+
+it('never guesses a completed turn for a native queue on an idle chat with no verified final', async () => {
+  const conversationId = randomUUID(), id = randomUUID();
+  await createSession({ title: 'Native queue without a final', conversationId });
+  expect((await post('/input/queue', { id, conversationId, text: 'Wait for real completion', delivery: 'after-turn', dueAt: Date.now() })).status).toBe(200);
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(false);
+  expect(await input.claimBrowserInput(id, 'unverified-document', conversationId, true)).toBeNull();
+  expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({ state: 'queued', mode: 'after-turn' });
+});
+
+it('lists, edits, reorders and cancels only queued work for the exact native chat', async () => {
+  const chat = randomUUID(), otherChat = randomUUID();
+  await createSession({ title: 'Queue manager', conversationId: chat });
+  await createSession({ title: 'Another chat', conversationId: otherChat });
+  const first = randomUUID(), second = randomUUID(), stranger = randomUUID();
+  for (const [id, conversationId, text] of [
+    [first, chat, 'First task'], [second, chat, 'Second task'],
+    [stranger, otherChat, 'Private other-chat task']
+  ]) expect((await post('/input/queue', { id, conversationId, text, delivery: 'after-turn', dueAt: Date.now() })).status).toBe(200);
+
+  const manage = (conversationId: string, action: string, fields: Record<string, unknown> = {}) =>
+    post('/input/queue-manage', { conversationId, action, ...fields });
+  const listed = await manage(chat, 'list');
+  expect(listed).toMatchObject({ status: 200, body: { ok: true, count: 2 } });
+  expect(listed.body.items.map((item: { id: string }) => item.id)).toEqual([first, second]);
+  expect(JSON.stringify(listed.body)).not.toContain('Private other-chat task');
+
+  expect((await manage(chat, 'edit', { id: stranger, text: 'attack' })).status).toBe(409);
+  expect((await manage(chat, 'cancel', { id: stranger })).status).toBe(409);
+  expect((await manage(chat, 'reorder', { ids: [second, stranger] })).status).toBe(409);
+  expect((await manage(chat, 'edit', { id: first, text: 'Revised first task' })).status).toBe(200);
+  expect((await manage(chat, 'reorder', { ids: [second, first] })).status).toBe(200);
+  expect((await manage(chat, 'list')).body.items.map((item: { id: string }) => item.id)).toEqual([second, first]);
+  expect((await manage(chat, 'cancel', { id: second })).status).toBe(200);
+  expect((await manage(chat, 'edit', { id: second, text: 'Too late' })).status).toBe(409);
+  const remaining = await manage(chat, 'list');
+  expect(remaining.body).toMatchObject({ ok: true, count: 1, items: [{ id: first, text: 'Revised first task' }] });
+  expect((await manage(otherChat, 'list')).body).toMatchObject({ count: 1, items: [{ id: stranger }] });
+  expect((await manage(randomUUID(), 'list')).status).toBe(409);
+});
+
+it('holds native after-Goal tasks through ordinary finals, then releases only on durable Goal completion', async () => {
+  const conversationId = randomUUID(), turnId = randomUUID();
+  const session = await createSession({ title: 'Goal-completion barrier', conversationId });
+  await goal.setGoalSwitchNow(conversationId, 'goal', true);
+  const earlier = await post('/events', { conversationId, events: [
+    { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() },
+    { kind: 'user_message', messageId: randomUUID(), text: 'Finish the goal', time: Date.now() },
+    { kind: 'turn_start', turnId, time: Date.now() }
+  ] });
+  expect(earlier.status).toBe(200);
+  const id = randomUUID(), dueAt = Date.now();
+  const payload = { id, dueAt, conversationId, text: 'Begin another job only after Goal STOP', delivery: 'after-goal', afterGoal: true };
+  expect((await post('/input/queue', payload)).status).toBe(200);
+  const nextId = randomUUID();
+  expect((await post('/input/queue', { ...payload, id: nextId, text: 'Third independent job' })).status).toBe(200);
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
+  expect((await input.pendingQueuedPickups()).some(row => row.inputId === id)).toBe(false);
+  await post('/events', { conversationId, events: [
+    { kind: 'assistant_message', turnId, messageId: randomUUID(), text: 'Continuing the goal', state: 'final', final: true, time: Date.now() + 5 },
+    { kind: 'turn_end', turnId, outcome: 'completed', time: Date.now() + 6 }
+  ] });
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(false);
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
+  const unfinished = { version: 1 as const, savedAt: Date.now(), replies: [{
+    conversationId, sessionId: session.id, replyId: 'native-final', turnId, eventSeq: 1,
+    acceptedAt: Date.now(), state: 'handled' as const
+  }] };
+  goal.restoreGoalReplies(unfinished);
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(false);
+  const firstCompletion = Date.now() + 1;
+  goal.restoreGoalReplies({ ...unfinished, replies: [{ ...unfinished.replies[0]!, goalCompletedAt: firstCompletion }] });
+  input.resetInputForTests(); // cold outbox reload, with Goal completion held in the ledger
+  goal.restoreGoalReplies(goal.snapshotGoalReplies());
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(true);
+  expect((await input.pendingBrowserInputs()).some(row => row.id === nextId)).toBe(false);
+  expect(await input.inputBeforeGoal(session.id)).toBe('queued');
+  expect((await input.listInputs()).find(row => row.id === id)?.afterGoal).toBe(true);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  expect(await input.claimBrowserInput(id, 'first-queue-document', conversationId, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(id, 'first-queue-document', conversationId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(id, 'first-queue-document', conversationId, randomUUID())).toBe(true);
+  const next = (await input.listInputs()).find(row => row.id === nextId)!;
+  expect(next.state).toBe('queued');
+  expect(next.afterGoalBarrierAt).toBeGreaterThan(firstCompletion);
+  input.resetInputForTests();
+  expect((await input.pendingBrowserInputs()).some(row => row.id === nextId)).toBe(false);
+  // A previous STOP with the same millisecond timestamp as the native Send
+  // receipt is still the OLD Goal, not completion of the newly started task.
+  goal.restoreGoalReplies({ ...unfinished, replies: [{
+    ...unfinished.replies[0]!, goalCompletedAt: next.afterGoalBarrierAt!
+  }] });
+  expect((await input.pendingBrowserInputs()).some(row => row.id === nextId)).toBe(false);
+  // Even if another native answer ends, the old Goal STOP is not sufficient.
+  const laterTurn = randomUUID();
+  await post('/events', { conversationId, events: [
+    { kind: 'turn_start', turnId: laterTurn, time: Date.now() + 20 },
+    { kind: 'assistant_message', turnId: laterTurn, messageId: randomUUID(), text: 'Still working', state: 'final', final: true, time: Date.now() + 21 },
+    { kind: 'turn_end', turnId: laterTurn, outcome: 'completed', time: Date.now() + 22 }
+  ] });
+  expect((await input.pendingBrowserInputs()).some(row => row.id === nextId)).toBe(false);
+  goal.restoreGoalReplies({ ...unfinished, replies: [{
+    ...unfinished.replies[0]!, turnId: laterTurn, replyId: 'second-goal-final',
+    goalCompletedAt: next.afterGoalBarrierAt! + 1000
+  }] });
+  expect((await input.pendingBrowserInputs()).some(row => row.id === nextId)).toBe(true);
+});
+
+it('delivers a later After Turn while an earlier After Goal still waits for completion', async () => {
+  const conversationId = randomUUID(), turnId = randomUUID();
+  const session = await createSession({ title: 'Mixed queue', conversationId });
+  await goal.setGoalSwitchNow(conversationId, 'goal', true);
+  await post('/events', { conversationId, events: [
+    { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() },
+    { kind: 'user_message', messageId: randomUUID(), text: 'Current objective', time: Date.now() },
+    { kind: 'turn_start', turnId, time: Date.now() }
+  ] });
+  const deferred = randomUUID(), ordinary = randomUUID();
+  const queue = { conversationId, dueAt: Date.now() };
+  expect((await post('/input/queue', { ...queue, id: deferred, text: 'After Goal', delivery: 'after-goal', afterGoal: true })).status).toBe(200);
+  expect((await post('/input/queue', { ...queue, id: ordinary, text: 'After Turn', delivery: 'after-turn' })).status).toBe(200);
+  await post('/events', { conversationId, events: [
+    { kind: 'assistant_message', turnId, messageId: randomUUID(), text: 'One step done', state: 'final', final: true, time: Date.now() + 1 },
+    { kind: 'turn_end', turnId, outcome: 'completed', time: Date.now() + 2 }
+  ] });
+  expect(await input.inputBeforeGoal(session.id, turnId)).toBe('queued');
+  expect((await input.pendingBrowserInputs()).filter(row => row.conversationId === conversationId).map(row => row.id)).toEqual([ordinary]);
+  expect((await input.pendingQueuedPickups()).find(row => row.sessionId === session.id)?.inputId).toBe(ordinary);
+  expect(await input.claimBrowserInput(deferred, 'mixed-page', conversationId, true)).toBeNull();
+  expect(await input.claimBrowserInput(ordinary, 'mixed-page', conversationId, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(ordinary, 'mixed-page', conversationId)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(ordinary, 'mixed-page', conversationId, randomUUID())).toBe(true);
+  expect((await input.listInputs()).find(row => row.id === deferred)).toMatchObject({ state: 'queued', afterGoalBarrierAt: expect.any(Number) });
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
+  expect((await input.pendingBrowserInputs()).some(row => row.id === deferred)).toBe(false);
+});
+
+it('keeps the After Goal queue through two durable resume bindings and rejects old frontend STOPs and queue writes', async () => {
+  const a = randomUUID(), b = randomUUID(), c = randomUUID();
+  const session = await createSession({ title: 'Resume queued goals', conversationId: a });
+  await goal.setGoalSwitchNow(a, 'goal', true);
+  const id = randomUUID(), second = randomUUID();
+  const payload = { dueAt: Date.now(), conversationId: a, delivery: 'after-goal', afterGoal: true };
+  expect((await post('/input/queue', { ...payload, id, text: 'First waiting task' })).status).toBe(200);
+  expect((await post('/input/queue', { ...payload, id: second, text: 'Second waiting task' })).status).toBe(200);
+  const receipt = (conversationId: string, sessionId: string, turnId: string) => ({
+    conversationId, sessionId, replyId: randomUUID(), turnId, eventSeq: 1,
+    acceptedAt: Date.now(), state: 'handled' as const, goalCompletedAt: Date.now() + 1000
+  });
+  const old = receipt(a, session.id, randomUUID());
+  goal.restoreGoalReplies({ version: 1, savedAt: Date.now(), replies: [old] });
+  expect(await rebindSession(session.id, a, b)).toBe(true);
+  goal.moveGoalSwitch(a, b);
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
+  expect((await post('/input/queue-manage', { conversationId: a, action: 'list' })).status).toBe(409);
+  expect((await post('/input/queue-manage', { conversationId: b, action: 'list' })).body.items.map((row: {id: string}) => row.id)).toEqual([id, second]);
+  expect((await post('/input/queue-manage', { conversationId: b, action: 'edit', id, text: 'Edited after resume' })).status).toBe(200);
+  expect((await post('/input/queue-manage', { conversationId: b, action: 'reorder', ids: [second, id] })).status).toBe(200);
+  expect((await post('/input/queue-manage', { conversationId: b, action: 'cancel', id: second })).status).toBe(200);
+  const middle = receipt(b, session.id, randomUUID());
+  goal.restoreGoalReplies({ version: 1, savedAt: Date.now(), replies: [old, middle] });
+  expect(await rebindSession(session.id, b, c)).toBe(true);
+  goal.moveGoalSwitch(b, c);
+  input.resetInputForTests();
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
+  expect((await post('/input/queue-manage', { conversationId: c, action: 'list' })).body.items).toMatchObject([{ id, text: 'Edited after resume' }]);
+  const turnId = randomUUID();
+  expect((await post('/events', { conversationId: c, events: [
+    { kind: 'user_message', messageId: randomUUID(), text: 'Finish resumed objective', time: Date.now() },
+    { kind: 'turn_start', turnId, time: Date.now() },
+    { kind: 'assistant_message', turnId, messageId: randomUUID(), text: 'Finished', final: true, state: 'final', time: Date.now() + 5 },
+    { kind: 'turn_end', turnId, outcome: 'completed', time: Date.now() + 6 }
+  ] })).status).toBe(200);
+  goal.restoreGoalReplies({ version: 1, savedAt: Date.now(), replies: [old, middle, receipt(c, 'wrong-session', turnId)] });
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
+  expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(false);
+  goal.restoreGoalReplies({ version: 1, savedAt: Date.now(), replies: [old, middle, receipt(c, session.id, turnId)] });
+  expect((await input.pendingBrowserInputs()).find(row => row.id === id)?.conversationId).toBe(c);
+  expect(await input.claimBrowserInput(id, 'old-doc', a, true)).toBeNull();
+  expect(await input.claimBrowserInput(id, 'new-doc', c, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(id, 'new-doc', a)).toBe(false);
+  expect(await input.authorizeBrowserInput(id, 'new-doc', c)).toBe(true);
+});
+
+it('refuses after-Goal queue without Goal and keeps a previously queued task held after Goal is switched off', async () => {
+  const conversationId = randomUUID();
+  const session = await createSession({ title: 'Stopped Goal barrier', conversationId });
+  const payload = { id: randomUUID(), dueAt: Date.now(), conversationId, text: 'Next task', delivery: 'after-goal', afterGoal: true };
+  expect((await post('/input/queue', payload)).status).toBe(409);
+  await goal.setGoalSwitchNow(conversationId, 'goal', true);
+  expect((await post('/input/queue', payload)).status).toBe(200);
+  await goal.setGoalSwitchNow(conversationId, 'goal', false);
+  expect((await input.pendingBrowserInputs()).some(row => row.id === payload.id)).toBe(false);
+  expect(await input.inputBeforeGoal(session.id)).toBeNull();
 });
 
 it.each([false, true])('pauses completed queued input at manual close through the final Send fence (claimed: %s)', async claimed => {
@@ -2161,6 +2500,7 @@ it.each([false, true])('hands back the tab of a first message cancelled before S
   else expect(closing).toEqual([expect.objectContaining({ id: row.id, opening: true, close: true, conversationId: null })]);
 });
 afterAll(async () => {
+  setBrowserPairingApprover(null);
   await stopBridge(); await flushDurable(); resetSessionStoreForTests(); resetDurableForTests();
   await removeTempDir(directory);
 });
@@ -4556,4 +4896,229 @@ it('records an automatic send acknowledged while the own-sent store was unreadab
   expect(await input.ownSentResidue(conversationId)).toEqual([expect.objectContaining({ messageId: 'unreadable-message' })]);
   await flushDurable();
   expect(JSON.stringify(await readDurable('own-sent-receipts'))).toContain('unreadable-message');
+});
+
+/** Cross-component acceptance: real IPC handlers, HTTP bridge, recorder, Goal engine,
+ * continuation transaction and disk-backed outbox. ChatGPT's page observations
+ * are synthetic; templates deliberately avoid spending provider quota. */
+describe('fork lifecycle integration', () => {
+  async function offlineGoal() {
+    const config = defaultConfig();
+    await saveConfig({ ...config, ui: { ...config.ui, autoContinue: false, finishTool: false, finishHoldOnStop: false },
+      goal: { ...config.goal, enabled: false, backend: 'templates' } });
+  }
+  async function openGoal(objective: string) {
+    const request = { ...message(null, 'goal'), objective, text: objective };
+    const conversationId = randomUUID(), owner = randomUUID(), messageId = randomUUID();
+    expect((await handlers.get('sessions:send')!(null, request)).ok).toBe(true);
+    const claim = await post('/input/claim', { id: request.id, owner, conversationId: null, requiresAuthorization: true });
+    expect(claim.body.input).toMatchObject({ opening: true, sessionId: request.id });
+    expect((await post('/input/claim', { id: request.id, owner, conversationId: null, authorize: true })).body.ok).toBe(true);
+    const receipt = { id: request.id, owner, conversationId, messageId };
+    expect((await post('/input/bind', receipt)).body.ok).toBe(true);
+    expect((await post('/events', { conversationId, events: [
+      { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() },
+      { kind: 'user_message', messageId, text: claim.body.input.text, time: Date.now() }
+    ] })).status).toBe(200);
+    expect((await post('/input/ack', receipt)).body.ok).toBe(true);
+    expect(goal.goalObjectiveFor(conversationId)).toBe(objective);
+    expect(goal.goalArmedFor(conversationId)).toBe(true);
+    expect((await getSession(request.id))?.conversationId).toBe(conversationId);
+    return { sessionId: request.id, conversationId, owner };
+  }
+  async function final(conversationId: string, complete: boolean) {
+    const turnId = randomUUID(), time = Date.now();
+    const response = await post('/events', { conversationId, events: [
+      { kind: 'turn_start', turnId, time },
+      { kind: 'assistant_message', messageId: randomUUID(), turnId, time: time + 1,
+        text: (complete ? 'All requested work is finished.\n[[COS_GOAL:COMPLETE]]' : 'A concrete step remains.\n[[COS_GOAL:CONTINUE]]'),
+        state: 'final', final: true, goalEligible: true, activeNow: true },
+      { kind: 'turn_end', turnId, outcome: 'completed', time: time + 2 }
+    ] });
+    expect(response.status).toBe(200);
+    expect(goal.goalPendingReplyFor(conversationId)).toMatchObject({ turnId });
+    return turnId;
+  }
+  async function draft(conversationId: string, turnId: string, owner: string, stage: 'ready' | 'no-reply' | 'failed') {
+    const reply = await post('/goal/draft', { conversationId, turnId, clientId: owner, terminalRequired: true });
+    expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+    await vi.waitFor(() => expect(goal.goalViewFor(conversationId, owner)?.stage, JSON.stringify(goal.goalViewFor(conversationId, owner))).toBe(stage), { timeout: 10000 });
+    return goal.goalViewFor(conversationId, owner)!;
+  }
+  it('fork lifecycle: opens two independent Goals through Send ACK, continues both, then withdraws only the chosen Goal', async () => {
+    await offlineGoal();
+    const a = await openGoal('Finish the first isolated task'), b = await openGoal('Finish the second isolated task');
+    try {
+      const [turnA, turnB] = await Promise.all([final(a.conversationId, false), final(b.conversationId, false)]);
+      const [draftA, draftB] = await Promise.all([
+        draft(a.conversationId, turnA, a.owner, 'ready'), draft(b.conversationId, turnB, b.owner, 'ready')
+      ]);
+      expect(draftA.token).not.toBe(draftB.token);
+      const off = await handlers.get('sessions:automation')!(null, { id: a.sessionId, automation: 'off' });
+      expect(off.data.automation).toBe('off');
+      expect(goal.goalViewFor(a.conversationId, a.owner)).toBeNull();
+      expect((await post('/goal/ack', { conversationId: a.conversationId, token: draftA.token, clientId: a.owner })).body.acknowledged).toBe(false);
+      expect(goal.goalViewFor(b.conversationId, b.owner)?.token).toBe(draftB.token);
+      expect(goal.goalObjectiveFor(b.conversationId)).toBe('Finish the second isolated task');
+      // The simulated page accepted the second Goal's actual generated continuation.
+      // Feed that exact user message back into the real recorder, then pick up its next final.
+      expect((await post('/goal/ack', { conversationId: b.conversationId, token: draftB.token, clientId: b.owner })).body.acknowledged).toBe(true);
+      expect((await post('/events', { conversationId: b.conversationId, events: [
+        { kind: 'user_message', messageId: randomUUID(), text: draftB.reply, time: Date.now() }
+      ] })).status).toBe(200);
+      const nextB = await final(b.conversationId, true);
+      await draft(b.conversationId, nextB, b.owner, 'no-reply');
+      expect(goal.goalCompletedAfter(b.conversationId, 0, b.sessionId)).toBe(true);
+      expect(goal.goalArmedFor(a.conversationId)).toBe(false);
+      expect((await handlers.get('sessions:automation')!(null, { id: a.sessionId, automation: 'goal' })).data.automation).toBe('goal');
+      expect(goal.goalObjectiveFor(a.conversationId)).toBe('Finish the first isolated task');
+      expect((await draft(a.conversationId, turnA, a.owner, 'ready')).token).not.toBe(draftA.token);
+    } finally {
+      for (const chat of [a,b]) await handlers.get('sessions:automation')!(null, { id: chat.sessionId, automation: 'off' });
+    }
+  });
+
+  it('fork lifecycle: restores an exact recorder session after browser disconnect and manual resync without inventing a final', async () => {
+    await offlineGoal();
+    const { WebSocket } = await import('ws');
+    const bridge = await import('../src/main/bridge.js');
+    const store = await import('../src/main/session/store.js');
+    const chat = await openGoal('Keep working after browser reconnection');
+    const turnId = randomUUID();
+    expect((await post('/events', { conversationId: chat.conversationId, events: [
+      { kind: 'turn_start', turnId, time: Date.now() }
+    ] })).status).toBe(200);
+    const peers: InstanceType<typeof WebSocket>[] = [];
+    async function connectWorker() {
+      const socket = new WebSocket('ws://127.0.0.1:' + bridgePort() + '/wake?host=browser',
+        { origin: 'chrome-extension://' + 'a'.repeat(32) });
+      peers.push(socket);
+      await once(socket, 'open');
+      const wake = once(socket, 'message');
+      socket.send(bearer);
+      expect(String((await wake)[0])).toBe('wake');
+      return socket;
+    }
+    try {
+      const previous = await connectWorker();
+      const closed = once(previous, 'close');
+      previous.close(); await closed;
+      await vi.waitFor(() => expect(bridge.browserWakeConnected()).toBe(false));
+      expect((await handlers.get('bridge:resyncChats')!(null, {})).data).toMatchObject({ browsers: 0, confirmed: 0 });
+      // The previous page also disappeared; a fresh authenticated page inventory
+      // must reattach the recorded owner, not mint a second session or terminal.
+      expect((await post('/closed', { conversationId: chat.conversationId, manual: true })).status).toBe(200);
+      expect((await getSession(chat.sessionId))?.browserRecoveryDismissedAt).toBeDefined();
+      const returned = await connectWorker();
+      const request = new Promise<string>(resolve => {
+        const receive = (raw: unknown) => {
+          const value = String(raw);
+          if (!value.startsWith('chat-resync-v2:')) return;
+          returned.off('message', receive); resolve(value);
+        };
+        returned.on('message', receive);
+      });
+      const resync = handlers.get('bridge:resyncChats')!(null, {});
+      const topic = await request;
+      const activity = await fetch('http://127.0.0.1:' + bridgePort() + '/activity?conversationId=' + chat.conversationId,
+        { headers: { authorization: 'Bearer ' + bearer, 'x-extension-version': APP_VERSION, 'x-extension-protocol': String(BRIDGE_PROTOCOL) } });
+      expect(activity.status).toBe(200);
+      expect((await activity.json()).sessionId).toBe(chat.sessionId);
+      expect((await post('/events', { conversationId: chat.conversationId, events: [
+        { kind: 'assistant_message', turnId, messageId: randomUUID(), text: 'Still working after resync', state: 'streaming', time: Date.now() }
+      ] })).status).toBe(200);
+      returned.send('chat-resync-detail:' + topic.split(':')[1] + ':1:' + chat.conversationId + ':confirmed');
+      returned.send(topic + ':1:1');
+      expect((await resync).data).toMatchObject({ browsers: 1, responded: 1, tabs: 1, confirmed: 1,
+        details: [{ conversationId: chat.conversationId, reason: 'confirmed' }] });
+      const restored = await getSession(chat.sessionId);
+      expect(restored).toMatchObject({ conversationId: chat.conversationId, activeTurnId: turnId });
+      expect(restored?.browserRecoveryDismissedAt).toBeUndefined();
+      expect(goal.goalObjectiveFor(chat.conversationId)).toBe('Keep working after browser reconnection');
+      expect(goal.goalPendingReplyFor(chat.conversationId)).toBeNull();
+      expect((await store.readRecentEvents(chat.sessionId, 20, { kinds: ['turn_end'] }))).toHaveLength(0);
+      expect((await store.findSessionByConversation(chat.conversationId, { requireUnique: true }))?.id).toBe(chat.sessionId);
+    } finally {
+      for (const peer of peers) peer.terminate();
+      await handlers.get('sessions:automation')!(null, { id: chat.sessionId, automation: 'off' });
+    }
+  });
+
+  it('fork lifecycle: transfers a live objective and After Goal queue through two actual continuation commits, then spends a real durable STOP once', async () => {
+    await offlineGoal();
+    const continuation = await import('../src/main/session/continuation.js');
+    const { SAMPLE_BRIEF } = await import('./helpers.js');
+    const { readDurable } = await import('../src/main/durable.js');
+    const opened = await openGoal('Finish the resumed task before accepting another');
+    const first = opened.conversationId, id = randomUUID(), second = randomUUID();
+    let current = first;
+    try {
+      for (const entry of [id,second]) {
+        expect((await post('/input/queue', { id: entry, conversationId: current, text: 'Next task ' + entry,
+          dueAt: Date.now(), delivery: 'after-goal', afterGoal: true })).status).toBe(200);
+      }
+      const lineage = [first];
+      for (let pass = 0; pass < 2; pass++) {
+        const old = current;
+        const turnId = await final(old, false);
+        await draft(old, turnId, opened.owner, 'ready');
+        const transaction = await continuation.openContinuationNow(opened.sessionId, old);
+        await continuation.attachSummary(transaction.token, SAMPLE_BRIEF);
+        expect(await continuation.claimContinuationNow(transaction.token, opened.owner)).not.toBeNull();
+        // Restore a captured/claimed transaction from the durable snapshot, not a fabricated rebind.
+        if (pass === 1) {
+          await flushDurable();
+          const snapshot = await readDurable<ReturnType<typeof continuation.snapshotContinuations>>(continuation.CONTINUATIONS_STATE);
+          expect(snapshot).toBeTruthy();
+          continuation.resetContinuationsForTests();
+          await continuation.restoreContinuations(snapshot);
+        }
+        current = randomUUID();
+        expect(await continuation.commitContinuation(transaction.token, current)).toBe(true);
+        lineage.push(current);
+        expect((await getSession(opened.sessionId))?.chatIds).toEqual(lineage);
+        expect(goal.goalObjectiveFor(current)).toBe('Finish the resumed task before accepting another');
+        expect(goal.goalArmedFor(current)).toBe(true);
+        expect(goal.goalViewFor(old, opened.owner)).toBeNull();
+        expect((await post('/input/queue-manage', { conversationId: old, action: 'list' })).status).toBe(409);
+        expect((await post('/input/queue-manage', { conversationId: current, action: 'list' })).body.items.map((row: { id: string }) => row.id)).toEqual([id, second]);
+        expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(false);
+        expect((await post('/events', { conversationId: current, events: [
+          { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() },
+          { kind: 'user_message', messageId: randomUUID(), text: SAMPLE_BRIEF, time: Date.now() }
+        ] })).status).toBe(200);
+      }
+      const turnId = await final(current, true);
+      // A disk error at the actual STOP boundary must leave the outbox held.
+      const rename = fs.rename.bind(fs);
+      const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (path.basename(String(to)) === 'goal-replies.json') throw new Error('injected STOP ledger failure');
+        return rename(from, to);
+      });
+      let failed;
+      try {
+        failed = await draft(current, turnId, opened.owner, 'failed');
+        expect(goal.goalPendingReplyFor(current)).toMatchObject({ turnId });
+        expect((await input.pendingBrowserInputs()).some(row => row.id === id)).toBe(false);
+      } finally { fault.mockRestore(); }
+      expect((await post('/goal/ack', { conversationId: current, token: failed!.token, clientId: opened.owner })).body.acknowledged).toBe(true);
+      await draft(current, turnId, opened.owner, 'no-reply');
+      expect(goal.goalCompletedAfter(current, 0, opened.sessionId)).toBe(true);
+      await flushDurable();
+      input.resetInputForTests();
+      expect((await input.pendingBrowserInputs()).find(row => row.id === id)?.conversationId).toBe(current);
+      expect(await input.claimBrowserInput(id, 'stale-page', first, true)).toBeNull();
+      const receipt = { id, owner: opened.owner, conversationId: current };
+      expect((await post('/input/claim', { ...receipt, requiresAuthorization: true })).body.input).toMatchObject({ id });
+      expect((await post('/input/claim', { ...receipt, authorize: true })).body.ok).toBe(true);
+      expect((await post('/input/ack', { ...receipt, messageId: randomUUID() })).body.ok).toBe(true);
+      expect((await input.listInputs()).find(row => row.id === id)?.state).toBe('sent');
+      expect((await input.listInputs()).find(row => row.id === second)?.state).toBe('queued');
+      expect((await input.pendingBrowserInputs()).some(row => row.id === second)).toBe(false);
+    } finally {
+      await input.cancelInput(id); await input.cancelInput(second);
+      await handlers.get('sessions:automation')!(null, { id: opened.sessionId, automation: 'off' });
+      continuation.resetContinuationsForTests();
+    }
+  });
 });

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   emptyEvidence,
+  bindReviewResponseOwner,
+  noteCallReleased,
+  noteReviewResponseContent,
+  publishedReviewImageHashes,
+  resetReleasedCallsForTests,
   inFlightToolCalls,
   runningToolActivity,
   runningToolCalls,
@@ -10,6 +15,7 @@ import {
   trackInFlight,
   type CallContext
 } from '../src/main/mcp/call-context.js';
+import { createHash } from 'node:crypto';
 
 function callFrom(conversationId: string | null): CallContext {
   return {
@@ -21,6 +27,37 @@ function callFrom(conversationId: string | null): CallContext {
     evidence: emptyEvidence()
   };
 }
+
+it('reports exact outer response image hashes only after local publication and only in the proven native turn', () => {
+  resetReleasedCallsForTests();
+  const call = callFrom('conversation-a');
+  call.paintpilotReviewGeneration = 'generation-a';
+  call.publication = { completedAt: null, failed: false };
+  const bytes = Buffer.from('image-fixture');
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  const result = {};
+  bindReviewResponseOwner(result, call);
+  noteReviewResponseContent(result, [{ type: 'image', data: bytes.toString('base64') }]);
+  noteCallReleased(call);
+  const other = callFrom('conversation-b');
+  other.publication = call.publication;
+  other.paintpilotReviewGeneration = 'generation-b';
+  const otherResult = {};
+  bindReviewResponseOwner(otherResult, other);
+  noteReviewResponseContent(otherResult, [{ type: 'image', data: Buffer.from('other-image').toString('base64') }]);
+  noteCallReleased(other);
+  // An unproven or nested response cannot overwrite another call's evidence.
+  noteReviewResponseContent({}, [{ type: 'image', data: Buffer.from('unknown-image').toString('base64') }]);
+  expect(publishedReviewImageHashes('conversation-a', 'generation-a')).toEqual([]);
+  call.publication.completedAt = Date.now();
+  expect(publishedReviewImageHashes('conversation-a', 'generation-a')).toEqual([sha]);
+  expect(publishedReviewImageHashes('conversation-a', 'generation-b')).toEqual([]);
+  expect(publishedReviewImageHashes('conversation-b', 'generation-a')).toEqual([]);
+  expect(publishedReviewImageHashes('conversation-b', 'generation-b')).toEqual([createHash('sha256').update('other-image').digest('hex')]);
+  call.publication.failed = true;
+  expect(publishedReviewImageHashes('conversation-a', 'generation-a')).toEqual([]);
+  resetReleasedCallsForTests();
+});
 
 /** Runs `fn` while a call attributed to `conversationId` is in flight. */
 async function whileRunning(context: CallContext, fn: () => void): Promise<void> {

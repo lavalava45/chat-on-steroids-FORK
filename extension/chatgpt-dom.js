@@ -86,6 +86,15 @@ var CLF_DOM = (() => {
    * a prompt is text, not an element, and stays.
    */
   const NOT_PROMPT = 'style, script, noscript, template';
+  // Native programmatic edits dispatch trusted input events in Chromium. Keep
+  // their provenance at the actual editing boundary, including same-text edits.
+  let editorMutationRevision = 0, editorMutationDepth = 0;
+  function nativeEditorEdit(command, ...args) {
+    editorMutationRevision++;
+    editorMutationDepth++;
+    try { return document.execCommand(command, false, ...args); }
+    finally { editorMutationDepth--; }
+  }
   /** The editor's text as written: everything but those nodes. The common case reads it directly. */
   const editorText = (node) => {
     if (!node || node.matches?.(NOT_PROMPT)) return '';
@@ -992,7 +1001,15 @@ var CLF_DOM = (() => {
     let files = [];
     const events = ['input', 'change', 'keydown', 'pointerdown', 'paste', 'drop'];
     const changed = event => { if (event.isTrusted) touched = true; };
+    // React may replace the whole form, not just the editor. A trusted edit in
+    // that replacement must revoke the old lease before a withdrawal rebinds.
+    const replacementChanged = event => {
+      if (!event.isTrusted || !event.target?.nodeType) return;
+      const nextHost = composerBox() || composerActions()?.host;
+      if (nextHost && nextHost !== host && nextHost.contains(event.target)) touched = true;
+    };
     for (const name of events) host?.addEventListener(name, changed, true);
+    for (const name of events) document.addEventListener(name, replacementChanged, true);
     // Keep the existing refusal conditions, but distinguish them in upload diagnostics.
     // These fixed codes never include draft text, file names or event contents.
     const untouchedFailure = () => {
@@ -1071,7 +1088,10 @@ var CLF_DOM = (() => {
         if (touched || current !== box || !box?.isConnected || compact(editorText(box)) !== insertedText || hasComposerAttachments()) return false;
         return clearPromptExact(value);
       },
-      dispose() { for (const name of events) host?.removeEventListener(name, changed, true); }
+      dispose() {
+        for (const name of events) host?.removeEventListener(name, changed, true);
+        for (const name of events) document.removeEventListener(name, replacementChanged, true);
+      }
     };
   }
 
@@ -2101,18 +2121,21 @@ var CLF_DOM = (() => {
     }, false);
   }
 
+  function composerCandidates() {
+    return [...document.querySelectorAll(
+      '#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
+      'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
+    )].filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown`));
+  }
+
   function composer() {
     return safe(() => {
-      const classic = [...document.querySelectorAll('#prompt-textarea')].filter(composerCssVisible);
-      if (classic.length) return classic.length === 1 ? classic[0] : null;
       // The current rich editor can remount before its surrounding form regains
       // data-chatgpt-composer. Accept that stable editor identity, but only while
-      // the visible candidate remains unique.
-      const candidates = [...document.querySelectorAll(
-        'form[data-chatgpt-composer] [contenteditable="true"][role="textbox"], ' +
-        'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
-      )]
-        .filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown,[hidden],[aria-hidden="true"],[inert]`) &&
+      // the visible candidate remains unique across both native editor shapes.
+      // A retained legacy editor is not authority over the new rich editor.
+      const candidates = composerCandidates()
+        .filter(node => !node.closest('[hidden],[aria-hidden="true"],[inert]') &&
           composerCssVisible(node));
       return candidates.length === 1 ? candidates[0] : null;
     }, null);
@@ -2368,7 +2391,7 @@ var CLF_DOM = (() => {
       const selection = document.getSelection();
       if (!selection || document.activeElement !== box) return false;
       selection.selectAllChildren(box);
-      document.execCommand('delete', false);
+      nativeEditorEdit('delete');
       return editorText(box).trim() === '';
     }, false);
   }
@@ -2860,7 +2883,7 @@ var CLF_DOM = (() => {
         host.append(document.createTextNode(line));
       });
       if (value === '') host.append(document.createElement('br'));
-      if (!document.execCommand('insertHTML', false, paragraph.innerHTML)) return reject('native_edit_rejected');
+      if (!nativeEditorEdit('insertHTML', paragraph.innerHTML)) return reject('native_edit_rejected');
       const compact = text => String(text || '').replace(/\s+/g, '');
       const expected = mode === 'append' ? existing + value : value;
       if (!box.isConnected || !stillOwned(box)) return reject('editor_replaced');
@@ -2879,7 +2902,7 @@ var CLF_DOM = (() => {
       if (!box || compact(editorText(box)) !== compact(value)) return false;
       box.focus();
       document.execCommand('selectAll', false);
-      document.execCommand('delete', false);
+      nativeEditorEdit('delete');
       box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
       return editorText(box).trim() === '';
     }, false);
@@ -2893,7 +2916,8 @@ var CLF_DOM = (() => {
   }
 
   /**
-   * Mentions the Core app at the end of an app-owned prompt, right before Send (#861).
+   * Mentions an app at the end of an app-owned prompt right before Send (#861),
+   * or at the beginning of a person's manual draft while preserving their caret.
    *
    * On some accounts ChatGPT attaches a connector to a message only when the message mentions
    * it, so a worker or Loop prompt arrived with no CoS tools at all. The editor turns this
@@ -2902,7 +2926,7 @@ var CLF_DOM = (() => {
    * exactly what was approved (send it unchanged), or false when the prompt could not be
    * restored (do not send).
    */
-  function addAppMention(box, mention) {
+  function addAppMention(box, mention, atStart = false) {
     // Not safe(): it maps null, which means "send unchanged" here, to its fallback.
     try {
       const path = typeof mention?.path === 'string' && /^app:\/\/asdk_app_[A-Za-z0-9_-]{1,160}$/.test(mention.path) ? mention.path : null;
@@ -2922,23 +2946,59 @@ var CLF_DOM = (() => {
       // difference alone must never stop a prompt that was already approved.
       const expected = plain();
       const before = new Set(box.querySelectorAll('[app-mention-path]'));
-      box.focus();
       const selection = document.getSelection();
+      const originalCaret = atStart && document.activeElement === box && selection?.rangeCount &&
+        box.contains(selection.getRangeAt(0).commonAncestorContainer)
+        ? selection.getRangeAt(0).cloneRange() : null;
+      box.focus();
       if (!selection || document.activeElement !== box) return null;
-      selection.selectAllChildren(box);
-      selection.collapseToEnd();
-      if (!document.execCommand('insertHTML', false, ` ${token.outerHTML}`)) return plain() === expected ? null : false;
+      // Rich-text composers put authored words in <p> nodes. Keep the chip in
+      // that same first paragraph; a loose span before <p> can be normalized
+      // away by the provider editor on its next repaint.
+      if (atStart) selection.selectAllChildren(box.firstElementChild?.localName === 'p' ? box.firstElementChild : box);
+      else selection.selectAllChildren(box);
+      if (atStart) selection.collapseToStart();
+      else selection.collapseToEnd();
+      if (!nativeEditorEdit('insertHTML', atStart ? `${token.outerHTML} ` : ` ${token.outerHTML}`))
+        return plain() === expected ? null : false;
       const added = [...box.querySelectorAll('[app-mention-path]')].find(node => !before.has(node) && node.getAttribute('app-mention-path') === path);
-      if (added && plain() === expected) return added;
+      if (added && plain() === expected) {
+        if (atStart) {
+          // Native insertion moves the selection beside the chip. Return it to the
+          // user's original typed character, not between the chip and the word.
+          // The editor may replace text nodes while normalizing the chip.
+          if (originalCaret && box.contains(originalCaret.startContainer) && box.contains(originalCaret.endContainer)) {
+            selection.removeAllRanges();
+            selection.addRange(originalCaret);
+          } else {
+            selection.selectAllChildren(box);
+            selection.collapseToEnd();
+          }
+        }
+        return added;
+      }
       // The editor kept the markup as text, or changed the prompt: take the edit back and send
       // the prompt as it was. Only a prompt that cannot be restored is not sent.
-      document.execCommand('undo', false);
+      nativeEditorEdit('undo');
       const left = [...box.querySelectorAll(`[app-mention-path="${path}"]`)].filter(node => !before.has(node));
       for (const node of left) node.remove();
       return plain() === expected ? null : false;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * User-visible draft action, never Send. Reuses the exact native mention
+   * transaction employed by COS-owned sends, but refuses to override an
+   * existing app token (including one the user selected from ChatGPT's menu).
+   */
+  function mentionInManualDraft(mention) {
+    const box = composer();
+    if (!box?.isConnected || !composerVisible() || !composerWritable() ||
+        generating() || stopButton()) return false;
+    if (box.querySelector(APP_MENTION_CHIP)) return false;
+    return Boolean(addAppMention(box, mention, true));
   }
 
   /** Runs `run` on a later task. A message is not throttled like a timer in a background tab. */
@@ -3319,7 +3379,7 @@ var CLF_DOM = (() => {
     const externalPlugins = tunnelInspection ? expectedSurface === 'plugins'
       : proven?.length ? proven.every(app => app.surface === 'plugins') : pluginsConnectorName(connectorName);
     if (!snapshot || snapshot.appId !== route?.[1] || (!tunnelInspection && (conflictingNativeIdentity || (expectedAppId ? snapshot.appId !== expectedAppId : !ownSnapshot(snapshot, connectorName)))) ||
-        !Array.isArray(snapshot.tools) || (snapshot.tools.length < 1 && !externalPlugins) || snapshot.tools.length > (externalPlugins ? 257 : 64) || JSON.stringify(snapshot.tools).length > 300000 ||
+        !Array.isArray(snapshot.tools) || (snapshot.tools.length < 1 && !externalPlugins) || snapshot.tools.length > (externalPlugins ? 2049 : 64) || new Blob([JSON.stringify(snapshot.tools)]).size > (externalPlugins ? 8 * 1024 * 1024 + 65536 : 300000) ||
         snapshot.tools.some(tool => !tool || typeof tool.name !== 'string' || !(externalPlugins ? /^[a-z0-9_.-]{1,64}$/i : /^[a-z][a-z0-9_]{0,79}$/).test(tool.name) || typeof tool.description !== 'string' || tool.inputSchema?.type !== 'object') ||
         new Set(snapshot.tools.map(tool => tool.name)).size !== snapshot.tools.length) return null;
     const buttons = [...document.querySelectorAll('button[data-clf-plugin-refresh]')].filter(button => button.getAttribute('data-clf-plugin-refresh') === snapshot.appId && button.getClientRects().length > 0);
@@ -3340,7 +3400,7 @@ var CLF_DOM = (() => {
     return target !== null && (target ? snapshot.appId === target : proven.length
       ? proven.some(app => app.appId === snapshot.appId) : snapshot.connectorName === connectorName);
   }
-  function pluginInstalledButtons(connectorName, expectedAppId = null, expectedSurface = null, inspectTunnel = false) {
+  function pluginInstalledButtons(connectorName, expectedAppId = null, expectedSurface = null, inspectTunnel = false, manualRecreation = false) {
     // Native links name their exact App Id, even when a fresh provider rename has not reached
     // the learned name yet. Legacy buttons still need names; the destination proves identity.
     // A scoped enrolled observation keeps its App Id; other proven aliases cannot replace it.
@@ -3392,11 +3452,12 @@ var CLF_DOM = (() => {
         if (nativeInspection) {
           const ids = expectedAppId !== null ? [expectedAppId] : namedTargetId !== undefined ? [namedTargetId] : proven.map(app => app.appId);
           const exact = visible.filter(button => ids.includes(installedId(button)));
-          if (exact.length || expectedAppId !== null) return exact.length ? exact : null;
+          if (exact.length || (expectedAppId !== null && !manualRecreation)) return exact.length ? exact : null;
           if (installed.some(button => ids.includes(installedId(button)))) return [];
-          // A recreated connector has a new ID: only an unbound native inspection may
-          // try its configured-name row when none of the proven IDs is still installed.
-          const configured = installed.filter(button => (button.tagName !== 'A' || installedId(button)) &&
+          // A recreated connector has a new ID. In a manual recovery round,
+          // require a native link and the absence of the previous installed ID.
+          // Ordinary bound observations cannot borrow this path.
+          const configured = installed.filter(button => (manualRecreation ? !!installedId(button) : button.tagName !== 'A' || installedId(button)) &&
             [...button.querySelectorAll('*')].some(node => !node.children.length && text(node) === connectorName));
           const visibleConfigured = configured.filter(button => visible.includes(button));
           return !configured.length ? null : configured.length === visibleConfigured.length ? visibleConfigured : [];
@@ -4486,7 +4547,8 @@ var CLF_DOM = (() => {
   const PROJECT_RECLICKS = 2;
 
   /**
-   * Enter a Project through its source chat's native link. Cold /project loads can error.
+   * Enter a Project through its source chat's native link or exact sidebar new-chat control.
+   * Cold /project loads can error.
    * The failure callback reports only which existing fail-closed boundary ended the attempt; it
    * does not change navigation, retry, ownership or Send behavior.
    */
@@ -4501,10 +4563,32 @@ var CLF_DOM = (() => {
     // link itself moved outside both <header> and [role="banner"]. Do not bind navigation to
     // either wrapper. Instead reject quoted/transcript links and hidden kept pages, then require
     // one visible provider link to this exact Project. Ambiguity still fails closed.
-    const projectLinks = () => [...document.querySelectorAll('a[href]')].filter(link =>
-      !link.closest(`${OWN_SURFACES}, ${TURN}`) && composerCssVisible(link) &&
-      new URL(link.href, location.href).origin === location.origin &&
-      projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
+    const projectLinks = () => {
+      const links = [...document.querySelectorAll('a[href]')].filter(link =>
+        !link.closest(`${OWN_SURFACES}, ${TURN}`) && composerCssVisible(link) &&
+        new URL(link.href, location.href).origin === location.origin &&
+        projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
+      if (links.length) return links;
+      // December 2026: the native sidebar may expose only a Project row and its
+      // new-chat button, not a home anchor. Never click the expand/menu control.
+      const rows = [...document.querySelectorAll(`[data-sidebar-project-mode="chatgpt"][data-app-action-sidebar-project-row][data-app-action-sidebar-project-id="${entry.id}"]`)]
+        .filter(row => !row.closest(`${OWN_SURFACES}, ${TURN}, [hidden], [aria-hidden="true"], [inert]`) && composerCssVisible(row));
+      if (rows.length !== 1) return [];
+      // The provider localizes this control's label. Its observed 16x16 compose
+      // glyph has two distinctive paths (open square and pencil). Require both,
+      // not just a non-menu button. A changed glyph or ambiguity fails closed.
+      return [...rows[0].querySelectorAll('button[type="button"][aria-label]:not([aria-haspopup])')].filter(button => {
+        if (button.disabled || !button.getAttribute('aria-label')?.trim() ||
+            button.closest('[hidden], [aria-hidden="true"], [inert], [aria-disabled="true"]') || !composerCssVisible(button) ||
+            button.closest('[data-app-action-sidebar-project-id]') !== rows[0]) return false;
+        const icons = button.querySelectorAll('svg');
+        if (icons.length !== 1 || icons[0].querySelector('use')) return false;
+        const paths = icons[0].querySelectorAll('path');
+        return paths.length === 2 &&
+          paths[0].getAttribute('d')?.startsWith('M6.33325 1.88379C6.58178 1.88379 6.78345 2.08546') &&
+          paths[1].getAttribute('d')?.startsWith('M10.8948 2.375C11.6494 1.63227 12.8628 1.63698');
+      });
+    };
     return new Promise(resolve => {
       let clicked = false, done = false, lastObservation = 'source-not-ready', residueClears = 0, sourceResidueClears = 0;
       // Where the source chat was when the link was clicked, and how many times its own route
@@ -4527,15 +4611,15 @@ var CLF_DOM = (() => {
         // an empty, writable editor is; the caller still refuses to send while a chat id remains.
         // Turns of the earlier pages ChatGPT keeps mounted, undisplayed, are not on this page.
         if (clicked && projectHomeId() === entry.id) {
-          if (!composer()?.isConnected || !composerSubmitReady()) {
+          if (turns().some(turn => !onKeptPage(turn.node))) {
+            lastObservation = 'source-turns-remain';
+            return;
+          }
+          if (!composer()?.isConnected || !composerSubmitReady() || hasComposerAttachments()) {
             // An earlier brief of the app's own that ChatGPT kept in this Project home (#2068).
             // ChatGPT can restore the draft after it was emptied, so this may happen again, a few times only.
             if (residueClears < 3 && clearResumeResidue()) { residueClears++; return check(); }
             lastObservation = `composer-not-ready:draft=${draftEvidence()}:clears=${residueClears}:chips=${mentionChipCount()}${draftSize()}`;
-            return;
-          }
-          if (turns().some(turn => !onKeptPage(turn.node))) {
-            lastObservation = 'source-turns-remain';
             return;
           }
           return finish(true);
@@ -4754,6 +4838,7 @@ var CLF_DOM = (() => {
     turnIdOf,
     messageIdOf,
     composerAuthoredText,
+    editorMutation: () => ({ revision: editorMutationRevision, active: editorMutationDepth > 0 }),
     /** The composer's prompt text, without nodes ChatGPT injects for presentation (#1792). */
     composerText: (box = composer()) => editorText(box),
     composerLines: (box = composer()) => editorLines(box),
@@ -4765,6 +4850,7 @@ var CLF_DOM = (() => {
     userMessageReaction,
     presentUserPrompts,
     composerVisible,
+    hasMountedComposer: () => safe(() => composerCandidates().length > 0, false),
     conversationLoadFailure,
     prepareChatModelSurface,
     modelPickerReadable,
@@ -4871,6 +4957,7 @@ var CLF_DOM = (() => {
     dismissAnnouncements,
     accessNoticeSince,
     composer,
+    mentionInManualDraft,
     composerSubmitReady,
     clearRevivalResidue,
     clearResumeResidue,

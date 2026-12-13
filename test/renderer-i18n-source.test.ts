@@ -86,6 +86,19 @@ it('keeps the sub-agent list labels translated in the Russian catalog', () => {
   }
 });
 
+it('uses unquoted Russian mode names and the approved follow-output hint', () => {
+  const catalog = JSON.parse(readFileSync('src/renderer/locales/ru.json', 'utf8')) as Record<string, string>;
+  const values = Object.values(catalog);
+  for (const value of values) {
+    expect(value).not.toMatch(/«(?:Цель|Цели|Целью|Цикл|Цикла|Циклом)»/u);
+    expect(value).not.toMatch(/\b(?:Goal|Loop)\b/u);
+  }
+  expect(catalog['Goal']).toBe('Цель');
+  expect(catalog['Loop']).toBe('Цикл');
+  expect(catalog['Stay at the end of the chat while answers grow, here and on ChatGPT. Scrolling up pauses it.'])
+    .toBe('Оставаться в конце чата, пока ответ не завершен. Автопрокрутка работает здесь и в ChatGPT; прокрутка вверх приостанавливает её.');
+});
+
 it('translates every recommended skill description in every catalog', () => {
   for (const locale of LOCALES) {
     const catalog = JSON.parse(readFileSync(`src/renderer/locales/${locale}.json`, 'utf8')) as Record<string, string>;

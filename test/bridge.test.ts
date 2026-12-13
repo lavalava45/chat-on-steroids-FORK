@@ -94,12 +94,14 @@ const {
   restoreCommands,
   resumeJobFor,
   setBrowserOpener,
+  setBrowserPairingApprover,
   shutdownBridge,
   STALE_SWARM_MS,
   CHAT_SILENCE_MS,
   GOAL_QUIET_MS,
   PRO_SILENCE_MS,
   ACCESS_LIMIT_HOLD_MS,
+  UNKNOWN_CALL_HOLD_MS,
   DELIBERATE_SILENCE_MS,
   PRO_ACTIVITY_MS,
   COMMAND_DEADLINE_MS,
@@ -211,6 +213,7 @@ const { makeTempDir, removeTempDir, SAMPLE_BRIEF, faultGate } = await import('./
 const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
 const { getLog } = await import('../src/main/logger.js');
 const { setShippedExtensionBuildForTest } = await import('../src/main/extension-path.js');
+const { emptyEvidence, trackInFlight } = await import('../src/main/mcp/call-context.js');
 const { gitExecutable } = await import('../src/main/project-git.js');
 const { allocWorkerWorkspace, resetWorkerWorktreeRegistryForTests, restoreManagedWorktrees } = await import('../src/main/worktrees/index.js');
 
@@ -298,7 +301,7 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; instance?: string; engine?: string; userAgent?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; instance?: string; engine?: string; userAgent?: string; deadlineMs?: number } = {}
 ): Promise<Reply> {
   const url = new URL(path, base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
@@ -325,10 +328,15 @@ function request(
   if (auth) headers['authorization'] = `Bearer ${auth}`;
 
   return new Promise((resolve, reject) => {
+    let stage = 'response headers';
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     const req = http.request(
       { hostname: url.hostname, port: url.port, path: url.pathname + url.search, method, headers },
       (res) => {
+        stage = 'response body';
         const chunks: Buffer[] = [];
+        res.on('error', fail);
+        res.on('aborted', () => fail(new Error('response aborted')));
         res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
@@ -338,11 +346,21 @@ function request(
           } catch {
             // Leave it as text; a non-JSON body is itself a finding.
           }
+          clearTimeout(deadline);
           resolve({ status: res.statusCode ?? 0, headers: res.headers, body });
         });
       }
     );
-    req.on('error', reject);
+    function fail(error: Error): void {
+      clearTimeout(deadline);
+      reject(new Error(`${method} ${path} (${stage}): ${error.message}`, { cause: error }));
+    }
+    req.on('error', fail);
+    if (options.deadlineMs !== undefined) deadline = setTimeout(() => {
+      const error = new Error(`deadline exceeded after ${options.deadlineMs} ms`);
+      fail(error);
+      req.destroy();
+    }, options.deadlineMs);
     if (payload !== null) req.write(payload);
     req.end();
   });
@@ -441,6 +459,9 @@ beforeEach(async () => {
   // just emptied — the previous test's cleanup showing up as the next test's first command.
   resetSwarm();
   resetBridgeForTests();
+  // Most integration tests exercise the browser after the trusted app UI has
+  // approved its pairing. Denial and consent races are tested explicitly below.
+  setBrowserPairingApprover(async () => true);
   cosSignInTransfer.cancel();
   opened.length = 0;
   anonymousRedeemIndex = 0;
@@ -888,18 +909,19 @@ describe('who is allowed to talk to it', () => {
     });
     const lines = () => info.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith('browser: deferred /closed:') ||
       line.startsWith('browser: discarded stale /closed:'));
-    await report('deferred', 'chrome_tab_open', 10_000);
-    await report('deferred', 'chrome_tab_open', 10_000);
-    await report('deferred', 'chrome_inventory_unavailable', 10_001);
-    await report('discarded', 'conversation_binding_open', 10_002);
-    await report('deferred', 'user chat title; forged status', 10_003);
-    await report('constructor', 'chrome_tab_open', 10_004);
-    expect(lines()).toEqual([
-      'browser: deferred /closed: Chrome still has the conversation tab',
-      'browser: deferred /closed: Chrome tab inventory was unavailable',
-      'browser: discarded stale /closed: the conversation was rebound'
-    ]);
-    info.mockRestore();
+    try {
+      await report('deferred', 'chrome_tab_open', 10_000);
+      await report('deferred', 'chrome_tab_open', 10_000);
+      await report('deferred', 'chrome_inventory_unavailable', 10_001);
+      await report('discarded', 'conversation_binding_open', 10_002);
+      await report('deferred', 'user chat title; forged status', 10_003);
+      await report('constructor', 'chrome_tab_open', 10_004);
+      expect(lines()).toEqual([
+        'browser: deferred /closed: Chrome still has the conversation tab',
+        'browser: deferred /closed: Chrome tab inventory was unavailable',
+        'browser: discarded stale /closed: the conversation was rebound'
+      ]);
+    } finally { info.mockRestore(); }
   });
 
   // 2026-10-30: an extension that kept Chrome's language for weeks said nothing anywhere.
@@ -1428,22 +1450,53 @@ describe('who is allowed to talk to it', () => {
 
   it('serves a Firefox add-on, whose extension origin is moz-extension://, and nothing that only looks like one', async () => {
     const firefox = 'moz-extension://0d6c1b4e-3a5f-4c2b-9e7d-1f2a3b4c5d6e';
-    const hello = await request('GET', '/hello', { origin: firefox, auth: null });
+    const deadlineMs = 5_000;
+    const hello = await request('GET', '/hello', { origin: firefox, auth: null, deadlineMs });
     expect(hello.status).toBe(200);
     expect(hello.headers['access-control-allow-origin']).toBe(firefox);
-    const preflight = await request('OPTIONS', '/events', { origin: firefox, auth: null });
+    const preflight = await request('OPTIONS', '/events', { origin: firefox, auth: null, deadlineMs });
     expect(preflight.status).toBe(204);
     expect(preflight.headers['access-control-allow-origin']).toBe(firefox);
     for (const origin of ['https://moz-extension.example', 'moz-extensionx://abc', 'http://moz-extension://abc']) {
-      expect((await request('GET', '/hello', { origin, auth: null })).status, origin).toBe(403);
+      expect((await request('GET', '/hello', { origin, auth: null, deadlineMs })).status, origin).toBe(403);
     }
     // The wake channel is the app's only way to wake the add-on; Firefox opens it with that origin too.
-    await pair();
-    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake?host=browser', { origin: firefox });
+    const paired = await request('POST', '/pair', { auth: null, deadlineMs });
+    expect(paired.status).toBe(200);
+    token = paired.body.token as string;
+    expect(typeof token).toBe('string');
+    expect(token.length).toBeGreaterThan(0);
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake?host=browser', { origin: firefox, handshakeTimeout: deadlineMs });
+    // Observe terminal events from construction, including a close during authentication.
+    const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+    let stage = 'opening';
+    const failed = new Promise<never>((_, reject) => {
+      socket.on('error', error => reject(new Error(`Firefox wake ${stage}: ${error.message}`, { cause: error })));
+      socket.once('close', (code, reason) => {
+        if (stage !== 'closing') reject(new Error(`Firefox wake ${stage}: closed (${code}) ${reason.toString()}`));
+      });
+    });
+    const bounded = async <T>(label: string, work: Promise<T>, observeFailure = true): Promise<T> => {
+      stage = label;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([work, ...(observeFailure ? [failed] : []), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Firefox wake ${label}: deadline exceeded`)), deadlineMs);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
     try {
-      await once(socket, 'open');
-      const authenticated = once(socket, 'message'); socket.send(token!); await authenticated;
-    } finally { const closed = once(socket, 'close'); socket.close(); await closed; }
+      await bounded('opening', once(socket, 'open'));
+      const authenticated = once(socket, 'message');
+      socket.send(token);
+      expect(String((await bounded('authentication', authenticated))[0])).toBe('wake');
+    } finally {
+      stage = 'closing';
+      if (socket.readyState !== WebSocket.CLOSED) {
+        socket.terminate();
+        await bounded('cleanup', closed, false);
+      }
+    }
   });
 
   it('serves a request that carries no Origin at all', async () => {
@@ -1469,7 +1522,7 @@ describe('who is allowed to talk to it', () => {
 // -------------------------------------------------------------- provisioning
 
 describe('provisioning', () => {
-  it('issues a token to the extension with nothing for the user to type', async () => {
+  it('issues a token only after trusted app-side consent', async () => {
     const reply = await request('POST', '/pair', { auth: null });
     expect(reply.status).toBe(200);
     expect(reply.body.token).toMatch(/^[A-Za-z0-9_-]{32,}$/);
@@ -1504,7 +1557,7 @@ describe('provisioning', () => {
   });
 
   it('never issues a token to a web page', async () => {
-    for (const origin of ['https://chatgpt.com', 'https://evil.example.com', 'null']) {
+    for (const origin of ['https://chatgpt.com', 'https://evil.example.com', 'null', 'chrome-extension://wrong-id']) {
       const silent = await request('POST', '/pair', { origin, auth: null });
       expect(silent.status, origin).toBe(403);
       expect(silent.body.error).toBe('forbidden_origin');
@@ -1513,16 +1566,17 @@ describe('provisioning', () => {
     expect((await request('GET', '/hello', { auth: null })).body.paired).toBe(false);
   });
 
-  it('replaces the token on a second request, so a re-provision supersedes the old one', async () => {
+  it('preserves the first approved credential for another approved browser profile', async () => {
     const first = await pair();
     const second = await pair();
-    expect(second).not.toBe(first);
-    expect((await request('GET', '/status', { auth: first })).status).toBe(401);
+    expect(second).toBe(first);
+    expect((await request('GET', '/status', { auth: first })).status).toBe(200);
     expect((await request('GET', '/status', { auth: second })).status).toBe(200);
   });
 
-  it('lets concurrent automatic browser profiles share one valid credential without revoking one another', async () => {
-    const replies = await Promise.all(Array.from({ length: 6 }, () => request('POST', '/pair', { auth: null, body: { reuse: true } })));
+  it('lets separately approved browser profiles share one valid credential without revoking one another', async () => {
+    const replies = [];
+    for (let i = 0; i < 6; i++) replies.push(await request('POST', '/pair', { auth: null, body: { reuse: true } }));
     expect(replies.every(reply => reply.status === 200)).toBe(true);
     const credentials = replies.map(reply => reply.body.token as string);
     expect(new Set(credentials).size).toBe(1);
@@ -1537,6 +1591,50 @@ describe('provisioning', () => {
     expect(reconnect.status).toBe(200);
     expect(reconnect.body.token).not.toBe(credentials[0]);
     expect((await request('GET', '/status', { auth: credentials[0] })).status).toBe(401);
+  });
+
+  it('does not mint or disclose an existing token to a caller without app-side approval', async () => {
+    const approvals = vi.fn(async (_origin: string | null, _reconnect: boolean) => false);
+    setBrowserPairingApprover(approvals);
+    for (const body of [{ reuse: true }, { reconnect: true }, {}]) {
+      const denied = await request('POST', '/pair', { auth: null, body });
+      expect(denied.status).toBe(403);
+      expect(denied.body.token).toBeUndefined();
+    }
+    expect(approvals).toHaveBeenCalledTimes(3);
+    expect((await request('GET', '/hello', { auth: null })).body.paired).toBe(false);
+    setBrowserPairingApprover(async () => true);
+    const credential = await pair();
+    setBrowserPairingApprover(null);
+    const leak = await request('POST', '/pair', { auth: null, body: { reuse: true } });
+    expect(leak.status).toBe(403);
+    expect(leak.body.token).toBeUndefined();
+    expect((await request('GET', '/status', { auth: credential })).status).toBe(200);
+    await unpair();
+    const bypass = await request('POST', '/pair', { auth: null, body: { reconnect: true } });
+    expect(bypass.status).toBe(403);
+    expect(bypass.body.token).toBeUndefined();
+    expect((await request('GET', '/hello', { auth: null })).body.disconnected).toBe(true);
+  });
+
+  it('does not give a concurrent caller the consent granted to another request', async () => {
+    let release!: (allowed: boolean) => void;
+    const waiting = new Promise<boolean>(resolve => { release = resolve; });
+    const approve = vi.fn(async () => waiting);
+    setBrowserPairingApprover(approve);
+    const first = request('POST', '/pair', { auth: null, body: { reuse: true } });
+    await vi.waitFor(() => expect(approve).toHaveBeenCalledTimes(1));
+    const competing = await request('POST', '/pair', { auth: null, body: { reuse: true } });
+    expect(competing.status).toBe(403);
+    expect(competing.body.token).toBeUndefined();
+    const foreign = await request('POST', '/pair', {
+      auth: null, origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', body: { reconnect: true }
+    });
+    expect(foreign.status).toBe(403);
+    release(true);
+    const accepted = await first;
+    expect(accepted.status).toBe(200);
+    expect((await request('GET', '/status', { auth: accepted.body.token })).status).toBe(200);
   });
 
   it('does not report successful pairing when Disconnect supersedes a delayed credential write', async () => {
@@ -1577,7 +1675,7 @@ describe('provisioning', () => {
     // disconnect marker from the encrypted file, the relevant half of an app restart.
     resetSecretsCacheForTests();
 
-    // First-install provisioning is silent, but this browser was deliberately revoked by
+    // First-install provisioning requires consent, and this browser was deliberately revoked by
     // the app. A background poll must not be able to turn that revocation into a new token.
     const silent = await request('POST', '/pair', { auth: null });
     expect(silent.status).toBe(409);
@@ -1587,8 +1685,7 @@ describe('provisioning', () => {
       disconnected: true
     });
 
-    // The extension popup's Connect action is the explicit counterpart. Only that intent
-    // clears the durable app-side latch and mints a usable token again.
+    // The extension popup's Connect intent still requires independent app-side approval.
     const reconnect = await request('POST', '/pair', { auth: null, body: { reconnect: true } });
     expect(reconnect.status).toBe(200);
     token = reconnect.body.token as string;
@@ -2202,6 +2299,128 @@ describe('observations', () => {
     const reply = await request('POST', '/events', { raw: 'x'.repeat(3 * 1024 * 1024) });
     expect(reply.status).toBe(413);
     expect(reply.body.error).toBe('body_too_large');
+  });
+
+  it('accepts a large Plugins refresh through the authenticated HTTP route without widening other routes or authority', async () => {
+    const refresh = await import('../src/main/plugin-refresh.js');
+    const prior = await readDurable('plugin-refresh');
+    refresh.resetPluginRefreshForTests();
+    refresh.setPluginRefreshTunnelGraceForTests(0);
+    try {
+      await writeDurableNow('plugin-refresh', []);
+      await pair();
+      const connectorName = 'Chat On Steroids Plugins';
+      const appId = 'asdk_app_large_fixture';
+      const tools = [{ name: 'fixture_read', description: 'x'.repeat(3 * 1024 * 1024 - 4096), inputSchema: { type: 'object' as const } }];
+      const stale = [{ ...tools[0]!, description: 'y' + tools[0]!.description.slice(1) }];
+      refresh.publishPluginSurface('plugins', connectorName, APP_VERSION, '', tools);
+      const pending = await request('POST', '/plugin-refresh', { body: { action: 'pending' } });
+      expect(pending.status).toBe(200);
+      const round = pending.body.requests.find((row: any) => row.surface === 'plugins');
+      expect(round?.tools).toEqual(tools);
+      const claim = { action: 'claim', id: round.id, appId, connectorName, tools: stale };
+      expect((await request('POST', '/plugin-refresh', { body: claim, auth: null })).status).toBe(401);
+      expect((await request('POST', '/events', { body: claim })).status).toBe(413);
+      expect((await request('POST', '/plugin-refresh', { body: claim })).status).toBe(200);
+      expect((await request('POST', '/plugin-refresh', { body: claim })).status).toBe(409);
+      expect((await request('POST', '/plugin-refresh', { body: { action: 'complete', id: round.id, appId: 'asdk_app_wrong', tools } })).status).toBe(409);
+      expect((await request('POST', '/plugin-refresh', { body: { action: 'complete', id: round.id, appId, tools: stale } })).status).toBe(409);
+      expect((await request('POST', '/plugin-refresh', { body: { action: 'complete', id: round.id, appId, tools } })).status).toBe(200);
+      expect((await request('POST', '/plugin-refresh', { raw: 'x'.repeat(refresh.PLUGIN_REFRESH_MAX_BODY_BYTES + 1) })).status).toBe(413);
+    } finally {
+      refresh.resetPluginRefreshForTests();
+      refresh.setPluginRefreshTunnelGraceForTests(refresh.PLUGIN_REFRESH_TUNNEL_GRACE_MS);
+      await writeDurableNow('plugin-refresh', prior ?? []);
+    }
+  });
+
+  it('retries a parked Plugins inspection only for the matching shipped extension build over paired HTTP', async () => {
+    const refresh = await import('../src/main/plugin-refresh.js');
+    const prior = await readDurable('plugin-refresh');
+    const oldBuild = '111111111111', newBuild = '222222222222';
+    refresh.resetPluginRefreshForTests();
+    refresh.setPluginRefreshTunnelGraceForTests(0);
+    try {
+      await writeDurableNow('plugin-refresh', []);
+      await pair();
+      setShippedExtensionBuildForTest(oldBuild);
+      const connectorName = 'Chat On Steroids Plugins', appId = 'asdk_app_retry_fixture';
+      const tools = [{ name: 'fixture_read', description: 'Current', inputSchema: { type: 'object' as const } }];
+      const stale = [{ ...tools[0]!, description: 'Old' }];
+      refresh.publishPluginSurface('plugins', connectorName, APP_VERSION, '', tools);
+      const pending = (extensionBuild?: string, auth?: string | null) =>
+        request('POST', '/plugin-refresh', { body: { action: 'pending' }, extensionBuild, auth });
+      const first = (await pending(oldBuild)).body.requests[0];
+      expect(first).toBeDefined();
+      const fail = (id: string, extensionBuild: string) =>
+        request('POST', '/plugin-refresh', { body: { action: 'fail', id, error: 'Inspection failed' }, extensionBuild });
+      for (let i = 0; i < refresh.PLUGIN_REFRESH_FAILURE_LIMIT; i++) expect((await fail(first.id, oldBuild)).status).toBe(200);
+      expect((await pending(oldBuild)).body.requests).toEqual([]);
+      expect((await pending(newBuild)).body.requests).toEqual([]);
+      setShippedExtensionBuildForTest(newBuild);
+      expect((await pending(newBuild, null)).status).toBe(401);
+      expect((await pending(oldBuild)).body.requests).toEqual([]);
+      expect((await pending()).body.requests).toEqual([]);
+      const next = (await pending(newBuild)).body.requests[0];
+      expect(next).toMatchObject({ schemaId: first.schemaId });
+      expect(next.id).not.toBe(first.id);
+      const claim = { action: 'claim', id: first.id, appId, connectorName, tools: stale };
+      expect((await request('POST', '/plugin-refresh', { body: claim, extensionBuild: newBuild })).status).toBe(409);
+      expect((await fail(first.id, oldBuild)).status).toBe(409);
+      // Even a late old companion inspecting the new round cannot restore its retry budget.
+      for (let i = 0; i < refresh.PLUGIN_REFRESH_FAILURE_LIMIT; i++) expect((await fail(next.id, oldBuild)).status).toBe(200);
+      expect((await pending(newBuild)).body.requests).toEqual([]);
+      expect((await readDurable('plugin-refresh') as any[])[0]).toMatchObject({ parked: true, parkedByBuild: newBuild });
+      expect(await refresh.rearmPluginRefresh('plugins')).toBe(true);
+      const retry = (await pending(newBuild)).body.requests[0];
+      expect((await request('POST', '/plugin-refresh', { body: { ...claim, id: retry.id }, extensionBuild: newBuild })).status).toBe(200);
+      expect((await request('POST', '/plugin-refresh', { body: { action: 'complete', id: retry.id, appId, tools }, extensionBuild: newBuild })).status).toBe(200);
+      expect((await pending(newBuild)).body.requests).toEqual([]);
+    } finally {
+      setShippedExtensionBuildForTest();
+      refresh.resetPluginRefreshForTests();
+      refresh.setPluginRefreshTunnelGraceForTests(refresh.PLUGIN_REFRESH_TUNNEL_GRACE_MS);
+      await writeDurableNow('plugin-refresh', prior ?? []);
+    }
+  });
+
+  it('confirms a consumed Plugins refresh only by an exact observed declaration over paired HTTP', async () => {
+    const refresh = await import('../src/main/plugin-refresh.js');
+    const { getLog } = await import('../src/main/logger.js');
+    const prior = await readDurable('plugin-refresh');
+    refresh.resetPluginRefreshForTests();
+    refresh.setPluginRefreshTunnelGraceForTests(0);
+    try {
+      await writeDurableNow('plugin-refresh', []);
+      await pair();
+      const connectorName = 'Chat On Steroids Plugins', appId = 'asdk_app_confirmation_http';
+      const tools = [{ name: 'fixture_brush', description: 'Current', inputSchema: { type: 'object', properties: {
+        footprint_only: { type: 'boolean' }, action: { enum: ['plan', 'record_footprint', 'plan_footprints'] }
+      } } }];
+      const stale = [{ ...tools[0]!, inputSchema: { type: 'object', properties: { action: { enum: ['plan'] } } } }];
+      refresh.publishPluginSurface('plugins', connectorName, APP_VERSION, '', tools);
+      const send = (body: object) => request('POST', '/plugin-refresh', { body });
+      const first = (await send({ action: 'pending' })).body.requests[0];
+      const claim = { action: 'claim', id: first.id, appId, connectorName, tools: stale };
+      expect((await send(claim)).status).toBe(200);
+      expect((await send({ ...claim, action: 'fail', error: 'Not confirmed' })).status).toBe(200);
+      expect(getLog().some(entry => entry.message.includes('phase=confirmation') &&
+        entry.message.includes('missing=0 extra=0 changed=1'))).toBe(true);
+      expect(await refresh.rearmPluginRefresh('plugins')).toBe(true);
+      const next = (await send({ action: 'pending' })).body.requests[0];
+      expect(next).toMatchObject({ appId, observeOnly: true, schemaId: first.schemaId });
+      expect((await send({ ...claim, id: next.id })).status).toBe(409);
+      expect((await send({ ...claim, action: 'current', id: next.id, appId: 'asdk_app_foreign', tools })).status).toBe(409);
+      expect((await send({ ...claim, action: 'complete', tools })).status).toBe(409);
+      expect((await send({ ...claim, action: 'current', id: next.id })).status).toBe(409);
+      expect((await send({ ...claim, action: 'current', id: next.id, tools })).status).toBe(200);
+      expect((await readDurable('plugin-refresh') as any[])[0]).toMatchObject({ attempted: true, completedSchemaId: first.schemaId, observe: false });
+      expect((await send({ action: 'pending' })).body.requests).toEqual([]);
+    } finally {
+      refresh.resetPluginRefreshForTests();
+      refresh.setPluginRefreshTunnelGraceForTests(refresh.PLUGIN_REFRESH_TUNNEL_GRACE_MS);
+      await writeDurableNow('plugin-refresh', prior ?? []);
+    }
   });
 
   // CodeRabbit on #2327: a route that reads its body without its own handler answered an over-sized one with 500.
@@ -4150,11 +4369,32 @@ describe('automatic compaction', () => {
       await request('POST', '/compact', { body: { conversationId, token: ticket.token, sourceDispatch: true } });
     } else {
       await request('POST', '/compact', { body: { conversationId, cancel: true } });
+      expect(continuationByToken(ticket.token)).toMatchObject({
+        state: 'aborted', abortEvidence: { source: 'user-page-cancel', phase: 'awaiting-summary' }
+      });
       if (scenario === 'replaced') await request('POST', '/compact', { body: { conversationId, ticket: true } });
     }
     expect((await request('POST', '/repairs/claim', { body: { token: repair.token } })).body.allowed).toBe(false);
     const after = await request('GET', '/status');
     expect(after.body.repairs?.some((row: { token: string }) => row.token === repair.token)).toBe(false);
+  });
+
+  it.each([
+    ['page', 'user-page-cancel'],
+    ['app', 'user-app-cancel']
+  ] as const)('logs the pre-abort phase when a queued resume is cancelled from the %s', async (origin, source) => {
+    await pair();
+    const from = randomUUID();
+    const { sessionId, token: continuation } = await compactedSession(from, 'preserve the current work');
+    expect(queueResume(sessionId, continuation)).not.toBeNull();
+    if (origin === 'page') {
+      await request('POST', '/compact', { body: { conversationId: from, cancel: true } });
+    } else {
+      expect(cancelResume(sessionId, source)).toBe(true);
+    }
+    expect(getLog().some(entry => entry.message.includes(
+      `bridge: cancelled the queued fresh chat for ${sessionId} (source=${source}, phase=awaiting-chat)`
+    ))).toBe(true);
   });
 
   it('logs once, in words, why the page held a handed repair, and hands nothing out for that report', async () => {
@@ -4411,7 +4651,7 @@ describe('automatic compaction', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(['failed', 'old-turn', 'new-question', 'completed', 'stopped', 'auto-off', 'pro'] as const)(
+  it.each(['failed', 'refused-previous-turn', 'refused-same-turn', 'old-turn', 'new-question', 'completed', 'stopped', 'auto-off', 'pro'] as const)(
     'compacts only the exact failed oversized source after a transport error (%s)', async scenario => {
       await pair();
       const conversationId = randomUUID();
@@ -4427,6 +4667,10 @@ describe('automatic compaction', () => {
         await settled();
         const sessionId = (await request('GET', `/activity?conversationId=${conversationId}`)).body.sessionId;
         expect(continuationForSession(sessionId)).toBeNull();
+        if (scenario === 'refused-previous-turn' || scenario === 'refused-same-turn') {
+          const { refuseAutomaticCompactionNow } = await import('../src/main/session/store.js');
+          await refuseAutomaticCompactionNow(sessionId, conversationId, scenario === 'refused-same-turn' ? 'lost-turn' : 'previous-turn');
+        }
         if (scenario === 'completed') await recordFinalForTest(conversationId, 'lost-turn');
         if (scenario === 'new-question') await request('POST', '/events', { body: { conversationId, events: [
           { kind: 'user_message', time: Date.now(), messageId: 'new-question', text: 'A different request' }
@@ -4436,7 +4680,7 @@ describe('automatic compaction', () => {
           { kind: 'chat_error', time: Date.now(), turnId: scenario === 'old-turn' ? 'earlier-turn' : 'lost-turn',
             recoverable: true, text: 'Connection interrupted. Waiting for the complete answer' }
         ] } });
-        if (scenario === 'failed') expect(continuationForSession(sessionId)).toMatchObject({ automatic: true });
+        if (scenario === 'failed' || scenario === 'refused-previous-turn') expect(continuationForSession(sessionId)).toMatchObject({ automatic: true });
         else expect(continuationForSession(sessionId)).toBeNull();
       });
     });
@@ -5256,11 +5500,13 @@ describe('automatic compaction', () => {
       expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', sourceSend: { state: 'not-attempted' } });
       expect(getLog().map(entry => entry.message)).toContainEqual(expect.stringContaining(`could not ask for the handoff yet: ${why}`));
       expect(await phase()).toEqual(['held']);
+      expect(resumeJobFor(sessionId)).toMatchObject({ token, transactionState: 'awaiting-summary', recovery: { phase: 'asking', reason: why, nextCheckAt: expect.any(Number) } });
 
       // The next pickup lets the page try again, so the app is asking once more.
       await vi.advanceTimersByTimeAsync(2 * 60_000);
       expect(await takeRepair()).toMatchObject({ reason: 'compaction' });
       expect(await phase()).toEqual(['asking']);
+      expect(resumeJobFor(sessionId)?.recovery?.reason).toBeUndefined();
 
       // Only the open, still unsent automatic ticket of this chat takes a reason.
       expect((await request('POST', '/compact', { body: { conversationId, token: 'not-a-ticket', sourceDeferred: true, sourceError: why } })).status).toBe(409);
@@ -5432,8 +5678,18 @@ describe('automatic compaction', () => {
         await request('GET', `/status?repaired=${handout!.token}&repairAction=reloaded`);
       }
 
-      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
-      expect(await takeRepair()).toBeNull();
+      // Automatic writing tickets now retry hourly (#2184). The quick budget
+      // is exhausted, but the ticket remains eligible for that slower recovery.
+      for (let sweep = 0; sweep < 6; sweep += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(await takeRepair()).toBeNull();
+      }
+      let hourly: Awaited<ReturnType<typeof takeRepair>> = null;
+      for (let sweep = 0; sweep < 14 && !hourly; sweep += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        hourly = await takeRepair();
+      }
+      expect(hourly).toMatchObject({ conversationId, reason: 'compaction' });
       expect(continuationByToken(token)).toMatchObject({ automatic: true, state: 'awaiting-summary' });
     } finally {
       vi.useRealTimers();
@@ -5666,6 +5922,82 @@ describe('releasing a handoff click ChatGPT never received', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps both acknowledged source dispatches in the shared WAL across restart', async () => {
+    await pair();
+    const sources = [randomUUID(), randomUUID()];
+    const tickets = await Promise.all(sources.map(async conversationId => {
+      await request('POST', '/events', { body: { conversationId, events: [{ kind: 'user_message', time: Date.now(), text: 'continue work', messageId: `m-${conversationId}` }] } });
+      const filed = await request('POST', '/compact', { body: { conversationId, ticket: true, automatic: true } });
+      return { conversationId, token: filed.body.token as string };
+    }));
+    await Promise.all(tickets.map(async ticket => {
+      expect((await request('POST', '/compact', { body: { ...ticket, sourceAttempt: true } })).body.allowed).toBe(true);
+    }));
+    await Promise.all(tickets.map(async ticket => {
+      expect((await request('POST', '/compact', { body: { ...ticket, sourceDispatch: true, before: `m-${ticket.conversationId}` } })).body.armed).toBe(true);
+    }));
+    const snapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+    expect(snapshot?.entries).toEqual(expect.arrayContaining(tickets.map(ticket => expect.objectContaining({ token: ticket.token, from: ticket.conversationId, askedAt: expect.any(Number), sourceSend: expect.objectContaining({ state: 'dispatched-unresolved' }) }))));
+    resetBridgeForTests();
+    await pair();
+    await restoreContinuations(snapshot!);
+    for (const ticket of tickets) {
+      expect(continuationByToken(ticket.token)?.sourceSend.state).toBe('dispatched-unresolved');
+      expect((await request('POST', '/compact', { body: { ...ticket, sourceDispatch: true } })).status).toBe(409);
+    }
+  });
+
+  it('does not release an armed Send when the recorder already has its exact handoff marker', async () => {
+    vi.useFakeTimers();
+    try {
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ad04';
+      const token = await armed(conversationId, 'm-before');
+      const dispatchedAt = continuationByToken(token)!.sourceSend.dispatchedAt!;
+      // The independent journal arrived, but the separate source-message checkpoint did not.
+      const recorded = await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: `[[CLF-HANDOFF:${token}]]\n\nwrite the brief`, messageId: 'accepted-handoff' }
+      ] } });
+      expect(recorded.status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'accepted-handoff' });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await undelivered(conversationId, token, 'm-before', dispatchedAt + 10_000)).status).toBe(409);
+      expect(continuationByToken(token)?.sourceSend.state).toBe('sent');
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'accepted-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'accepted-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses a replacement Send when the receipt arrives after release, and accepts the late checkpoint', async () => {
+    vi.useFakeTimers();
+    try {
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ad05';
+      const token = await armed(conversationId, 'm-before');
+      const dispatchedAt = continuationByToken(token)!.sourceSend.dispatchedAt!;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await undelivered(conversationId, token, 'm-before', dispatchedAt + 10_000)).status).toBe(200);
+      const premature = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'late-handoff' } });
+      expect(premature.status).toBe(409);
+      expect(premature.body.error).toBe('source_receipt_unconfirmed');
+      // A draft encountered on the replacement attempt cannot prove that the
+      // earlier armed click never landed. Keep its token for the late receipt.
+      const lost = await request('POST', '/compact', { body: { conversationId, token, sourceLost: true, sourceError: 'Existing draft' } });
+      expect(lost.status).toBe(409);
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', askedAt: dispatchedAt });
+      expect((await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: `[[CLF-HANDOFF:${token}]]\n\nwrite the brief`, messageId: 'late-handoff' }
+      ] } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-handoff' });
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceDispatch: true, before: 'm-before' } })).status).toBe(409);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'invented-receipt' } })).status).toBe(409);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'late-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 /**
@@ -5698,6 +6030,80 @@ describe('capturing a sent handoff from the recorder', () => {
     { kind: 'turn_end', time: Date.now(), turnId, outcome: 'completed' }
   ];
 
+  it.each([true, false])('captures the completed journal handoff without a second page checkpoint (initial page checkpoint=%s)', async bound => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, sessionId, anchor } = await sentHandoff(conversationId);
+    const compact = (body: Record<string, unknown>) => request('POST', '/compact', { body: { conversationId, token, ...body } });
+    if (bound) expect((await compact({ sourceMessageId: anchor })).body).toMatchObject({ bound: true });
+    const observations = generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF);
+    // The journal and lifecycle may land in different requests.
+    expect((await request('POST', '/events', { body: { conversationId, events: observations.slice(0, -1) } })).status).toBe(200);
+    expect(continuationByToken(token)?.state).toBe('awaiting-summary');
+    expect((await request('POST', '/events', { body: { conversationId, events: observations.slice(-1) } })).status).toBe(200);
+    const captured = continuationByToken(token);
+    expect(captured).toMatchObject({ state: 'awaiting-chat', sourceSend: { state: 'sent', messageId: anchor } });
+    expect(captured?.handoffId).toBeTruthy();
+    expect((await sessionStoreModule.readHandoff(sessionId, captured!.handoffId!))?.text).toContain(SAMPLE_BRIEF);
+    expect((await compact({ sourceMessageId: anchor })).body).toMatchObject({ bound: true, stored: true, handoffId: captured!.handoffId });
+    expect((await request('POST', '/events', { body: { conversationId, events: observations } })).status).toBe(200);
+    expect(continuationByToken(token)?.handoffId).toBe(captured!.handoffId);
+    expect(pendingCommands().filter(entry => entry.what === `resume:${sessionId}`)).toHaveLength(1);
+  });
+
+  it('keeps the native placement for a source checkpoint after a terminal journal arrives first', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, anchor } = await sentHandoff(conversationId);
+    expect((await request('POST', '/events', { body: { conversationId,
+      events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } })).status).toBe(200);
+    expect(opened).toEqual([]);
+    const receipt = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    expect(receipt.body).toMatchObject({ stored: true, placement: { homeConversationId: conversationId } });
+    expect(opened).toEqual([]);
+  });
+
+  it('does not hand the same journal placement to a later checkpoint after maintenance collected it', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const browser = 'a'.repeat(32);
+    const { token, anchor } = await sentHandoff(conversationId);
+    await request('POST', '/status', { browser, body: { openConversations: [conversationId] } });
+    expect((await request('POST', '/events', { browser, body: { conversationId,
+      events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } })).status).toBe(200);
+    const maintenance = await request('POST', '/status', { browser, body: { openConversations: [conversationId] } });
+    expect(maintenance.body.placement).toMatchObject({ homeConversationId: conversationId });
+    const receipt = await request('POST', '/compact', { browser, body: { conversationId, token, sourceMessageId: anchor } });
+    expect(receipt.body).toMatchObject({ stored: true, placement: null });
+    expect(opened).toEqual([]);
+  });
+
+  it('does not publish a journal brief when a newer question arrives during its preparation', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, sessionId } = await sentHandoff(conversationId);
+    const gate = faultGate();
+    const save = sessionStoreModule.saveHandoff;
+    const held = vi.spyOn(sessionStoreModule, 'saveHandoff').mockImplementationOnce(async handoff => {
+      await gate.hold();
+      await save(handoff);
+    });
+    const capture = request('POST', '/events', { body: { conversationId, events: generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF) } });
+    try {
+      await gate.entered;
+      expect((await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), messageId: 'new-question', text: 'Do a different task now.' }
+      ] } })).status).toBe(200);
+    } finally {
+      gate.release();
+      await capture;
+      held.mockRestore();
+    }
+    expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', handoffId: null });
+    expect((await getSession(sessionId))?.lastHandoffId).toBeFalsy();
+    expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
+  });
+
   it('does not give two successive handoff tokens the same generation', async () => {
     await pair();
     const conversationId = randomUUID();
@@ -5718,6 +6124,22 @@ describe('capturing a sent handoff from the recorder', () => {
     expect((await sessionStoreModule.readHandoffResponse(sessionId, conversationId, 'new-anchor', token)).status).not.toBe('complete');
     expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', handoffId: null });
     expect(continuationByToken(oldToken)?.state).toBe('aborted');
+    expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
+  });
+
+  it('does not recover a cancelled token or compact after a newer native question', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const { token, sessionId, anchor } = await sentHandoff(conversationId);
+    await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    await request('POST', '/events', { body: { conversationId, events: [
+      ...generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF),
+      { kind: 'user_message', time: Date.now(), messageId: 'new-question', text: 'Please do another task first.' }
+    ] } });
+    expect(continuationByToken(token)?.state).toBe('awaiting-summary');
+    await request('POST', '/compact', { body: { conversationId, cancel: true } });
+    await request('POST', '/events', { body: { conversationId, events: generation('late-generation', 'late-final', SAMPLE_BRIEF) } });
+    expect(continuationByToken(token)?.state).toBe('aborted');
     expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
   });
 
@@ -5782,17 +6204,14 @@ describe('capturing a sent handoff from the recorder', () => {
     expect(await sessionStoreModule.readOverflowText(sessionId, event.renderedHtml!.assetId!)).toContain('END_OF_BRIEF');
 
     const bound = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
-    expect(bound.status).toBe(200);
-    expect(bound.body.stored).toBe(true);
-    const handoffId = continuationByToken(token)?.handoffId;
-    expect(handoffId).toBeTruthy();
-    const saved = await sessionStoreModule.readHandoff(sessionId, handoffId!);
-    // The replacement ChatGPT prompt deliberately has a 96k character ceiling.
-    // Its handoff formatter removes the middle, but preserves the last actions.
-    expect(saved?.text).toContain('TASK: Synthetic large handoff');
-    expect(saved?.text).toContain('… the middle of this brief was longer');
-    expect(saved?.text.length).toBeLessThanOrEqual(96_000);
-    expect(saved?.text.endsWith('END_OF_BRIEF')).toBe(true);
+    // The recorder retains all text. A complete replacement message cannot fit;
+    // preserve the source instead of silently removing arbitrary obligations.
+    expect(bound.status).toBe(409);
+    expect(bound.body.error).toBe('brief_incomplete');
+    expect(continuationByToken(token)).toMatchObject({ state: 'aborted', handoffId: null });
+    expect((await getSession(sessionId))?.conversationId).toBe(conversationId);
+    expect((await getSession(sessionId))?.lastHandoffId).toBeFalsy();
+    expect(pendingCommands().some(entry => entry.what === `resume:${sessionId}`)).toBe(false);
   });
 
   // 2026-10-12: the source turn was stopped and its end arrived with the handoff request, so the
@@ -6716,6 +7135,53 @@ describe('delivering a bootstrap', () => {
     ).toHaveLength(1);
   });
 
+  it.each([false, true])('restores the current writing ticket independently of an expired replacement marker (stale: %s)', async stale => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = 'a3a3a3a3-2222-4333-8444-555555555555';
+      const chatB = 'b3b3b3b3-2222-4333-8444-555555555555';
+      const { sessionId, token: oldToken } = await compactedSession(chatA, 'previous brief');
+      const command = queueResume(sessionId, oldToken)!;
+      await redeem(command.id, 'tab-b3');
+      expect((await request('POST', '/compact', { body: { token: oldToken, commandId: command.id, client: 'tab-b3', destinationAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { token: oldToken, commandId: command.id, client: 'tab-b3', destinationDispatch: true } })).body.armed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: oldToken, destinationMessageId: 'm-old-resume' } })).body.committed).toBe(true);
+      vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
+      const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+      const token = filed.body.token as string;
+      expect(token).not.toBe(oldToken);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token, sourceAttempt: true } })).body.allowed).toBe(true);
+      const askedAt = Date.now();
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token, sourceDispatch: true } })).body.armed).toBe(true);
+      const snapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+      expect(snapshot?.entries.find(e => e.token === token)?.askedAt).toBe(askedAt);
+      for (let restart = 0; restart < 2; restart += 1) {
+        vi.setSystemTime(Date.now() + 60_000);
+        resetBridgeForTests();
+        await pair();
+        await restoreContinuations(snapshot!);
+        if (stale) {
+          const reply = await request('POST', '/compact', { body: { conversationId: 'c3c3c3c3-2222-4333-8444-555555555555', token: oldToken, destinationMessageId: 'm-old-resume' } });
+          expect(reply.status).toBe(409);
+          expect(reply.body.error).toBe('no_such_continuation');
+        }
+        expect(continuationForSession(sessionId)).toMatchObject({ token, from: chatB, askedAt, state: 'awaiting-summary' });
+        expect(resumeJobFor(sessionId)).toMatchObject({ token, transactionState: 'awaiting-summary', sourceSend: { state: 'dispatched-unresolved' } });
+        expect(resumeJobFor(sessionId)?.recovery).toBeUndefined();
+        expect((await getSession(sessionId))?.conversationId).toBe(chatB);
+      }
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect((await request('GET', '/status')).body.repairs).toContainEqual(expect.objectContaining({ conversationId: chatB, reason: 'compaction' }));
+      expect(resumeJobFor(sessionId)?.recovery).toMatchObject({ phase: 'writing', nextCheckAt: expect.any(Number) });
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token, sourceMessageId: 'm-current-handoff' } })).status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'm-current-handoff' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('arms the resumed chat the moment the session moves onto it', async () => {
     // 2026-09-02: chat B's first two calls each waited out the identity window as nobody's,
     // and the unattributed incident had no suspect to reload because B had never reported a
@@ -7089,6 +7555,17 @@ describe('delivering a bootstrap', () => {
     expect((await request('POST', '/chatgpt-projects', { body: { projects: [{ id: team, name: 'Team' }], workspace: 'team-account-0001' } })).body).toMatchObject({ ok: true, changed: true });
     expect((await chatgptProjectChoices()).map(choice => choice.id)).toEqual([team]);
     expect((await request('POST', '/chatgpt-projects', { auth: null, body: { projects: [] } })).status).toBe(401);
+  });
+
+  it('rejects retired mirror snapshots without changing the author catalog', async () => {
+    await pair();
+    const project = `g-p-${'f'.repeat(32)}`;
+    await request('POST', '/chatgpt-projects', { body: { projects: [{ id: project, name: 'Author catalog' }] } });
+    const before = await readDurable('chatgpt-projects');
+    expect((await request('POST', '/projects/snapshot', { body: {
+      complete: true, projects: [], conversationId: null, currentProjectId: null
+    } })).status).toBe(404);
+    expect(await readDurable('chatgpt-projects')).toEqual(before);
   });
 
   it('puts a chat recorded inside a linked ChatGPT Project into its project before it runs commands (#1744)', async () => {
@@ -9629,13 +10106,18 @@ describe('delivering a bootstrap', () => {
    */
   it('runs the full lifecycle cleanup when the command queue overflows', async () => {
     await pair();
+    const resumes = await Promise.all(Array.from({ length: 20 }, async () => {
+      const from = randomUUID();
+      const session = await createSession({ conversationId: from });
+      return { sessionId: session.id, token: await readyContinuation(session.id, 'overflow brief', from) };
+    }));
     spawn({ workers: [{ task: 'the worker that gets pushed out of the queue' }], caller: { conversationId: PRIME_CHAT } });
     expect(swarmState().agents.find((info) => info.id === 'worker-1')!.state).toBe('invited');
     expect(pendingWorkerSpawns().map((worker) => worker.id)).toEqual(['worker-1']);
 
     // MAX_COMMANDS is 20, and the worker's command is the oldest, so it is the one pushed
     // out by the twenty-first entry.
-    for (let n = 0; n < 20; n++) queueResume(`overflow-session-${n}`, `overflow-handoff-${n}`);
+    for (const { sessionId, token } of resumes) expect(queueResume(sessionId, token)).not.toBeNull();
 
     expect(pendingCommands().some((command) => command.what === `worker:${currentRunId()}:worker-1`)).toBe(false);
     expect(pendingCommands()).toHaveLength(20);
@@ -9677,6 +10159,11 @@ describe('delivering a bootstrap', () => {
 
   it('keeps a dropped worker transport durable until the failed broker state is durable', async () => {
     await pair();
+    const resumes = await Promise.all(Array.from({ length: 20 }, async () => {
+      const from = randomUUID();
+      const session = await createSession({ conversationId: from });
+      return { sessionId: session.id, token: await readyContinuation(session.id, 'overflow brief', from) };
+    }));
     spawn({ workers: [{ task: 'overflow crash-order worker' }], caller: { conversationId: PRIME_CHAT } });
     await waitForOpened(1);
     const workerCommand = pendingCommands().find((entry) => entry.what === `worker:${currentRunId()}:worker-1`)!;
@@ -9695,7 +10182,7 @@ describe('delivering a bootstrap', () => {
       // The 21st command drops the oldest worker bootstrap. Live delivery should stop at once,
       // but disk must retain that old transport until the failed worker/dormant owner snapshot
       // held above has crossed its independent durability boundary.
-      for (let n = 0; n < 20; n++) queueResume(`crash-order-session-${n}`, `crash-order-token-${n}`);
+      for (const { sessionId, token } of resumes) expect(queueResume(sessionId, token)).not.toBeNull();
       await gate.entered;
       expect(pendingCommands().some((entry) => entry.id === workerCommand.id)).toBe(false);
       expect(swarmState().running).toBe(false);
@@ -10065,19 +10552,25 @@ describe('targeted open', () => {
     });
     // Deliberately not paired and never polled: this is the "Chrome closed, no ChatGPT
     // tab, extension asleep" case, and the open has to happen anyway.
-    const command = queueResume('session-open', 'handoff-open')!;
+    const from = randomUUID();
+    const session = await createSession({ conversationId: from });
+    const token = await readyContinuation(session.id, 'open immediately', from);
+    const command = queueResume(session.id, token)!;
 
     await waitForOpened(1);
     expect(opened).toEqual([commandUrl(command.id)]);
     expect(commandUrl(command.id)).toContain(`clf=${command.id}`);
-    expect(resumeJobFor('session-open')).toBeNull();
+    expect(resumeJobFor(session.id)?.stage).toBe('opening');
   });
 
   it('ends a browser-open rejection immediately rather than blocking the command queue', async () => {
     setBrowserOpener(async () => {
       throw new Error('no browser');
     });
-    queueResume('session-nobrowser', 'handoff-nobrowser');
+    const from = randomUUID();
+    const session = await createSession({ conversationId: from });
+    const token = await readyContinuation(session.id, 'no browser', from);
+    expect(queueResume(session.id, token)).not.toBeNull();
     // The lease write and opener rejection are both asynchronous.
     await vi.waitFor(() => expect(pendingCommands()).toEqual([]));
 
@@ -10163,9 +10656,12 @@ describe('targeted open', () => {
     setBrowserOpener(async (url) => {
       opened.push(url);
     });
-    const first = queueResume('session-once', 'handoff-1')!;
-    const second = queueResume('session-once', 'handoff-1')!;
-    const third = queueResume('session-once', 'handoff-1')!;
+    const from = randomUUID();
+    const session = await createSession({ conversationId: from });
+    const token = await readyContinuation(session.id, 'open once', from);
+    const first = queueResume(session.id, token)!;
+    const second = queueResume(session.id, token)!;
+    const third = queueResume(session.id, token)!;
 
     expect(second.id).toBe(first.id);
     expect(third.id).toBe(first.id);
@@ -10575,6 +11071,24 @@ describe('targeted open', () => {
     expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
   });
 
+  it('shows the preserved Project draft as the opening blocker without abandoning the saved brief', async () => {
+    setBrowserOpener(async url => { opened.push(url); });
+    await pair();
+    const { sessionId, token } = await automaticCompactedSession('68888888-7777-8888-9999-abcdef012346', 'the saved brief');
+    const first = queueResume(sessionId, token)!;
+    await waitForOpened(1, 10_000);
+    await redeem(first.id, 'tab-1');
+    const reason = 'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.';
+    expect((await request('POST', '/commands/ack', { body: { id: first.id, client: 'tab-1', status: 'failed',
+      error: reason, detail: 'project-entry:transition-timeout:last=composer-not-ready:draft=other:clears=0:chips=0' } })).status).toBe(200);
+    expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', destinationSend: { state: 'not-attempted' } });
+    expect(resumeJobFor(sessionId)?.recovery).toMatchObject({ phase: 'opening', reason });
+    expect(pendingCommands().some(command => command.id === first.id)).toBe(false);
+    const second = queueResume(sessionId, token)!;
+    expect(resumeJobFor(sessionId)?.recovery?.reason).toBeUndefined();
+    expect((await redeem(second.id, 'tab-2')).text).toContain('the saved brief');
+});
+
   // After a failed Project entry the kept brief waits 15 minutes (then an hour) for the next opening pickup.
   // The page was told 'opening' for all of it, which read as a spinner that never ends.
   it('tells the page a kept automatic Compact & Resume is retrying, with its next try, until the next pickup', async () => {
@@ -10830,15 +11344,82 @@ describe('targeted open', () => {
     }
   });
 
+  it('commits the same automatic Project handoff after seven pre-Send opening failures without another summary or duplicate chat', async () => {
+    vi.useFakeTimers();
+    try {
+      setBrowserOpener(async url => { opened.push(url); });
+      await pair();
+      const source = '91919191-1111-4222-8333-444444444445';
+      const project = 'g-p-11111111222233334444555555555555';
+      const destination = '91919191-1111-4222-8333-444444444446';
+      const session = await createSession({ conversationId: source, title: 'Automatic Project entry' });
+      await sessionStoreModule.appendEvent(session.id, { time: Date.now(), source: 'app', kind: 'note', message: { text: 'Original history', chars: 16, truncated: false } });
+      const ticket = await openContinuationNow(session.id, source, true, project);
+      expect(await attachSummary(ticket.token, SAMPLE_BRIEF)).not.toBeNull();
+      const token = ticket.token, handoffId = continuationByToken(token)!.handoffId;
+      const resumes = () => pendingCommands().filter(entry => entry.what === `resume:${session.id}`);
+      expect(queueResume('different-session', token)).toBeNull();
+      expect(queueResume(session.id, 'unknown-token')).toBeNull();
+      const first = queueResume(session.id, token)!;
+      const attempts: string[] = [];
+      let text: string | undefined;
+      async function claim(id: string) {
+        const client = 'tab-' + id;
+        const r = await request('POST', '/commands/redeem', { body: { id, client, conversationId: source, projectEntry: true } });
+        expect(r.status).toBe(200);
+        expect(r.body.command.projectEntry).toEqual({ id: project, sourceConversationId: source });
+        if (text === undefined) text = r.body.command.text;
+        expect(r.body.command.text).toBe(text);
+        return client;
+      }
+      let id = first.id;
+      for (let n = 0; n < 7; n++) {
+        attempts.push(id);
+        const client = await claim(id);
+        const kind = n === 4 ? 'no-editor' : 'other';
+        const ack = await request('POST', '/commands/ack', { body: { id, client, status: 'failed', error: 'Nothing sent',
+          detail: `project-entry:transition-timeout:last=composer-not-ready:draft=${kind}:clears=0:chips=0` } });
+        expect(ack.status).toBe(200);
+        expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', handoffId, destinationSend: { state: 'not-attempted' } });
+        expect((await getSession(session.id))?.conversationId).toBe(source);
+        expect(resumes()).toHaveLength(0);
+        await sweepStaleSwarm(Date.now());
+        for (let step = 0; !resumes().length && step < 13; step++) {
+          await vi.advanceTimersByTimeAsync(5 * 60_000);
+          await sweepStaleSwarm(Date.now());
+        }
+        expect(resumes()).toHaveLength(1);
+        id = resumes()[0]!.id;
+      }
+      expect(new Set([...attempts, id]).size).toBe(8);
+      const client = await claim(id);
+      expect((await request('POST', '/compact', { body: { token, commandId: id, client, destinationAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { token, commandId: id, client, destinationDispatch: true } })).body.armed).toBe(true);
+      const marked = await request('POST', '/compact', { body: { conversationId: destination, token, destinationMessageId: 'accepted-resume' } });
+      expect(marked.status).toBe(200);
+      expect(continuationByToken(token)).toMatchObject({ state: 'committed', handoffId, to: destination });
+      const ack = await request('POST', '/commands/ack', { body: { id, client, status: 'sent', conversationId: destination } });
+      expect(ack.body.committed).toBe(true);
+      expect((await getSession(session.id))?.conversationId).toBe(destination);
+      const history = await readEvents(session.id);
+      expect(history.filter(event => event.kind === 'note' && event.message.text === 'Original history')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect(resumes()).toHaveLength(0);
+      expect(queueResume(session.id, token)).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('withdraws a cancelled resume so no tab opens for it afterwards', async () => {
     setBrowserOpener(async (url) => {
       opened.push(url);
     });
     await pair();
-    const command = queueResume('session-cancel', 'handoff-cancel')!;
+    const { sessionId, token } = await compactedSession('91919191-1111-4222-8333-444444444447', 'cancel this brief');
+    const command = queueResume(sessionId, token)!;
     await waitForOpened(1);
 
-    expect(cancelResume('session-cancel')).toBe(true);
+    expect(cancelResume(sessionId)).toBe(true);
     expect(pendingCommands()).toEqual([]);
 
     // The tab is already open on the marker, and this is what it finds when it redeems:
@@ -11552,6 +12133,38 @@ describe('a worker whose chat starts after the app gave up on it', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('fences the exact late start of a cancelled worker without rejoining its run', async () => {
+    const cancelledChat = randomUUID();
+    const { clearAgent, onRetiredWorkersPersistNow } = await import('../src/main/agents.js');
+    const { cancelWorkerCommands } = await import('../src/main/bridge.js');
+    onRetiredWorkersPersistNow(snapshot => writeDurableNow('retired-workers', snapshot));
+    try {
+      await pair();
+      spawn({ workers: [{ task: 'cancelled review' }], caller: { conversationId: PRIME_CHAT } });
+      const runId = currentRunId()!;
+      const bootstrap = await redeem();
+      const cleared = clearAgent('worker-1', runId);
+      expect(cleared.cleared).toBe('worker');
+      // The broker has retired the worker even before the IPC cancellation removes the command.
+      expect((await request('POST', '/commands/step', { body: {
+        id: bootstrap.id, client: 'tab-1', step: 'sending'
+      } })).body.ok).toBe(false);
+      expect(cancelWorkerCommands(cleared.reason, 'worker-1', runId)).toBe(1);
+      expect((await ack(bootstrap.id, cancelledChat, 'foreign-tab')).status).toBe(404);
+      expect(retiredWorkerForConversation(cancelledChat)).toBeNull();
+      const late = await ack(bootstrap.id, cancelledChat);
+      expect(late.status).toBe(200);
+      expect(late.body).toMatchObject({ final: true, committed: false, conversationId: cancelledChat });
+      expect(retiredWorkerForConversation(cancelledChat)).toMatchObject({ id: 'worker-1' });
+      expect(await readDurable<{ workers: Array<{ conversationId: string }> }>('retired-workers')).toMatchObject({
+        workers: expect.arrayContaining([expect.objectContaining({ conversationId: cancelledChat })])
+      });
+      expect(swarmState().agents.some(agent => agent.conversationId === cancelledChat)).toBe(false);
+      expect((await ack(bootstrap.id, cancelledChat)).body).toEqual(late.body);
+      expect((await ack(bootstrap.id, 'abababab-6666-4444-3333-222222222222')).status).toBe(409);
+    } finally { onRetiredWorkersPersistNow(null); }
+  });
+
   it('takes no late ACK from a page other than the one that claimed it', async () => {
     vi.useFakeTimers();
     try {
@@ -11597,6 +12210,23 @@ describe('unattributed activity recovery', () => {
     expect(unattributedRepairEta()).toBe(15);
     await events(PRIME, [endTurn('eta-active', 'stopped')]);
     expect(unattributedRepairEta()).toBeNull();
+  });
+
+  it('keeps both tool counts available when /activity has no live recorder attachment', async () => {
+    await pair();
+    let release!: () => void;
+    const running = trackInFlight({ startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
+      evidence: emptyEvidence(), caller: { conversationId: PRIME, requestId: null, transportKey: null } },
+    () => new Promise<void>(resolve => { release = resolve; }));
+    try {
+      await Promise.resolve();
+      const activity = await request('GET', `/activity?conversationId=${PRIME}`);
+      expect(activity.body.sessionId).toBeNull();
+      expect(activity.body).toMatchObject({ pendingTools: 1, pendingOwnTools: 1 });
+    } finally {
+      release();
+      await running;
+    }
   });
 
   let requests = 0;
@@ -12762,6 +13392,46 @@ describe('unattributed activity recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('does not reissue a page-held unattributed reload outside the incident budget', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      await events(PRIME, [openTurn('active-photoshop-tool')]);
+      await unattributed();
+      await vi.advanceTimersByTimeAsync(15_000);
+      const first = await maintenance();
+      expect(first).toMatchObject({ conversationId: PRIME, reason: 'unattributed', requiresClaim: true });
+      const session = await findSessionByConversation(PRIME, { requireUnique: true });
+      expect(session).not.toBeNull();
+      const notices = async () => foldProgress((await readEvents(session!.id, { kinds: ['progress'] }))
+        .filter((event): event is Extract<SessionEvent, { kind: 'progress' }> =>
+          event.kind === 'progress' && !!event.progressId?.startsWith('browser-repair:')))
+        .filter((event): event is Extract<SessionEvent, { kind: 'progress' }> => event.kind === 'progress');
+      expect((await notices()).at(-1)?.message.text).toBe('Trying to reload chat to recover missing connector attribution…');
+
+      // The extension has just verified that a local Photoshop tool is running:
+      // the browser has NOT claimed or reloaded the chat.
+      const held = await request('GET', `/status?repairHeld=${encodeURIComponent(first!.token)}&why=tool-running`);
+      expect(held.body.repairs).toEqual([]);
+      const rows = await notices();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.message.text).toBe('Trying to reload chat to recover missing connector attribution…');
+      expect(await maintenance()).toBeNull();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(await maintenance()).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await maintenance()).toBeNull();
+      await request('GET', `/status?repairHeld=${encodeURIComponent(first!.token)}&why=tool-running`);
+      expect(await notices()).toHaveLength(1);
+      expect(await maintenance()).toBeNull();
+      // No future browser action is permitted after the protected turn ends.
+      await events(PRIME, [endTurn('active-photoshop-tool', 'completed')]);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(await maintenance()).toBeNull();
+      expect((await request('POST', '/repairs/claim', { body: { token: first!.token } })).body.allowed).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   /**
    * A repair answers one broken turn, not a chat forever.
    *
@@ -12856,6 +13526,54 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(openedAt + 300_000 - Date.now());
       expect(chatOf(await maintenance())).toBe(PRIME);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('bounds browser recovery holds for unknown tools but not this chat\'s own tools (exact owner: %s)', async exactOwner => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let running: Promise<void> | null = null;
+    try {
+      await pair();
+      await events(PRIME, [openTurn(`browser-tool-hold-${exactOwner}`)]);
+      const context = {
+        startedAt: Date.now(),
+        transportKey: null,
+        agent: null,
+        caller: { transportKey: null, requestId: null, conversationId: exactOwner ? PRIME : null },
+        outcome: null,
+        evidence: emptyEvidence()
+      };
+      running = trackInFlight(context, () => new Promise<void>(resolve => { release = resolve; }));
+      await Promise.resolve();
+      await unattributed();
+      await vi.advanceTimersByTimeAsync(15_000);
+      const repair = await maintenance();
+      expect(repair).toMatchObject({ conversationId: PRIME, reason: 'unattributed', recoveryToolHold: true });
+      const activity = await request('GET', `/activity?conversationId=${PRIME}`);
+      expect(activity.body.pendingTools).toBe(1);
+      expect(activity.body.pendingOwnTools).toBe(exactOwner ? 1 : 0);
+      const denied = await request('POST', '/repairs/claim', { body: { token: repair!.token } });
+      expect(denied.body).toMatchObject({ allowed: false, recoveryToolHold: true });
+
+      await vi.advanceTimersByTimeAsync(UNKNOWN_CALL_HOLD_MS);
+      if (exactOwner) {
+        expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+          .toMatchObject({ allowed: false, recoveryToolHold: true });
+      } else {
+        expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+          .toMatchObject({ allowed: true, recoveryToolHold: false });
+      }
+      release();
+      await running;
+      if (exactOwner) {
+        expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+          .toMatchObject({ allowed: true, recoveryToolHold: false });
+      }
+    } finally {
+      release?.();
+      if (running) await running;
+      vi.useRealTimers();
+    }
   });
 
   it.each(['mcp', 'completed', 'stopped', 'new-turn', 'blocked', 'resolved'])('refuses a handed action after its candidate is cleared: %s', async kind => {
@@ -13401,7 +14119,7 @@ describe('unattributed activity recovery', () => {
 
   // 2026-10-12: the browser leaves a silent page that still shows ChatGPT's transport error as it
   // is (no reload) and confirms the repair as preserved; the automatic Continue must still follow.
-  it('files the automatic Continue when the silence repair kept the page instead of reloading it', async () => {
+  it.each([false, true])('files the automatic Continue when the silence repair kept the page instead of reloading it (held draft: %s)', async heldDraft => {
     const input = await import('../src/main/session/input.js');
     const { recoveryHeldByCalls, recoveryInputAllowed, sessionInputActivity } = await import('../src/main/bridge.js');
     input.configureInputDelivery({ recoveryAllowed: recoveryInputAllowed, callsHoldRecovery: recoveryHeldByCalls,
@@ -13409,6 +14127,8 @@ describe('unattributed activity recovery', () => {
     const previous = getConfig();
     await saveConfig({ ...previous, ui: { ...previous.ui, autoContinue: true } });
     vi.useFakeTimers();
+    const notices: Array<{ title: string; body: string; sessionId: string }> = [];
+    setStuckNotifier((title, body, sessionId) => { notices.push({ title, body, sessionId }); });
     try {
       await pair();
       const chat = randomUUID(), turnId = 'interrupted-turn';
@@ -13418,7 +14138,7 @@ describe('unattributed activity recovery', () => {
         openTurn(turnId)
       ]);
       await attributed(chat, false, Date.now());
-      await events(chat, [endTurn(turnId, 'failed')]);
+      if (!heldDraft) await events(chat, [endTurn(turnId, 'failed')]);
       let repair = null;
       for (let pass = 0; pass < 4 && !repair; pass++) {
         await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
@@ -13427,8 +14147,27 @@ describe('unattributed activity recovery', () => {
       }
       // Automatic recovery is on, so the browser is told a Continue follows and may keep the page.
       expect(repair).toMatchObject({ conversationId: chat, reason: 'silence', continueFollows: true });
-      await maintenance(repair!.token, 'preserved');
       const session = (await findSessionByConversation(chat))!;
+      if (heldDraft) {
+        const token = repair!.token;
+        // The first reload was explicitly vetoed before any browser action. The
+        // unfinished turn then loses its stream and ends stalled, as on 2026-12-01.
+        for (let pass = 0; pass < 3; pass++) {
+          expect((await request('GET', `/status?repairHeld=${token}&why=draft`)).body.repairs).toEqual([]);
+        }
+        const progress = foldProgress(await readEvents(session.id, { kinds: ['progress'] }));
+        expect(progress.filter(row => row.kind === 'progress' && row.progressId?.startsWith('browser-repair:'))).toEqual([
+          expect.objectContaining({ message: expect.objectContaining({ text: 'Reload deferred: text or attachments are in the ChatGPT message box; COS will retry when safe.' }) })
+        ]);
+        expect(notices).toContainEqual({ title: 'Recovery slowed', body: 'A draft in ChatGPT is preventing automatic recovery. Open the chat to review the draft.', sessionId: session.id });
+        expect(notices.filter(row => row.title === 'Recovery slowed')).toHaveLength(1);
+        await events(chat, [{ kind: 'chat_error', time: Date.now(), turnId, reason: 'stream_gone', recoverable: true, text: 'resume HTTP 404' }]);
+        await events(chat, [endTurn(turnId, 'stalled')]);
+        // Still the exact unclaimed recovery, eligible when the draft is cleared.
+        expect(await maintenance()).toMatchObject({ conversationId: chat, token, reason: 'silence' });
+        expect((await request('POST', '/repairs/claim', { body: { token } })).body.allowed).toBe(true);
+      }
+      await maintenance(repair!.token, 'preserved');
       let continues: Awaited<ReturnType<typeof input.listInputs>> = [];
       for (let pass = 0; pass < 6 && !continues.length; pass++) {
         await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
@@ -13437,6 +14176,7 @@ describe('unattributed activity recovery', () => {
       }
       expect(continues).toHaveLength(1);
     } finally {
+      setStuckNotifier(null);
       input.configureInputDelivery(null as never);
       await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers(); await saveConfig(previous);
     }
@@ -13496,6 +14236,87 @@ describe('unattributed activity recovery', () => {
       // This suite runs without the app's delivery hooks; leave none behind for the next test.
       input.configureInputDelivery(null as never);
       await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers(); await saveConfig(previous);
+    }
+  });
+
+  it('uses the same three-minute unknown-call clock when a silent repair is claimed', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let running: Promise<void> | null = null;
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'unknown-call-after-silence-measurement';
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Review the changes', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn(turnId)
+      ]);
+      await attributed(chat, false, Date.now());
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+      await sweepStaleSwarm(Date.now());
+      let repair = null;
+      for (let pass = 0; pass < 6 && !repair; pass++) {
+        await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
+        await sweepStaleSwarm(Date.now());
+        repair = await maintenance();
+      }
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'silence', recoveryToolHold: false });
+
+      // This call starts only after the silence sweep already measured the grant with no
+      // anonymous work. The pre-action claim must start the shared clock, not hold forever.
+      running = trackInFlight({ startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
+        evidence: emptyEvidence(), caller: { conversationId: null, requestId: 'late-unknown-call', transportKey: null } },
+      () => new Promise<void>(resolve => { release = resolve; }));
+      await Promise.resolve();
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: false, recoveryToolHold: true });
+      await vi.advanceTimersByTimeAsync(UNKNOWN_CALL_HOLD_MS);
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: true, recoveryToolHold: false });
+    } finally {
+      release?.();
+      if (running) await running;
+      vi.useRealTimers();
+    }
+  });
+
+  it('starts the shared unknown-call grace when a late anonymous tool first blocks a handed silence claim', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let running: Promise<void> | null = null;
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'unknown-call-after-silence-measurement';
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Review the changes', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn(turnId)
+      ]);
+      await attributed(chat, false, Date.now());
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+      await sweepStaleSwarm(Date.now());
+      let repair = null;
+      for (let pass = 0; pass < 6 && !repair; pass++) {
+        await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
+        await sweepStaleSwarm(Date.now());
+        repair = await maintenance();
+      }
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'silence', recoveryToolHold: false });
+
+      // A call that begins after a repair is offered must get the same bounded grace.
+      running = trackInFlight({ startedAt: Date.now(), transportKey: null, agent: null, outcome: null,
+        evidence: emptyEvidence(), caller: { conversationId: null, requestId: 'late-unknown-call', transportKey: null } },
+      () => new Promise<void>(resolve => { release = resolve; }));
+      await Promise.resolve();
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: false, recoveryToolHold: true });
+      await vi.advanceTimersByTimeAsync(UNKNOWN_CALL_HOLD_MS);
+      expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body)
+        .toMatchObject({ allowed: true, recoveryToolHold: false });
+    } finally {
+      release?.();
+      if (running) await running;
+      vi.useRealTimers();
     }
   });
 
@@ -21662,6 +22483,40 @@ describe('connector identity through the bridge', () => {
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000c1d2';
     await request('POST', '/events', { body: { conversationId, events: [{ kind: 'app_sightings', time: Date.now(), apps: [] }] } });
     expect(await findSessionByConversation(conversationId)).toBeNull();
+  });
+
+  it('logs opted-in Fiber scan and shell metadata diagnostics without creating a transcript', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000c1d4';
+    const logger = await import('../src/main/logger.js');
+    const info = vi.spyOn(logger, 'logInfo');
+    const scan = 'empty generating=0 startedGenerating=0 turns=0 ownedPageTurn=0 activeLocalTurnId=none activeTurnIndex=-1';
+    const shell = 'pageTurn=test-turn result=no-mapping live=absent mapping=absent selected=3 currentPath=-1 pathResult=not-checked requests=0';
+    const before = getConfig();
+    await saveConfig({ ...before, ui: { ...before.ui, traceStopTurns: true } });
+    try {
+      expect((await request('GET', '/settings')).body.stopTurnTrace).toBe('1');
+      expect((await request('GET', '/activity?conversationId=' + conversationId)).body.stopTurnTrace).toBe('1');
+      const reply = await request('POST', '/events', { body: { conversationId,
+        events: [{ kind: 'request_trace', fiberScan: scan, shellRequestTrace: shell },
+          { kind: 'request_trace', fiberScan: 'invalid', shellRequestTrace: 'invalid' }] } });
+      expect(reply.body).toMatchObject({ ok: true, stored: 0 });
+      expect(info.mock.calls.map(([line]) => line).filter(line => line.includes('fiber-scan/')))
+        .toEqual([`stop-turn trace - chat=${conversationId} fiber-scan/empty: ${scan}`]);
+      expect(info.mock.calls.map(([line]) => line).filter(line => line.includes('shell-request/')))
+        .toEqual([`stop-turn trace - chat=${conversationId} shell-request/test-turn: ${shell}`]);
+      expect(await findSessionByConversation(conversationId)).toBeNull();
+      await saveConfig({ ...before, ui: { ...before.ui, traceStopTurns: false } });
+      expect((await request('GET', '/settings')).body.stopTurnTrace).toBe('');
+      expect((await request('GET', '/activity?conversationId=' + conversationId)).body.stopTurnTrace).toBe('');
+      info.mockClear();
+      await request('POST', '/events', { body: { conversationId,
+        events: [{ kind: 'request_trace', fiberScan: scan, shellRequestTrace: shell }] } });
+      expect(info.mock.calls.map(([line]) => line).filter(line => line.startsWith('stop-turn trace '))).toEqual([]);
+    } finally {
+      await saveConfig(before);
+      info.mockRestore();
+    }
   });
 });
 
