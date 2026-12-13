@@ -3,11 +3,27 @@
   "base": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
   "stable": "7546c4337409f1f174e1ee95056b78eceb87b009",
   "scope": "Local FORK evidence register; no active profile data. Raw files are kept in migration/pr-preparation-20261212; hashes refer to those exact bytes.",
-  "currentAuthorBase": "583586e94b0166e7f64718a66c3cd7dcda4c725e",
+  "currentAuthorBase": "180c3ae88e716c244f75af67e40767f1a1709e52",
   "updatedWslResults": [
     {
       "name": "rotation-continue",
       "head": "f78287121071382663d58a903bfbe7ee86590c84",
+      "exit": 0,
+      "clean": "yes",
+      "os": "Linux-x64-WSL2",
+      "node": "v22.23.5"
+    },
+    {
+      "name": "large-schema",
+      "head": "38f39d28d555055f57749c2752560c11d25e02a0",
+      "exit": 0,
+      "clean": "yes",
+      "os": "Linux-x64-WSL2",
+      "node": "v22.23.5"
+    },
+    {
+      "name": "compaction-late-final",
+      "head": "f0923338dda612ea103676a3ffae85f0c3723fac",
       "exit": 0,
       "clean": "yes",
       "os": "Linux-x64-WSL2",
@@ -87,10 +103,10 @@
       "branch": "pr/rotation-continue-base-3f80881b",
       "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
       "priorTargeted": "Current author base 3f80881b: 15 named fail-first / 2 controls; 17/17 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
-      "fullVerify": "PASS exact updated head f78287121, Linux x64 WSL2 Node22.23.5 CI retry1 workers2; 13387+10=13397 passed,219+24 skipped; exit0 clean",
+      "fullVerify": "Independent full npm run verify PASS on Linux x64 WSL2, Node 22.23.5, two workers, CI retry 1: 13387 + 10 passed (13397 total), 219 + 24 skipped, exit 0, clean checkout.",
       "liveProof": "Repeated on exact updated head: nonvisual-component-proof-0rrwlw/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
-      "authorCi": "fork 48997683842, 10/13 SUCCESS, 3 cancelled, 0 pending; attempt 2",
-      "publication": "NOT SUBMITTED; incomplete macOS CI and/or local full verify",
+      "authorCi": "fork 48997683842 10/13 SUCCESS; 3 macOS cancelled; upstream CI pending",
+      "publication": "OPEN #2491, ready; upstream checks pending",
       "preRebase": {
         "head": "9334dab707dafc6176502a5c992cea24db57b7c2",
         "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
@@ -100,7 +116,9 @@
         "liveProof": "Actual Electron production durable queue and process restart: known revoked before grant not_sent; crash before reply or after reply unconfirmed, no replay, queue released, authored preserved, wrong receipt refused, exact local late ACK accepted only in after-reply scenario. Controlled protocol inputs; no provider Send. nonvisual-component-proof-DQbyay/receipt.json",
         "authorCi": "fork 48982221223 13/13 SUCCESS"
       },
-      "compatibility": "fa37a4a15: exact named fail-first and merged-tree selected PASS; late-final snapshot 7/7 + typecheck. 583586e94 changes only scheduled UI script; clean merges and byte-identical deltas, no full rerun implied."
+      "compatibility": "180c3ae88: exact merge-tree c49f069f509fe3d3d3be5e9b2129d5b2e7c2b40c named fail-first, selected, typecheck and adjacent PASS; no full rerun claimed",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2491",
+      "publicationReceipt": "rotation-continue-base-180c3ae88-publication-receipt.json"
     },
     {
       "name": "large-schema",
@@ -108,10 +126,10 @@
       "branch": "pr/large-schema-base-3f80881b",
       "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
       "priorTargeted": "Current author base 3f80881b: 7 named fail-first / 2 controls; 9/9 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
-      "fullVerify": "running exact updated-head Linux-x64 WSL2 verify",
+      "fullVerify": "Independent full npm run verify PASS on Linux x64 WSL2, Node 22.23.5, two workers, CI retry 1: 13380 + 10 passed (13390 total), 219 + 24 skipped, exit 0, clean checkout.",
       "liveProof": "Repeated on exact updated head: nonvisual-schema-proof-2KVssg/receipt.json + nonvisual-schema-bridge-iNqUb9/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
-      "authorCi": "fork 48997693488, 9/13 SUCCESS, 0 cancelled, 4 pending; attempt 2",
-      "publication": "NOT SUBMITTED; incomplete macOS CI and/or local full verify",
+      "authorCi": "fork 48997693488 10/13 SUCCESS; 3 macOS cancelled; upstream CI pending",
+      "publication": "OPEN #2492, ready; upstream checks pending",
       "preRebase": {
         "head": "5a4b0fd184371316bc6290bef5fde356d2e93aef",
         "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
@@ -121,7 +139,9 @@
         "liveProof": "Chrome 158 actual full extension, isolated controlled legacy/native provider-page fixtures, no provider network; real publisher 2 tools 225343 bytes; both exact, Core dense/oversize/accessor refused, no getter execution, closed diagnostic reasons. nonvisual-schema-proof-M9IARd/receipt.json. Additional actual Electron publication/loopback bridge/refresh ledger and log proof after full 150000ms grace: foreign ID refused, closed diagnostic logged, arbitrary diagnostic not logged, exact local observation current, durable schema identity matched. nonvisual-schema-bridge-eP65eR/receipt.json. No real enrolled provider refresh.",
         "authorCi": "fork 48981228395 13/13 SUCCESS"
       },
-      "compatibility": "fa37a4a15: exact named fail-first and merged-tree selected PASS; late-final snapshot 7/7 + typecheck. 583586e94 changes only scheduled UI script; clean merges and byte-identical deltas, no full rerun implied."
+      "compatibility": "180c3ae88: exact merge-tree db1213f3991cbe75c3676904a68321cb1d8e21d4 named fail-first, selected, typecheck and adjacent PASS; no full rerun claimed",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2492",
+      "publicationReceipt": "large-schema-base-180c3ae88-publication-receipt.json"
     },
     {
       "name": "compaction-late-final",
@@ -129,10 +149,10 @@
       "branch": "pr/compaction-late-final-base-3f80881b",
       "parent": "3f80881b0527c93cda2daaf223b65a8ebf16e4c9",
       "priorTargeted": "Current author base 3f80881b: 5 named fail-first / 3 controls; 8/8 targeted and typecheck PASS; raw base-3f80881b-regression-syFmVs/receipt.json. Earlier stable and old-base evidence preserved separately.",
-      "fullVerify": "queued exact updated-head Linux-x64 WSL2 verify",
+      "fullVerify": "Independent full npm run verify PASS on Linux x64 WSL2, Node 22.23.5, two workers, CI retry 1: 13380 + 10 passed (13390 total), 219 + 24 skipped, exit 0, clean checkout.",
       "liveProof": "Repeated on exact updated head: nonvisual-bridge-proof-PiHg0i/receipt.json; real runtime controlled local inputs, no provider session or visible windows.",
-      "authorCi": "fork 48997702779, 9/13 SUCCESS, 1 cancelled, 3 pending; attempt 2",
-      "publication": "NOT SUBMITTED; incomplete macOS CI and/or local full verify",
+      "authorCi": "fork 48997702779 9/13 SUCCESS; 4 macOS cancelled; upstream CI pending",
+      "publication": "OPEN #2493, ready; upstream checks pending",
       "preRebase": {
         "head": "82ed9723e363d06ca7593d7cc0c1107bc9e92472",
         "parent": "8f7ea54d2d9441919065dbcaa2927c5ec198e685",
@@ -142,7 +162,9 @@
         "liveProof": "Actual production bridge/recorder/WAL in Electron, controlled protocol client; exact brief stored, one replacement command, actual reason/count log; nonvisual-bridge-proof-xdVD6Q/receipt.json. Not a naturally occurring provider final.",
         "authorCi": "fork 48979154879 13/13 SUCCESS"
       },
-      "compatibility": "fa37a4a15: exact named fail-first and merged-tree selected PASS; late-final snapshot 7/7 + typecheck. 583586e94 changes only scheduled UI script; clean merges and byte-identical deltas, no full rerun implied."
+      "compatibility": "180c3ae88: exact merge-tree 21ce4660cb052f27976d0fbaab9133c2ed79c6af named fail-first, selected, typecheck and adjacent PASS; no full rerun claimed",
+      "prUrl": "https://github.com/totec448-spec/chat-on-steroids/pull/2493",
+      "publicationReceipt": "compaction-late-final-base-180c3ae88-publication-receipt.json"
     }
   ],
   "liveProof": [
@@ -1011,5 +1033,368 @@
       "retry": 1
     }
   },
-  "gateSelfTests": "18/18 passed after exact sorted candidate gate correction"
+  "gateSelfTests": "18/18 passed after exact sorted candidate gate correction",
+  "publication20261213": {
+    "base": "180c3ae88e716c244f75af67e40767f1a1709e52",
+    "scope": "Exact submitted heads full local verify and real-runtime fixture receipts; current merge trees checked separately, not claimed as full verify. Repeated fork macOS cancellations disclosed; upstream checks not bypassed. All three observed OPEN, not draft, maintainer edits enabled, MERGEABLE; upstream checks queued/running at observation.",
+    "summary": [
+      {
+        "name": "rotation-continue",
+        "head": "f78287121071382663d58a903bfbe7ee86590c84",
+        "compatibilityHead": "c49f069f509fe3d3d3be5e9b2129d5b2e7c2b40c",
+        "tree": "9f9d62c4f69121a05ec6bbead5cd8e5ff0afc3b3",
+        "pr": {
+          "baseRefOid": "180c3ae88e716c244f75af67e40767f1a1709e52",
+          "headRefOid": "f78287121071382663d58a903bfbe7ee86590c84",
+          "isDraft": false,
+          "maintainerCanModify": true,
+          "number": 2491,
+          "state": "OPEN",
+          "url": "https://github.com/totec448-spec/chat-on-steroids/pull/2491"
+        },
+        "fullPassed": 13397,
+        "forkSuccessful": 10,
+        "forkCancelled": 3,
+        "currentAdjacent": 335,
+        "regression": [
+          {
+            "stage": "base",
+            "head": "180c3ae88e716c244f75af67e40767f1a1709e52",
+            "passed": 2,
+            "failed": 15,
+            "ok": true
+          },
+          {
+            "stage": "targeted",
+            "head": "c49f069f509fe3d3d3be5e9b2129d5b2e7c2b40c",
+            "passed": 17,
+            "failed": 0,
+            "ok": true
+          },
+          {
+            "stage": "typecheck",
+            "head": "c49f069f509fe3d3d3be5e9b2129d5b2e7c2b40c",
+            "exit": 0,
+            "ok": true
+          }
+        ]
+      },
+      {
+        "name": "large-schema",
+        "head": "38f39d28d555055f57749c2752560c11d25e02a0",
+        "compatibilityHead": "db1213f3991cbe75c3676904a68321cb1d8e21d4",
+        "tree": "5b27d70fbb579c04f2319aca6d8869dedee578d3",
+        "pr": {
+          "baseRefOid": "180c3ae88e716c244f75af67e40767f1a1709e52",
+          "headRefOid": "38f39d28d555055f57749c2752560c11d25e02a0",
+          "isDraft": false,
+          "maintainerCanModify": true,
+          "number": 2492,
+          "state": "OPEN",
+          "url": "https://github.com/totec448-spec/chat-on-steroids/pull/2492"
+        },
+        "fullPassed": 13390,
+        "forkSuccessful": 10,
+        "forkCancelled": 3,
+        "currentAdjacent": 1656,
+        "regression": [
+          {
+            "stage": "base",
+            "head": "180c3ae88e716c244f75af67e40767f1a1709e52",
+            "passed": 2,
+            "failed": 7,
+            "ok": true
+          },
+          {
+            "stage": "targeted",
+            "head": "db1213f3991cbe75c3676904a68321cb1d8e21d4",
+            "passed": 9,
+            "failed": 0,
+            "ok": true
+          },
+          {
+            "stage": "typecheck",
+            "head": "db1213f3991cbe75c3676904a68321cb1d8e21d4",
+            "exit": 0,
+            "ok": true
+          }
+        ]
+      },
+      {
+        "name": "compaction-late-final",
+        "head": "f0923338dda612ea103676a3ffae85f0c3723fac",
+        "compatibilityHead": "21ce4660cb052f27976d0fbaab9133c2ed79c6af",
+        "tree": "ffeafae47ecac0cdae475c0e45cc95687d0616ef",
+        "pr": {
+          "baseRefOid": "180c3ae88e716c244f75af67e40767f1a1709e52",
+          "headRefOid": "f0923338dda612ea103676a3ffae85f0c3723fac",
+          "isDraft": false,
+          "maintainerCanModify": true,
+          "number": 2493,
+          "state": "OPEN",
+          "url": "https://github.com/totec448-spec/chat-on-steroids/pull/2493"
+        },
+        "fullPassed": 13390,
+        "forkSuccessful": 9,
+        "forkCancelled": 4,
+        "currentAdjacent": 32,
+        "regression": [
+          {
+            "stage": "base",
+            "head": "180c3ae88e716c244f75af67e40767f1a1709e52",
+            "passed": 3,
+            "failed": 5,
+            "ok": true
+          },
+          {
+            "stage": "targeted",
+            "head": "21ce4660cb052f27976d0fbaab9133c2ed79c6af",
+            "passed": 8,
+            "failed": 0,
+            "ok": true
+          },
+          {
+            "stage": "typecheck",
+            "head": "21ce4660cb052f27976d0fbaab9133c2ed79c6af",
+            "exit": 0,
+            "ok": true
+          }
+        ]
+      }
+    ],
+    "artifacts": [
+      {
+        "path": "base-180c3ae88-candidates.json",
+        "sha256": "f016d585079a755ade871bac0c3f66fcd7575d2e1cf63d22f00bcd843b20e937"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/receipt.json",
+        "sha256": "b58c1cbe64f399f7f49a09d35ac6450c3272905d43fae1ba95bf0e1ce1242e27"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/receipt.json",
+        "sha256": "1d05456bc5e7695b7d6d946ff595a24c74f1be9090bbab3db5c35213d2b682a2"
+      },
+      {
+        "path": "verify-base-180c3ae88-regression.mjs",
+        "sha256": "1804a06c165ffd63148b78615b04181865a794b792ef52e93a4942bfeef5cd49"
+      },
+      {
+        "path": "verify-current-180c3ae88-adjacent.mjs",
+        "sha256": "4206dfda9616b590a0eadbb2c5743714b502596c6109d9adee142165bb5acb6a"
+      },
+      {
+        "path": "check-base-180c3ae88-publication.mjs",
+        "sha256": "9afa8c5ffa3a090b00cb675d9cf756327f55a78b37dcdf4ba32f17b349252a28"
+      },
+      {
+        "path": "wsl-base-3f80881b-full-verify.tsv",
+        "sha256": "59348d797befefa282a4511adcd6071ab325f4c7705a01f2709fb1c8d9f1d995"
+      },
+      {
+        "path": "rotation-continue-base-180c3ae88-publication-receipt.json",
+        "sha256": "f0343258a2a92e05e3d8cc5fdef09d2dc90890dd586387ba01834630498bed3c"
+      },
+      {
+        "path": "rotation-continue-base-180c3ae88-compatible-PR-body.md",
+        "sha256": "ef83623b7a5a53c77d1f45c3a7e4fc22232412f058fba7dd3498605ea0a8a9c6"
+      },
+      {
+        "path": "wsl-base-3f80881b-verify-rotation-continue.stdout.log",
+        "sha256": "6e1500e40f5b227c7bd0bb3d9ac45c9090aaa8ba51b09dbbd313d280dc847859"
+      },
+      {
+        "path": "wsl-base-3f80881b-verify-rotation-continue.stderr.log",
+        "sha256": "a762938367ff128ddcfb102fec94ce6d95902099d13ab0a2ba8e01e16351ab91"
+      },
+      {
+        "path": "large-schema-base-180c3ae88-publication-receipt.json",
+        "sha256": "400cb2a907ec0e4e329bc95dea1e9c739de85c4fd653bc9d9e688feae90c171f"
+      },
+      {
+        "path": "large-schema-base-180c3ae88-compatible-PR-body.md",
+        "sha256": "731dd7b41c5bd6eabfce4e66caa147511cd0ae025ca85a9575495ae81080ed93"
+      },
+      {
+        "path": "wsl-base-3f80881b-verify-large-schema.stdout.log",
+        "sha256": "819f07be92605ab2c289e5d97873f0adf1ef7d4e00a20a2a2dd5173360f3b215"
+      },
+      {
+        "path": "wsl-base-3f80881b-verify-large-schema.stderr.log",
+        "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
+      },
+      {
+        "path": "compaction-late-final-base-180c3ae88-publication-receipt.json",
+        "sha256": "29d00999c81ef741041dbfa4456ab70b73e6a07f721b91b3fcbb92c11510b5e2"
+      },
+      {
+        "path": "compaction-late-final-base-180c3ae88-compatible-PR-body.md",
+        "sha256": "0c93784bde53ef764565ed6b0d9842cd096a78c5ec34ef8332562f984fed1689"
+      },
+      {
+        "path": "wsl-base-3f80881b-verify-compaction-late-final.stdout.log",
+        "sha256": "5526bd34cd450cd5a2690107593bd5a8cbc6aa3a57526b31128a9b34ea991585"
+      },
+      {
+        "path": "wsl-base-3f80881b-verify-compaction-late-final.stderr.log",
+        "sha256": "397b7c55d0955c63f65527acb59085e8a09a5e3c93780dc50a845c15babc9118"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/compaction-late-final-new-handoff-and-recorder.json",
+        "sha256": "7ef1e20eb3bab87ee8f85094318391f87f1af92231a7fd528cc7c4f16e8c4d54"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/compaction-late-final-new-handoff-and-recorder.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/compaction-late-final-new-handoff-and-recorder.stdout.log",
+        "sha256": "7e7dc994da5181660c7d73f9628b75d43d514989f8be9c818004949aa100502f"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/compaction-late-final-new-opening-retry.json",
+        "sha256": "d97ef7019077ae24c40fcb5d9cdd32669b4a8d9749e5451a3a9145478649d0ef"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/compaction-late-final-new-opening-retry.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/compaction-late-final-new-opening-retry.stdout.log",
+        "sha256": "06703e5bfbbaed3d2a585a7842b089247543032e7cec2f2c01d3404f803e1255"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/large-schema-extension-adjacent.json",
+        "sha256": "86cd4dc695568c3f5ddf000f41c64904a7af7999ea20b6348be2c6bf3a457fea"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/large-schema-extension-adjacent.stderr.log",
+        "sha256": "35ac480c369342049ae392a6b082954c6cc0bf37115c79bc18fecba7df9882c6"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/large-schema-extension-adjacent.stdout.log",
+        "sha256": "acff8230099c3cb773003e93f649ff12228e2889c3c5c2402035331c590a5da9"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/rotation-continue-input-and-focus.json",
+        "sha256": "76acd188acc91bd54fa3d20460e98c02231dd9b31ac6d2f3052caf2ea156cd7a"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/rotation-continue-input-and-focus.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/rotation-continue-input-and-focus.stdout.log",
+        "sha256": "dfc13179a6e59b5f36806c6d39565b189cb072a1253ca2f5e8705e13282a0a45"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/rotation-continue-rotation-adjacent.json",
+        "sha256": "df372864a579dbac1569f5a137d3e2d7cc91369778f3479d074fff2da9e85340"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/rotation-continue-rotation-adjacent.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "compat-180c3ae88-OptSX2/rotation-continue-rotation-adjacent.stdout.log",
+        "sha256": "e002f8ae4df371ac666b7fd208f8f97b8a9f32061117e9020147855fb1b1215d"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-base.json",
+        "sha256": "ad3a856edd86b02a2fc7e97c50011409521a0a8172a61ae0c902a2519c5c801f"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-base.stderr.log",
+        "sha256": "a0f1b6ffcbbdf3fb7828cd1e6d31549a1532aece6535492bf0b33b898f9072f7"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-base.stdout.log",
+        "sha256": "cc0c0901a3dfd19937f997fcbb1691f00d64e00570f9b80dd0ca2c2475e9abb1"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-targeted.json",
+        "sha256": "243d4d5509d3278cd962d533d642d9ad372eb177ee1c37a773b773295d50d395"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-targeted.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-targeted.stdout.log",
+        "sha256": "4645bdff75de378fd936cb692ea527ad11ac9815b7ba0e6c421f100bc115fffa"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-typecheck.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/compaction-late-final-typecheck.stdout.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-base.json",
+        "sha256": "3c2e864b9b0debf08885595970f168abde4b8223b3cb87debdf1b22c5a4c91ad"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-base.stderr.log",
+        "sha256": "20f04c294700944c609dd02aafac7035541a61127cce6cb8fc53b25d0f271eeb"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-base.stdout.log",
+        "sha256": "8573f7d29248d225d5b5ab12bfb10d81762e1bd3312de0b0e82279c5fc8969db"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-targeted.json",
+        "sha256": "92384b9b739418b0806628e93faeb4313ba1fc7e15fd3cf70daf0eb59cb83ecd"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-targeted.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-targeted.stdout.log",
+        "sha256": "80bc732053c2852606befa64652c2dbb50f3143da19f57d98c9832812356e4dc"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-typecheck.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/large-schema-typecheck.stdout.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-base.json",
+        "sha256": "eaaf7383a141fb73ce1a0831babc6041fac42e952d68197b5d3c47612ad0cd91"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-base.stderr.log",
+        "sha256": "71082e27a7daf23141a298cfc5b03642ab5d7ad1ccd8b908535e06f3a1347dda"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-base.stdout.log",
+        "sha256": "33d8d7acb5c8d4147114270751a18b7b1746c8bcee3558d0d01686033b3da553"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-targeted.json",
+        "sha256": "08fce746a573ef2c2cb9de18635895a1e3554b58d9dac3ebcdb7f7e91ef986ad"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-targeted.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-targeted.stdout.log",
+        "sha256": "34090d2ecd2717e05712d5182461c0ae004b9df8d5756fddd681f395cc851212"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-typecheck.stderr.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "base-180c3ae88-regression-Ra4k9a/rotation-continue-typecheck.stdout.log",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ]
+  }
 }

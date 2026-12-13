@@ -1,6 +1,21 @@
-# Upstream contributions — current check 2026-12-12
+# Upstream contributions — current check 2026-12-13
 
-## 2026-12-12 — independent queue acceptance (current working snapshot)
+## 2026-12-13 — all seven independent PRs submitted
+
+Four accepted: #2475, #2476, #2477, #2479. The remaining three were submitted independently, non-draft, maintainer edits enabled; GitHub reports all three MERGEABLE. Author main at publication: `180c3ae88e716c244f75af67e40767f1a1709e52`.
+
+| Candidate | Exact submitted head | Exact-head local full verify | Current main compatibility | Fork CI | Upstream |
+|---|---|---|---|---|---|
+| Rotation Continue | `f78287121` | PASS 13,397 | 15 fail-first / 2 controls; 17 selected; 335 adjacent; typecheck PASS | 10/13, 3 macOS cancelled | [#2491](https://github.com/totec448-spec/chat-on-steroids/pull/2491) OPEN |
+| Large schema | `38f39d28d` | PASS 13,390 | 7 fail-first / 2 controls; 9 selected; 1,656 adjacent; typecheck PASS | 10/13, 3 macOS cancelled | [#2492](https://github.com/totec448-spec/chat-on-steroids/pull/2492) OPEN |
+| Compaction late final | `f0923338d` | PASS 13,390 | 5 fail-first / 3 controls; 8 selected; 32 adjacent; typecheck PASS | 9/13, 4 macOS cancelled | [#2493](https://github.com/totec448-spec/chat-on-steroids/pull/2493) OPEN |
+
+All exact-head full runs: Linux x64 WSL2, Node 22.23.5, two workers, CI retry 1, 243 skipped each, exit 0, clean scratch. Existing real-runtime fixture receipts retained for exact submitted heads. Current merge trees exactly match independently tested compatibility commits `c49f069f5`, `db1213f39`, `21ce4660c`; range-diff unchanged, no conflicts, dependency install on new author base PASS. Current base reproduces 27 named failures and seven controls; 34 selected, 2,023 adjacent tests and three typechecks pass. The late-final fail-first diagnostic changed only from 10 to 11 job fields due to upstream nextTryAt; exact failed assertion and all five names revalidated. No complete run on the newer merge trees is claimed.
+
+Publication decision: exact local full verify and actual runtime receipts passed, current author merge-tree checks passed, author checklist locally has no findings. The previous extra fork-CI 13/13 submission gate is superseded for these already verified candidates because repeated macOS jobs were cancelled rather than reporting a test failure; earlier independent revisions had 13/13 CI. PR descriptions disclose the incomplete exact-head fork matrix. No upstream check was bypassed: actual upstream CI, fail-first and checklist are queued/running; maintainer review/merge remains pending. All three PRs were created against the exact tested base and the worktree stayed unchanged. Evidence register publication20261213 and raw receipts retain exact hashes.
+
+
+## 2026-12-12 — independent queue acceptance (historical snapshot)
 
 Original author main `8f7ea54d2d9441919065dbcaa2927c5ec198e685`; current author main `3f80881b0527c93cda2daaf223b65a8ebf16e4c9` after four accepted queue PRs. Official stable `7546c4337409f1f174e1ee95056b78eceb87b009`. Each candidate is independently based on author main; no integrated FORK verification is substituted. This section supersedes the older tables. See [evidence register](upstream-queue-evidence-2026-12-12.json) for exact heads, redacted runtime receipts, fail-first assertions and SHA-256 references to retained local raw evidence.
 
