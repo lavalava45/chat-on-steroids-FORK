@@ -1,5 +1,24 @@
 # Upstream contributions — current check 2026-12-13
 
+## 2026-12-13 — queue execution checkpoint (12:42 Israel)
+
+This supersedes the 12:22 checkpoint. #2491 and #2492 remain accepted, author main 89845c8b4ac72e346f0b6b5c1ad99c20d0691eff at the last check.
+
+| Candidate | Exact head | Actual verification and publication state |
+|---|---|---|
+| Named Goal Part B | af6dd188df67722c98c06c63705f0c47f8a72553 | [#2496](https://github.com/totec448-spec/chat-on-steroids/pull/2496) OPEN. Original 348fb0883: 13,452 full PASS / 243 skipped, 19/19 CI. Follow-up 048eb874e: 10/10 targeted and typecheck on exact head and current merge. Latest owner-fence fix: 2 fail-first failures on 048eb874e, 23/23 targeted and typecheck on exact head and current merge f2ef398be. Latest observed CI 3 SUCCESS / 14 pending, no failure; no full verify success claimed for either follow-up. |
+| Warning Deduplication | 0e4733a5ae9842f2b5ed1090744e2a62b76ae3a7 | 259 focused PASS on exact current merge; real damaged-journal proof. Full verify interrupted (143), four renderer failures. The first three reproduced on clean b40fc705d; fourth not separately checked. Candidate diagnostic interrupted (143). NOT SUBMITTED. |
+| Project Entry | 4ff0303839c0c8a5352f7ae6b772e4d81730ba25 | 273 focused PASS on exact current merge, actual isolated Chromium fixture and read-only native DOM evidence. Full verify interrupted (143). NOT SUBMITTED. |
+| Goal Plan Scope | 61969ffc7b362b5708e0bd02fd5161663f1eafb2 | 185 focused PASS on exact current merge, actual loopback helper request and scripted decisions. Full verify interrupted (143). NOT SUBMITTED. |
+| Refresh Retry & Custody | dfd990a7c4503b369641719e3fa7ee4288fdefcd | 319 focused + paired HTTP PASS, 1,138 focused/adjacent PASS on exact current merge, real isolated production refresh ledger and grace. Full verify interrupted (143). NOT SUBMITTED. |
+
+The four review findings on the original Part B head were addressed by 048eb874e. A subsequent inline review identified same-display-ID prime replacement during a durable Goal write. The two new regressions replace the actual run at the switches/objectives rename boundary and fail on the previous head. af6dd188d captures exact prime family incarnation identities (including retained families), refuses unpublished owners, and checks both conversations after evidence reads and across the existing durable write callback. Both selected runs and typechecks passed. Fast-forward push and [review response](https://github.com/totec448-spec/chat-on-steroids/pull/2496#issuecomment-7670715478) verified. No force push.
+
+Four owned full-verify processes and the broader Part B integration run were interrupted by SIGTERM/exit 143; the source of the signal was not established. The now-superseded Part B follow-up full verification session 13720 ended nonzero; it provides no full success receipt. Warning's unchanged renderer failures include two transcript timing cases, Disconnecting state timing, and twenty rapid New Chat sends. Baseline diagnostic reproduced the first three on clean upstream, but the candidate diagnostic was interrupted. Do not classify the fourth as proven baseline failure or treat the full runs as green.
+
+At the last workspace check a concurrent edit to AGENTS.md added a local test policy requiring explicit user approval before WSL and before full verification. It was not made by this queue task and is preserved without staging or reverting. Do not automatically restart the interrupted tests. The four unpublished heads, exact current integration trees, fail-first reports, runtime receipts, author-checklist previews and publication gate remain saved in migration/pr-preparation-20261212/. The gate requires exact-head successful full verify receipts and sequential publication; no waiver and no automatic publisher. The appropriate next step is to obtain the required test-mode approval, resolve the renderer baseline/test-environment blocker, complete each outstanding full verification, recheck the current author base and publish only successful candidates. No active package or user profile was modified.
+
+
 ## 2026-12-13 — next queue execution (12:22 Israel, checkpoint)
 
 This supersedes the older 08:57 queue snapshot. #2491 was accepted and merged at `89845c8b4ac72e346f0b6b5c1ad99c20d0691eff`; the exact published `7427163bc` head had 19/19 successful upstream checks. #2492 was accepted at `22b050416`.
