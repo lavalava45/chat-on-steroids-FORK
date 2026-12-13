@@ -1,4 +1,20 @@
 # Upstream contributions — current check 2026-12-13
+## 2026-12-13 — native environment correction and current-base verification (13:38 Israel)
+
+#2496 remains accepted (19/19 checks, merge `2b2df5ac2`). #2491/#2492 were not rechecked. Upstream advanced to `f5567840458a229075b6a5e3be88d5807d29076d` (#2495, unsent-draft reason). All four unchanged independent candidate deltas match exactly on the new base, without conflicts or duplicated upstream changes. Local author-checker previews: zero findings. Exact merge trees/heads are recorded in `migration/pr-preparation-20261212/queue-current-f5567840-trees.json`.
+
+| Candidate | Exact head | Current-base tests | Fork CI at checkpoint |
+|---|---|---|---|
+| Warning | `0e4733a5a` | 361/361, typecheck PASS | [49101508140](https://github.com/lavalava45/chat-on-steroids-FORK/actions/runs/49101508140) 13/13 SUCCESS |
+| Project Entry | `4ff030383` | 1,772/1,772, typecheck PASS | [49101518978](https://github.com/lavalava45/chat-on-steroids-FORK/actions/runs/49101518978) 13/13 SUCCESS |
+| Goal Plan Scope | `61969ffc7` | 231/231, typecheck PASS | [49101528161](https://github.com/lavalava45/chat-on-steroids-FORK/actions/runs/49101528161) 12/13, one running |
+| Refresh Retry & Custody | `dfd990a7c` | 2,652/2,652, typecheck PASS | [49101538282](https://github.com/lavalava45/chat-on-steroids-FORK/actions/runs/49101538282) 10/13, three running |
+
+All 5,016 focused/adjacent tests passed on the latest checked exact merge trees. Project/Refresh include the accepted unsent-draft change's content-script and input-delivery tests. Each receipt includes the exact candidate, synthetic commit, tree, upstream base, test files, exit, typecheck, and SHA-256 of the log. The earlier independent fail-first and controlled real-component receipts remain valid on unchanged candidate heads.
+
+The first native Warning full verify (session 37133) was deliberately stopped after 39/42 worktrees-manager failures. The runner's private TEMP was 100 characters long, and Git for Windows rejected nested fixture repositories with `fatal: '$GIT_DIR' too big`. Exact unmodified b40fc705d control: long TEMP exit 1, isolated short 52-character TEMP exit 0 for the same test. On the exact Warning head the entire worktrees-manager suite then passed 42/42, retry 0. The first native attempt is archived (`warning-dedup-native-aborted-longtemp.log` and receipt), not counted as successful full verify. This establishes a native path-length setup defect independently of the earlier WSL SIGTERM source, which remains unknown. No product source or test was weakened.
+
+Native full and focused runners now use the short isolated `migration/nt-20261213` root (marker checked). Node 22.23.5 / Windows x64, full verify 3 workers, CI retry 1. A single owned sequential session 19979 was started with the exact Warning head first; it validates full receipts and reuses the four completed current-base receipts. No WSL command, no active COS/profile change. Owner AGENTS.md unchanged/unstaged. No new upstream PR yet: the exact full verify and publication gate remain required.
 
 ## 2026-12-13 — native continuation after WSL interruption (12:59 Israel)
 
