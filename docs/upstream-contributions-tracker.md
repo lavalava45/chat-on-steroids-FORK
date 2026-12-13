@@ -1,5 +1,22 @@
 # Upstream contributions — current check 2026-12-13
 
+## 2026-12-13 — next queue execution (12:22 Israel, checkpoint)
+
+This supersedes the older 08:57 queue snapshot. #2491 was accepted and merged at `89845c8b4ac72e346f0b6b5c1ad99c20d0691eff`; the exact published `7427163bc` head had 19/19 successful upstream checks. #2492 was accepted at `22b050416`.
+
+| Candidate | Exact head | Verified evidence at checkpoint | Publication / full verification |
+|---|---|---|---|
+| Named Goal Part B | `348fb08832b163c78d91906daca8ce14418a7968`, follow-up `048eb874e5cb79c1e0a9b4db412cf6a849a85608` | Original 13,452 full PASS / 243 skipped; 2,229 on b40fc705d integration. Four new fail-first assertions, 2 controls; 10/10 focused on follow-up and exact 89845c8b merge tree; typecheck PASS. | [#2496](https://github.com/totec448-spec/chat-on-steroids/pull/2496) OPEN; original 19/19; follow-up pushed fast-forward, full verify in session 13720, fresh CI. |
+| Warning Deduplication | `0e4733a5ae9842f2b5ed1090744e2a62b76ae3a7` | 2 fail-first; 259 focused PASS on 89845c8b; real isolated Electron damaged-journal proof | Full verify session 84914; not submitted |
+| Project Entry | `4ff0303839c0c8a5352f7ae6b772e4d81730ba25` | 3 fail-first / 8 controls; 273 focused PASS, 89845c8b targeted receipt; real Chrome offline fixture for EN/DE/RU, draft/unknown/duplicate refusals; native DOM observed read-only | Full verify session 4401; not submitted |
+| Goal Plan Scope | `61969ffc7b362b5708e0bd02fd5161663f1eafb2` | 3 fail-first / 2 controls; 185 focused PASS, 89845c8b targeted receipt; actual Electron local HTTP helper returns both outcomes, not external LLM compliance | Full verify session 63773; not submitted |
+| Refresh Retry & Custody | `dfd990a7c4503b369641719e3fa7ee4288fdefcd` | Three conflicts resolved without losing #2492 diagnostics; 12 fail-first / 1 control; 319 focused + paired HTTP test PASS; actual 150s production grace and durable consumed-click custody in isolated Electron | Full verify session 30663; not submitted |
+
+All exact patches unchanged on main 89845c8b after #2491 acceptance: `queue-current-89845c8b-trees.json` compares added/removed lines per file and records clean exact merge trees; targeted integration session 40916. All four pending PR bodies passed the author checker in local preview. The gate in `migration/pr-preparation-20261212/next-queue-publication.mjs` requires successful exact-head full verify receipts, verified current merge trees, and sequential publication. Original Part B PR description explicitly identifies the agreed Part A #2347 / Part B #2296 split. [Review follow-up](https://github.com/totec448-spec/chat-on-steroids/pull/2496#issuecomment-7670454639) fixes WAL retention, first success arming and failed shadow repair; no force-push. Current full checks are still running, not claimed green.
+
+Raw logs, scripts, bundles and receipts are in `migration/pr-preparation-20261212/`. Isolated WSL checkouts and nongraphical controlled runtime evidence only; no user profile change or remote provider mutation. Main source untouched; tracker is documentation.
+
+
 ## 2026-12-13 — maintainer review follow-up and next queue (08:57 Israel)
 
 - [#2492](https://github.com/totec448-spec/chat-on-steroids/pull/2492): review fixed in `2124a4d497dbdb77372e19772688e042528b0b63` by preserving the last completed schema diagnostic across a pending final page-view observation. New fail-first regression, 661 focused tests and typecheck PASS; [thread reply](https://github.com/totec448-spec/chat-on-steroids/pull/2492#discussion_r4902779146). MERGED at `22b050416021111b0684f6390020dd3e4aa2047e`, 19/19 upstream checks SUCCESS.
