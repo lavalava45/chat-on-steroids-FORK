@@ -528,8 +528,8 @@ describe('what leaves this machine', () => {
   });
 
   // #2346: a chat that registered its plan with the Core plan tool and left every step pending was judged "done" by
-  // the helper, four times in a row, because planning the work looked like having done it. The plan is the chat's own
-  // statement of what is left, so the helper is told about it, and told a request with unfinished steps is not complete.
+  // the helper, four times in a row, because planning the work looked like having done it. Keep the plan as progress
+  // context, but do not turn every open item into an independent obligation that overrides the latest user scope.
   it.each([
     ['pending steps', [{ step: 'Audit the importer', status: 'pending' }, { step: 'Write the migration', status: 'in_progress' }, { step: 'Plan the work', status: 'completed' }], true],
     ['all steps completed', [{ step: 'Audit the importer', status: 'completed' }], false],
@@ -556,11 +556,57 @@ describe('what leaves this machine', () => {
       expect(system).toContain('- Audit the importer (pending)');
       expect(system).toContain('- Write the migration (in progress)');
       expect(system).not.toContain('Plan the work');
-      expect(system).toContain('not complete');
-      expect(getLog().some(entry => entry.message.includes("the chat's plan in c-goal-plan has unfinished steps"))).toBe(true);
+      expect(system).toContain('progress context, not a separate user instruction');
+      expect(system).toContain('original user request, subsequent user corrections');
+      expect(system).toContain('latest explicit instruction controls any explicit narrowing');
+      expect(system).toContain('Continue only with steps that are necessary');
+      expect(system).toContain('writing a plan alone is not execution');
+      expect(system).not.toContain('request is not complete while any');
+      expect(getLog().some(entry => entry.message.includes("the chat's plan in c-goal-plan has unfinished steps") &&
+        entry.message.includes('reconcile them with the latest request'))).toBe(true);
     } else {
       expect(system).not.toContain('unfinished steps');
     }
+  });
+
+  it('keeps stale plan items subordinate to a narrowed latest user request', async () => {
+    await saveConfig({
+      ...defaultConfig(),
+      goal: { ...defaultConfig().goal, backend: 'api', loopBackend: 'api', enabled: true, model: 'deepseek/deepseek-v4-flash' }
+    });
+    const session = await createSession({ title: 'goal', conversationId: 'c-goal-plan-scope' });
+    const { updateSessionPlan } = await import('../src/main/session/store.js');
+    expect(await updateSessionPlan(session.id, 'c-goal-plan-scope', { plan: [
+      { step: 'Create the Windows EXE', status: 'in_progress' },
+      { step: 'Update the architecture documentation', status: 'pending' },
+      { step: 'Commit the release changes', status: 'pending' },
+      { step: 'Run the separate operator acceptance checklist', status: 'pending' }
+    ] }, 1_050)).toBe(true);
+    const originalRequest = 'Prepare the Windows release: create the EXE, update the docs, commit the changes, and run the 39-tool operator acceptance.';
+    const latestRequest = 'Only create the Windows EXE now; leave documentation and operator acceptance for later.';
+    await appendEvent(session.id, { time: 900, source: 'extension', kind: 'user_message',
+      message: { text: originalRequest, truncated: false, chars: originalRequest.length } });
+    await appendEvent(session.id, { time: 1_000, source: 'extension', kind: 'user_message',
+      message: { text: latestRequest, truncated: false, chars: latestRequest.length } });
+    await appendEvent(session.id, { time: 1_100, source: 'extension', kind: 'assistant_message', final: true,
+      message: { text: 'The EXE is ready.', truncated: false, chars: 17 } });
+    let sent: any = null;
+    globalThis.fetch = (async (_url: string, init: RequestInit) => { sent = JSON.parse(String(init.body)); return decision('stop', 'The requested EXE is ready.'); }) as never;
+    goal.startGoalDraft({ sessionId: session.id, conversationId: 'c-goal-plan-scope', turnId: 'g-plan-scope' });
+    await settled('c-goal-plan-scope');
+    const messages = sent.messages as Array<{ role: string; content: string }>;
+    const system = messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
+    const userContext = messages.filter(message => message.role === 'user').map(message => message.content).join('\n');
+    expect(userContext).toContain(originalRequest);
+    expect(userContext).toContain(latestRequest);
+    expect(system).toContain('- Create the Windows EXE (in progress)');
+    expect(system).toContain('- Update the architecture documentation (pending)');
+    expect(system).toContain('- Commit the release changes (pending)');
+    expect(system).toContain('- Run the separate operator acceptance checklist (pending)');
+    expect(system).toContain('latest explicit instruction controls any explicit narrowing');
+    expect(system).toContain('Do not pursue stale, superseded, optional, unrelated, or operator-only steps');
+    expect(system).toContain('if the requested outcome is already achieved, stop');
+    expect(system).not.toContain('request is not complete while any');
   });
 
   it('sends the whole conversation with the instruction in front of it', async () => {
