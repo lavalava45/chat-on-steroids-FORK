@@ -1,5 +1,20 @@
 # Upstream contributions — current check 2026-12-13
 
+## 2026-12-13 — native continuation after WSL interruption (12:59 Israel)
+
+[#2496](https://github.com/totec448-spec/chat-on-steroids/pull/2496) **MERGED**: exact head `af6dd188df67722c98c06c63705f0c47f8a72553`, 19/19 GitHub checks SUCCESS, merge `2b2df5ac2e4e59c1ff84cbc8bb7152e2a7502de2`. No new inline findings on the final revision. Part A #2347 and Part B are both accepted. #2491/#2492 not rechecked.
+
+The owner-added AGENTS.md local test policy remains unmodified and unstaged (SHA-256 38e4e6d6437914d6eea737f8fda39fe91931bceebb8d486be00dd1012762ec2e). The user's existing explicit request to run each final candidate's full `npm run verify` covers native full checks for this task; no separate WSL authorization was inferred. No WSL command was run in this continuation.
+
+All four previous WSL receipts and the candidate renderer diagnostic were written at exactly 12:32:54, exit 143; the broader current-base integration session 40916 also exited 143. Logs ended at different points. This establishes external SIGTERM interruption, not a common candidate assertion. The sender/source is not established: Windows System/Application/Hyper-V/Security events provided no relevant records; PowerShell Operational returned 150 events in the time window but none matching the termination commands; Sysmon/Lxss logs unavailable. The new policy file timestamp (12:35:20) is not proof of the signal sender.
+
+Native independent checkout created under migration/pr-preparation-20261212/native-verify-20261213 with private HOME/APPDATA/LOCALAPPDATA/TEMP, exact Node 22.23.5 from the cached official npm distribution, exact locked Electron 45.7.0, npm ci PASS (492 packages), CLF_BRIDGE_PORTS=0. No active COS executable/profile or provider account was modified. Only one full test process at a time (two workers).
+
+The four previously failing renderer scenarios were rerun serially on both the clean b40fc705d base and Warning head 0e4733a5a, Windows x64, retry 0, one worker: **4/4 PASS on each**. The prior WSL baseline reproduced three of four failures; the fourth is not proven to fail on that baseline. Native results establish no reproduced Warning regression, not a proven cause of the earlier timing failures. Logs and exact clean receipts `warning-native-renderer-{b40fc705d,0e4733a5a}*`. Full Warning verify started in session 37133; privacy, notices and typecheck already passed, full test result outstanding.
+
+All four deltas remain identical after Part B acceptance, no duplicate upstream patch and no conflicts; current exact integration trees and refs in `queue-current-2b2df5ac-trees.json`. Every pair of the four candidates merges cleanly; changes outside tests are 9, 33, 18, 192 lines respectively. Pairwise receipt `native-queue-independence-receipt.json`. Author checker preview passes on all four. Separate native publication gate requires successful exact-head native full receipts (including SHA-256 of complete logs) and current integration receipts; no check waiver. No remaining candidate submitted yet.
+
+
 ## 2026-12-13 — queue execution checkpoint (12:42 Israel)
 
 This supersedes the 12:22 checkpoint. #2491 and #2492 remain accepted, author main 89845c8b4ac72e346f0b6b5c1ad99c20d0691eff at the last check.
