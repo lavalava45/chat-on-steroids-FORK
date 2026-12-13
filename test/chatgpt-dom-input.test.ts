@@ -375,6 +375,39 @@ describe('native Project entry readiness', () => {
     expect(clicks).toHaveBeenCalledTimes(1);
   });
 
+  it('uses the exact native Project new-chat button when the sidebar no longer has a home link', async () => {
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const sidebar = document.createElement('aside');
+    sidebar.innerHTML = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${entry.id}" data-app-action-sidebar-project-label="PaintPilot" role="button"><button type="button" aria-label="Project actions for PaintPilot" aria-haspopup="menu"></button><button type="button" aria-label="New chat in PaintPilot"></button></div>`;
+    document.body.prepend(sidebar);
+    const buttons = sidebar.querySelectorAll('button');
+    const menu = vi.fn(); buttons[0]!.addEventListener('click', menu);
+    const open = vi.fn(() => { dom.reconfigure({ url: projectUrl }); });
+    buttons[1]!.addEventListener('click', open);
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await entered).toBe(true);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(menu).not.toHaveBeenCalled();
+  });
+
+  it.each(['wrong-project', 'duplicate-row', 'disabled-button', 'user-draft'])('does not use the new Project button with %s', async scenario => {
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = scenario === 'user-draft' ? 'Keep my draft' : '';
+    const sidebar = document.createElement('aside');
+    const project = scenario === 'wrong-project' ? 'g-p-99999999888877776666555555555555' : entry.id;
+    const row = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${project}" data-app-action-sidebar-project-label="PaintPilot" role="button"><button type="button" aria-label="New chat in PaintPilot" ${scenario === 'disabled-button' ? 'disabled' : ''}></button></div>`;
+    sidebar.innerHTML = scenario === 'duplicate-row' ? row + row : row;
+    document.body.prepend(sidebar);
+    const open = vi.fn(); sidebar.querySelectorAll('button').forEach(button => button.addEventListener('click', open));
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await entered).toBe(false);
+    expect(open).not.toHaveBeenCalled();
+    if (scenario === 'user-draft') expect(box.textContent).toBe('Keep my draft');
+  });
+
   it('never uses an exact Project-home link rendered only inside a conversation turn', async () => {
     dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
     user('Earlier turn');
