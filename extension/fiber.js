@@ -3263,8 +3263,8 @@
   const PLUGIN_SCHEMA_READ_BYTES = 900000;
   const EXTERNAL_PLUGIN_SCHEMA_BYTES = 8 * 1024 * 1024 + 65536;
   function pluginSchemaBudget(external) {
-    return external ? { bytes: EXTERNAL_PLUGIN_SCHEMA_BYTES, nodes: EXTERNAL_PLUGIN_SCHEMA_BYTES } :
-      { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+    return external ? { bytes: EXTERNAL_PLUGIN_SCHEMA_BYTES, nodes: EXTERNAL_PLUGIN_SCHEMA_BYTES, external } :
+      { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000, external };
   }
   function schemaJsonBytes(value) {
     if (typeof value !== 'string') return String(value).length;
@@ -3305,12 +3305,12 @@
     const spend = bytes => { budget.bytes -= bytes; if (budget.bytes < 0) throw new Error('schema_bound'); };
     if (value === null) { spend(4); return null; }
     if (typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
-      spend(schemaJsonBytes(value)); return value;
+      spend(budget.external ? schemaJsonBytes(value) : typeof value === 'string' ? value.length * 3 + 2 : 32); return value;
     }
     if (!value || typeof value !== 'object') throw new Error('schema_shape');
     if (Array.isArray(value)) {
       if (value.length > budget.nodes) throw new Error('schema_bound');
-      spend(Math.max(0, value.length - 1) + 2);
+      spend((budget.external ? Math.max(0, value.length - 1) : value.length) + 2);
       const result = [];
       for (let i = 0; i < value.length; i++) {
         const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
@@ -3322,9 +3322,9 @@
     const keys = Object.keys(value);
     if (keys.length > budget.nodes) throw new Error('schema_bound');
     const result = Object.create(null);
-    spend(Math.max(0, keys.length - 1) + 2);
+    if (budget.external) spend(Math.max(0, keys.length - 1) + 2);
     for (const key of keys) {
-      spend(schemaJsonBytes(key) + 1);
+      spend(budget.external ? schemaJsonBytes(key) + 1 : key.length * 3 + 4);
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !('value' in descriptor)) throw new Error('schema_accessor');
       result[key] = copySchema(descriptor.value, budget, depth + 1);

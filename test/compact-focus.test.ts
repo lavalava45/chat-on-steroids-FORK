@@ -17,7 +17,7 @@ vi.mock('electron', () => ({
 
 const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { initSecretsPath, setSecret } = await import('../src/main/secrets.js');
-const { compactSession, resetBridgeForTests, setBrowserOpener, startBridge, stopBridge } = await import('../src/main/bridge.js');
+const { compactSession, resetBridgeForTests, setBrowserOpener, setBrowserPairingApprover, startBridge, stopBridge } = await import('../src/main/bridge.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableNow } = await import('../src/main/durable.js');
 const { initSessionStore, rebindSession, resetSessionStoreForTests } = await import('../src/main/session/store.js');
 const { resetRecorderForTests } = await import('../src/main/session/recorder.js');
@@ -27,7 +27,7 @@ const {
   resetContinuationsForTests,
   restoreContinuations
 } = await import('../src/main/session/continuation.js');
-const { BRIDGE_PROTOCOL } = await import('../src/main/version.js');
+const { APP_VERSION, BRIDGE_PROTOCOL } = await import('../src/main/version.js');
 
 const EXTENSION_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
 const CHAT_A = 'f0f00091-1111-4111-8111-111111111111';
@@ -46,6 +46,7 @@ function request(method: string, path: string, options: { body?: unknown; auth?:
   const payload = options.body === undefined ? null : JSON.stringify(options.body);
   const headers: Record<string, string> = {
     origin: EXTENSION_ORIGIN,
+    'x-extension-version': APP_VERSION,
     'x-extension-protocol': String(BRIDGE_PROTOCOL)
   };
   if (payload !== null) {
@@ -100,7 +101,10 @@ beforeEach(async () => {
   await setSecret('bridgeToken', '');
   token = null;
   setBrowserOpener(async () => {});
+  setBrowserPairingApprover(async () => true);
   const pair = await request('POST', '/pair', { auth: null });
+  expect(pair.status).toBe(200);
+  expect(pair.body.token).toEqual(expect.any(String));
   token = pair.body.token as string;
 });
 

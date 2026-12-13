@@ -6,7 +6,7 @@ import {
   initSessionStore,
   resetSessionStoreForTests
 } from '../src/main/session/store.js';
-import { prepareHandoff, resumeBootstrapMatches, resumeBootstrapText } from '../src/main/session/handoff.js';
+import { HandoffBudgetError, prepareHandoff, resumeBootstrapMatches, resumeBootstrapText } from '../src/main/session/handoff.js';
 import { resetWorkspaces, setWorkspaceFor } from '../src/main/workspace.js';
 import { MAX_CHATGPT_MESSAGE_CHARS } from '../src/shared/user-prompt.js';
 import type { ToolCallRecord } from '../src/shared/session.js';
@@ -218,7 +218,12 @@ describe('verified session snapshot in handoffs', () => {
     }
 
     const hugeBrief = 'TASK — Keep everything in budget.\n' + 'details '.repeat(14_000) + '\nNEXT — Finish up.';
-    const handoff = await prepareHandoff({ sessionId: session.id, text: hugeBrief });
+    // Keep the upstream snapshot bounds, but honor the fork's complete-or-refuse
+    // contract: an oversized brief must not silently lose user requirements.
+    await expect(prepareHandoff({ sessionId: session.id, text: hugeBrief })).rejects.toBeInstanceOf(HandoffBudgetError);
+    const fittingBrief = 'TASK — Keep everything in budget.\n' + 'details '.repeat(11_000) + '\nNEXT — Finish up.';
+    const handoff = await prepareHandoff({ sessionId: session.id, text: fittingBrief });
+    expect(handoff.text.startsWith(fittingBrief)).toBe(true);
     const bootstrap = resumeBootstrapText(handoff.text);
 
     expect(bootstrap.length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);

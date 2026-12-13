@@ -213,8 +213,14 @@ it('keeps the dense schema observation bounded and the Core node guard unchanged
   expect(await api.pluginRefreshView(props.connector.name)).toBeNull();
   props.connector.name = 'Chat On Steroids Plugins';
   (props.actions[0]!.params as any).properties.values.default = Array(150_001).fill(0);
-  expect(await api.pluginRefreshView(props.connector.name)).toBeNull();
+  expect((await api.pluginRefreshView(props.connector.name))?.tools[0].inputSchema.properties.values.default).toHaveLength(150_001);
   (props.actions[0]!.params as any).properties.values.default = Array(40_000).fill(12345678);
+  expect((await api.pluginRefreshView(props.connector.name))?.tools[0].inputSchema.properties.values.default).toHaveLength(40_000);
+  // External Plugins have a configurable publication budget; retain an actual
+  // hard observation boundary rather than the smaller upstream default.
+  (props.actions[0]!.params as any).properties.values.default = Array(8 * 1024 * 1024 + 65537);
+  expect(await api.pluginRefreshView(props.connector.name)).toBeNull();
+  (props.actions[0]!.params as any).properties.values.default = Array(950_000).fill(12345678);
   expect(await api.pluginRefreshView(props.connector.name)).toBeNull();
 });
 it.each([['Chat On Steroids Plugins', 2050], ['Chat On Steroids Core', 65]] as const)('retains the %s observation count guard', async (connector, count) => {
