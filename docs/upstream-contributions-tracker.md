@@ -1,5 +1,23 @@
 # Upstream contributions — current check 2026-12-13
 
+## 2026-12-13 — maintainer review follow-up and next queue (08:57 Israel)
+
+- [#2492](https://github.com/totec448-spec/chat-on-steroids/pull/2492): review fixed in `2124a4d497dbdb77372e19772688e042528b0b63` by preserving the last completed schema diagnostic across a pending final page-view observation. New fail-first regression, 661 focused tests and typecheck PASS; [thread reply](https://github.com/totec448-spec/chat-on-steroids/pull/2492#discussion_r4902779146). MERGED at `22b050416021111b0684f6390020dd3e4aa2047e`, 19/19 upstream checks SUCCESS.
+- [#2491](https://github.com/totec448-spec/chat-on-steroids/pull/2491): all seven threads addressed in a single fast-forward commit `a661d7e7b2ac43734df688815135da263910ef44` without force-push. Exact conversation/turn receipts, truthful revocation logs, fourth-attempt pickup, retained unsent draft identity, Stop count and serial outbox reads (including publishBrowserDecision), newer native question at authorization, and separate live/cold rebind assertions. Six fail-first assertions reproduced on previous head, one automatic-echo control; 1,260 focused/adjacent tests and typecheck PASS on new head. [Maintainer summary and thread replies](https://github.com/totec448-spec/chat-on-steroids/pull/2491#issuecomment-7667607027). Latest observed OPEN, 19/19 upstream checks SUCCESS. Earlier local full verify belongs to the previous head. #2493 already merged at `e58af3640e6e8206a7203ad5b7ad2487af7602ee`.
+
+### Next independent queue, not submitted
+
+| Candidate | Exact local head | Actual evidence / gate |
+|---|---|---|
+| Part B (agreed split of #2296, Part A #2347 accepted) | `348fb08832b163c78d91906daca8ce14418a7968` on e58af3640; equivalent range-diff on 22b050416: `56ce3d422eae3099bba321226ab5a4966a5681a3` | Resolved goal.ts and continuation.ts conflicts while preserving upstream pending-write ownership and serialized WAL. 9 fail-first / 4 controls; 2,229 focused tests and typecheck PASS on 348fb0883. Exact-head full verify running in WSL terminal 3619; no final result yet. Current merge-tree range-diff unchanged, current-base tests and runtime proof still required. |
+| Warning Dedup | `9e6a5ee7210ad7875cbf462ecc52ddb61792fac9` | Latest 22b050416 test-only baseline 2 FAIL; candidate 259 PASS. Full verify and independent runtime proof outstanding. |
+| Project Entry | `06fe148257a2b61d0b72cd2179657a71a13138d5` | Latest baseline 1 FAIL / 4 controls, candidate 262 PASS. English aria-label selector remains a portability risk; require proven native language-independent identity or appropriate localized proof before submission. |
+| Goal Plan Scope | `74ab170c0d44a13ac356a710560ff8a0dd6c67d7` | Latest baseline 2 FAIL / 1 control, candidate 184 PASS. Tests prove the prompt contract, not provider-model behavior; full verify and genuine workflow evidence outstanding. |
+| Refresh Retry & Custody | original `ee4478dc5` | Latest base 22b050416 conflicts in extension/content.js, bridge.ts and plugin-refresh.ts after #2492; adapt without losing accepted diagnostic changes or consumed-click custody. Not rebased or tested yet. |
+
+Evidence retained under `migration/pr-preparation-20261212/`: review-2491-* and review-2492-* logs/scripts/bundles, part-b-* logs/scripts/bundles, next-queue-22b050416.bundle, next-*-fail-first.log and next-*-focused.log. Exact heads saved in local prepare/review branches; no additional upstream PR opened. Main runtime/profile unchanged. The older status tables below are historical.
+
+
 ## 2026-12-13 — all seven independent PRs submitted
 
 Four accepted: #2475, #2476, #2477, #2479. The remaining three were submitted independently, non-draft, maintainer edits enabled; GitHub reports all three MERGEABLE. Author main at publication: `180c3ae88e716c244f75af67e40767f1a1709e52`.
