@@ -4451,10 +4451,20 @@ var CLF_DOM = (() => {
       const rows = [...document.querySelectorAll(`[data-sidebar-project-mode="chatgpt"][data-app-action-sidebar-project-row][data-app-action-sidebar-project-id="${entry.id}"]`)]
         .filter(row => !row.closest(`${OWN_SURFACES}, ${TURN}, [hidden], [aria-hidden="true"], [inert]`) && composerCssVisible(row));
       if (rows.length !== 1) return [];
-      const label = rows[0].getAttribute('data-app-action-sidebar-project-label');
-      return label ? [...rows[0].querySelectorAll('button[type="button"]')].filter(button =>
-        button.getAttribute('aria-label') === `New chat in ${label}` && !button.disabled &&
-        !button.closest('[hidden], [aria-hidden="true"], [inert], [aria-disabled="true"]') && composerCssVisible(button)) : [];
+      // The provider localizes this control's label. Its observed 16x16 compose
+      // glyph has two distinctive paths (open square and pencil). Require both,
+      // not just a non-menu button. A changed glyph or ambiguity fails closed.
+      return [...rows[0].querySelectorAll('button[type="button"][aria-label]:not([aria-haspopup])')].filter(button => {
+        if (button.disabled || !button.getAttribute('aria-label')?.trim() ||
+            button.closest('[hidden], [aria-hidden="true"], [inert], [aria-disabled="true"]') || !composerCssVisible(button) ||
+            button.closest('[data-app-action-sidebar-project-id]') !== rows[0]) return false;
+        const icons = button.querySelectorAll('svg');
+        if (icons.length !== 1 || icons[0].querySelector('use')) return false;
+        const paths = icons[0].querySelectorAll('path');
+        return paths.length === 2 &&
+          paths[0].getAttribute('d')?.startsWith('M6.33325 1.88379C6.58178 1.88379 6.78345 2.08546') &&
+          paths[1].getAttribute('d')?.startsWith('M10.8948 2.375C11.6494 1.63227 12.8628 1.63698');
+      });
     };
     return new Promise(resolve => {
       let clicked = false, done = false, lastObservation = 'source-not-ready', residueClears = 0, sourceResidueClears = 0;

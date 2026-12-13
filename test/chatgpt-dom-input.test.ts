@@ -375,11 +375,13 @@ describe('native Project entry readiness', () => {
     expect(clicks).toHaveBeenCalledTimes(1);
   });
 
-  it('uses the exact native Project new-chat button when the sidebar no longer has a home link', async () => {
+  // Native sidebar compose icon; only the identifying path prefixes are needed.
+  const composeIcon = '<svg><path d="M6.33325 1.88379C6.58178 1.88379 6.78345 2.08546 6.78345 2.33398"/><path d="M10.8948 2.375C11.6494 1.63227 12.8628 1.63698 13.6116 2.38574"/></svg>';
+  it.each(['New chat in Sample project', 'Neuer Chat in Beispielprojekt', 'Новый чат в проекте'])('uses the exact native Project new-chat button regardless of label (%s)', async label => {
     dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
     box.textContent = '';
     const sidebar = document.createElement('aside');
-    sidebar.innerHTML = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${entry.id}" data-app-action-sidebar-project-label="PaintPilot" role="button"><button type="button" aria-label="Project actions for PaintPilot" aria-haspopup="menu"></button><button type="button" aria-label="New chat in PaintPilot"></button></div>`;
+    sidebar.innerHTML = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${entry.id}" data-app-action-sidebar-project-label="Sample project" role="button"><button type="button" aria-label="Project actions for Sample project" aria-haspopup="menu"></button><button type="button" aria-label="${label}">${composeIcon}</button></div>`;
     document.body.prepend(sidebar);
     const buttons = sidebar.querySelectorAll('button');
     const menu = vi.fn(); buttons[0]!.addEventListener('click', menu);
@@ -392,12 +394,13 @@ describe('native Project entry readiness', () => {
     expect(menu).not.toHaveBeenCalled();
   });
 
-  it.each(['wrong-project', 'duplicate-row', 'disabled-button', 'user-draft'])('does not use the new Project button with %s', async scenario => {
+  it.each(['wrong-project', 'duplicate-row', 'disabled-button', 'user-draft', 'unknown-glyph', 'menu-glyph', 'duplicate-button', 'hidden-button'])('does not use the new Project button with %s', async scenario => {
     dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
     box.textContent = scenario === 'user-draft' ? 'Keep my draft' : '';
     const sidebar = document.createElement('aside');
     const project = scenario === 'wrong-project' ? 'g-p-99999999888877776666555555555555' : entry.id;
-    const row = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${project}" data-app-action-sidebar-project-label="PaintPilot" role="button"><button type="button" aria-label="New chat in PaintPilot" ${scenario === 'disabled-button' ? 'disabled' : ''}></button></div>`;
+    const button = `<button type="button" aria-label="New chat in Sample project" ${scenario === 'disabled-button' ? 'disabled' : scenario === 'menu-glyph' ? 'aria-haspopup="menu"' : scenario === 'hidden-button' ? 'hidden' : ''}>${scenario === 'unknown-glyph' ? '<svg><path d="M0 0"/></svg>' : composeIcon}</button>`;
+    const row = `<div data-sidebar-project-mode="chatgpt" data-app-action-sidebar-project-row data-app-action-sidebar-project-id="${project}" data-app-action-sidebar-project-label="Sample project" role="button">${button}${scenario === 'duplicate-button' ? button : ''}</div>`;
     sidebar.innerHTML = scenario === 'duplicate-row' ? row + row : row;
     document.body.prepend(sidebar);
     const open = vi.fn(); sidebar.querySelectorAll('button').forEach(button => button.addEventListener('click', open));
