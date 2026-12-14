@@ -11,8 +11,9 @@
 | Warning Deduplication #2506, Named Goal Part B #2496 | Уже в upstream. Не накладывать повторно. |
 | Refresh Retry & Custody #2510 | Уже в upstream (`564ee5c17`). В интеграции действуют его привязка Retry к публикации, уведомление UI и проверка нативного туннеля для смены App ID. Сохранены локальные проверки окна обслуживания, точного подтверждения и увеличенного лимита внешних Plugins. |
 | Goal Plan Scope #2508 | Локальная реализация сохранена. Maximapple отложил PR до своей доработки повторного запроса Goal. |
-| Project Entry #2438 | Открыт PR @altervantis. В FORK сохранён ранее проверенный локальный fallback точного Project ID. |
-| Очередь Send #2536 | Исправление FORK `2e3a65754` сохранено; `2f1dfcdc6` добавляет совместимую дельту нового pickup-clock из `118a3aa6b` (675 целевых тестов PASS). Отдельные замечания PR о preparation budget и A→B→A остаются открыты. |
+| Project Entry #2438 | MERGED в `92b5b2933`; tracking upstream `585729543` получен. В пока не обновлённом canonical FORK сохранён проверенный локальный fallback точного Project ID. При следующей интеграции проверить parity и заменить эквивалентную часть. |
+| Очередь Send #2536 | MERGED в `bc1de08da`; canonical FORK `2f1dfcdc6` уже содержит совместимую дельту pickup-clock из `118a3aa6b` (675 целевых тестов PASS). Merge не доказывает закрытие всех пограничных сценариев; при интеграции сохранить FORK-specific custody. |
+| Compact & Resume: source receipt / journal handoff | Локальный `073fef7fe` от `585729543` и зависимый `a04c81b05`; пять fail-first отказов закрыты в кандидатах. 21 Bridge, 105 Continuation, 7 journal repro, 25 Resume PASS, typecheck PASS. Новые 3 прямых теста PASS в FORK. Не опубликованы; не отправлять второй до первого. |
 | DIL handoff / mounted editor / Refresh marker | Независимые локальные кандидаты `8849364f3`, `27ebe53b5`, `caaedec98` от `c6602bf934`. Fail-first и 18/37/184 целевых тестов PASS. Не опубликованы. |
 | Refresh maintenance hold/epoch | Вынесено существующее владение в `plugins/refresh-publication-fence.ts`; журнал, scope и click fences сохранены, 158 Refresh tests PASS. Полная минимизация оставшегося Refresh не доказана. |
 | Core MCP `session_stop_status` и Photoshop Host Stop | Исключены из будущих FORK-сборок по решению владельца. Штатные Stop/Block, права проектов и Guard PaintPilot сохраняются. |

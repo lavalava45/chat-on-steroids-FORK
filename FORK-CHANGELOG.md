@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-14 — Independent source receipt and dependent journal capture candidates
+
+- Fetched `585729543` with #2536 and #2438 merged, without changing canonical integrated upstream. Two local candidate commits `073fef7fe`, `a04c81b05` isolate recorded source custody and completed journal capture. Fail-first 2+3; candidate Bridge 21, Continuation 105, journal repro 7, Resume 25 PASS, typecheck PASS. Corrected the Resume duplicate-capture test to require exactly one native placement and no OS opening. See audit for the prior failed checks and actual dependency.
+- Added three direct cold-restore and duplicate-marker regression tests to canonical FORK; 3/3 PASS. Production unchanged; preserve existing handoff validation, Stop/Block and Recorder provenance. No package, full verify, live acceptance or GitHub publication.
+
 ## 2026-12-14 — Residual comparison and maintenance boundary
 
 - On exact upstream 2.1.60 `c6602bf934`, reproduced remaining compaction/DIL/editor/Refresh-control counterexamples. Created three independent local candidate commits `8849364f3`, `27ebe53b5`, `caaedec98` with fail-first and 18/37/184 targeted tests PASS. No fork-only Recorder/Goal/maintenance changes in those candidates. Full verification and live proof remain open.

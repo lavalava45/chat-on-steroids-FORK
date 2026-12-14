@@ -1,5 +1,20 @@
 # Обратный аудит COS-FORK: upstream как основной владелец
 
+## 14.12.2026 — source receipt and journal handoff extraction
+
+Fetched upstream `585729543e6f5efe936bc7ccebd8040108507369`: #2536 merged via `bc1de08da`, #2438 via `92b5b2933`; Compact & Resume/Recorder source unchanged from `c6602bf934`. Canonical FORK still based on 2.1.60 `c6602bf934`; this fetch is not an integration or package update. Do not replay the newly accepted PRs mechanically; compare FORK-only differences at the next integration.
+
+| Candidate | Exact commit | Base | Production / total changed lines | Evidence |
+|---|---|---|---:|---|
+| `audit/pr-source-receipt-v260` | `073fef7fe3f616ae6d67cce9e67c4e6ea7bc1f5d` | `585729543` | 146 / 246 | 2 baseline FAIL; 8 Bridge PASS, 105 Continuation PASS, typecheck PASS |
+| `audit/pr-journal-handoff-v260` | `a04c81b0511e5c9fb93cd5ddce53c5395fa17ac4` | `073fef7fe` (depends on source receipt) | 192 / 292 | 3 FAIL + 1 control PASS on first candidate; 21 Bridge PASS, 105 Continuation PASS, 7 journal repro PASS, 25 Resume PASS after exact placement assertion, typecheck PASS |
+
+Source receipt: share exact marker admission in the session write queue, disallow release/re-dispatch after a recorded marker, retain the first durable `askedAt` in the released state across restart, accept a late receipt only with a unique canonical marker. Initial extra unit fixture did not write the marker to the intended session; replaced it with `upsertMessageEvent` plus explicit readback. Then the released-after-restart case still failed until the existing FORK restore condition was transferred. Three direct custody tests (armed/released cold restore, duplicate markers) now pass both candidate and FORK. No new saved field.
+
+Journal capture: /events and existing pickup may reconcile a completed current response. The source checkpoint, journal revision and current policy must still hold when the WAL commits. Preserve exact native placement for a later /compact checkpoint or existing maintenance; call-local collector replaces the shared mutable collector. The test `resume.test.ts` originally demanded one OS open even for concurrent source-page captures. Exact upstream isolated PASS, candidate initially FAIL on `opened.length`; strengthened the assertion to require one stored brief, one command, exactly one returned placement with that command ID and source chat, zero OS opens. Full named Resume file then 25/25 PASS. This is a deliberate transport contract correction, not suppressed failure. The journal-only shortfall leaves the ticket intact; the page's existing refusal path is retained. New-question-during-save and cancelled/newer-question controls passed. Existing upstream handoff size policy retained in the upstream candidate; FORK's complete-or-refuse policy unchanged.
+
+All five previously reproduced failures are covered by these two local commits. The second must follow the first, not be presented as a fully independent PR. No fork-only `recorder.ts` request/turn provenance, PaintPilot, Goal/After Goal, trace, or maintenance policy imported; those consumers remain separate. No further generic Recorder defect independently proved. No full verify, CI, real provider or packaged/live acceptance, no push/PR. Tests on native Windows Node 22.23.5, one worker, isolated private directories and ephemeral test Bridge, no retries. Evidence `migration/audit-compaction-20261214/` (`receipt-*.log`, `journal-*.log`, `fork-receipt-regressions.log`, both commit JSON receipts and patches). Earlier failed runs retained and not counted as passes.
+
 ## 14.12.2026 — сравнительный проход после P0 Send
 
 Canonical upstream `c6602bf934`, FORK before comparison `2f1dfcdc6`. The latter fixes the compatible #2536 `118a3aa6b` pickup-clock delta (292 input + 383 adjacent PASS, typecheck PASS). Separate preparation-budget/A→B→A review issues remain open. No live/profile/package/remote mutations.
