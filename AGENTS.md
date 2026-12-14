@@ -1207,6 +1207,21 @@ the same `projects:color` owner; choices wait while a save is pending), Hide sec
 shows off and disabled while Settings turns the shield off everywhere) and Remove. A chat's
 menu: Rename and Open in browser, Block/Release and, in strict mode, Trust/Untrust, then Remove;
 the Unattributed row offers only its app-wide Block/Allow (never in strict mode) and Remove.
+A chat that a browser has open in a tab carries a quiet globe mark on its row (`sess-tab-mark`, an image with the label
+"Open in a browser tab", also in the row's tooltip), and its menu item is labelled "Show browser tab" (tooltip "Show this chat's browser tab") instead of
+"Open in browser", whose tooltip an unmarked row keeps (#1975, #1973). That label and tooltip apply only while the selected
+browser is not the CoS one (an unset choice is Chrome): `openChats` merges every browser, but with CoS selected the
+action opens the chat in CoS and cannot raise another browser's tab, so the item keeps its generic text and the mark stays.
+`refreshRowMenu` also re-reads every item's label and tooltip, in place (the same button nodes, so keyboard focus stays),
+so an open chat menu follows the mark when the open-tab set changes. The expiry check for a browser that went quiet is
+scheduled from the earliest counted browser's deadline, not from the last report, and membership and deadline use one clock
+sample. Stopping the bridge forgets every browser's report (and tells the app), so a restart never brings a stale inventory back; a `/status` report that began before a stop or restart (its body still arriving) is dropped, by the bridge lifecycle epoch captured at the very start of the request handler (before authentication). The action is unchanged: `openSessionChat` shows the chat's open tab through the extension and
+opens the chat when there is none, in the CoS browser or in the chosen external one. The mark's source is
+`BridgeStatus.openChats`: the conversation ids that browsers reported
+open on their last maintenance pass, if that report is within `OPENING_CUSTODY_MS` (`browserInventoryAt`, refreshed by an inventory report only, never by a GET or another request) (`browserChats`, the same report the repair and custody rules read), sorted and capped at
+2,000. The main process pushes state only when that set changes, and once more a minute after the last report so a
+browser that quit does not leave marks behind. It is display only and carries ids, never titles or page text; a main
+process that sends none marks nothing.
 Choosing an item gives focus back to the row's button before the action runs, so a color save's
 repaint keeps it there unless the user moved focus meanwhile; an action that moves focus
 (renaming, a new chat's field) still does.
@@ -5806,6 +5821,10 @@ as words: `conversationIdFromChatUrl` (`src/shared/chat-url.ts`, the same rule a
 not a sidebar field: the magnifier at the end of the app name's row, ⌘K (macOS) / Ctrl+K (except
 inside the terminal) and View → Search Chats open it. Empty, it lists up to 30 recent chats (helpers,
 sub-agents and diagnostics rows left out); it keeps one size while typing and fades in and out.
+The dialog has a "Prime chats" toggle (`#chatSearchPrime`, #1985): while it is pressed the renderer asks with
+`primeOnly: true` (`sessions:search` accepts only `query` and that optional boolean), and `searchSessions` leaves out
+every chat whose origin is `worker` (helpers are always left out) and counts only the chats it covers in `indexed` and
+`total`; indexing itself still reads every chat. It is off each time the dialog opens and is not saved.
 Only a successful index build is marked current. A failed build stays pending (`indexed < total`)
 and later searches (including dialog polls) retry it at most once every 30 seconds for the same
 chat stamp. A changed stamp is tried immediately. The in-memory cooldown is cleared after success,
@@ -6481,6 +6500,17 @@ use for one publication; the caller may confirm it only after a successful provi
 Explicit request primitives bind `requestedVersion`, `requestedFromVersion`, requested tunnel
 and optional first schema, retain claimed/manual custody, and reserve at most one durable startup
 attempt per accepted round. These primitives do not change automatic preferences or install apps.
+Restart can renew failed inspection custody while a publication is absent; a consumed
+click can only be reobserved with the same live scope and App ID. Optional durable
+`readOnlyRound` preserves the inspection phase after observation ends; `parkedByBuild`
+limits automatic inspection recovery to one round per newly shipped companion build.
+Deferred explicit requests during debounce are bound to the exact live publication generation;
+transient schemas and process restarts cannot borrow an abandoned request. Restart refuses a
+revoked publication-bound grant for an unclaimed click. Ordinary same-schema inspection debt can still wait while its
+publication is unavailable. Only explicit manual
+recreation may observe a replacement App ID, requiring full declaration equality and owned
+native tunnel proof. Manual tunnels may reobserve the bound App ID. No recreation or
+observation grants a new click.
 
 | Receipt | Readiness evidence | Refresh authority |
 | --- | --- | --- |
@@ -7391,6 +7421,9 @@ the package preserves userData. Synchronize package/main/extension versions deli
 a bundler. `electron-builder.yml` puts executable tunnel/rg, extension and required native
 payloads outside asar. `extension-path.ts` transactionally mirrors the packaged extension to
 stable `userData/extension`, never an ephemeral AppImage mount.
+Interrupted in-place recovery of an unmarked legacy extension uses the durable sibling
+`userData/extension.recovery-incomplete` to refuse mixed bytes across lookups/restarts;
+clear it only after completed recovery or proof that the original legacy tree was unchanged.
 `stage-firefox-extension.mjs` can manually derive a Firefox test tree from that same canonical
 extension: it changes only the Gecko manifest packaging shape and carries the shared runtime bytes.
 `npm run extension:firefox:stage` is developer/testing tooling only. Stable release planning,

@@ -49,7 +49,17 @@ const publicationSuspended = new Set<PluginSurface>();
 const publicationEpochs = new Map<PluginSurface, object>();
 // A same-build request made during debounce belongs to this live publication
 // generation, not a later recurrence of its hash or an unproven restart.
-const deferredExplicit = new Map<PluginSurface, { publication: PluginPublication; rowId: string }>();
+type DeferredRequest = { publication: PluginPublication; rowId: string };
+type DeferredTransfer = { request: DeferredRequest; nextRowId: string };
+const deferredExplicit = new Map<PluginSurface, DeferredRequest>();
+function commitDeferredTransfers(transfers: DeferredTransfer[]): void {
+  for (const { request, nextRowId } of transfers) {
+    const { publication } = request;
+    if (deferredExplicit.get(publication.surface) === request && currentPublication(publication.surface) === publication) {
+      deferredExplicit.set(publication.surface, { publication, rowId: nextRowId });
+    }
+  }
+}
 const responding = new Map<PluginSurface, PluginPublication>();
 const runId = randomUUID();
 const scope = (surface: PluginSurface) => connectorTunnelKey(getConfig(), surface) ?? `unbound:${getConfig().tunnel.kind}:${getConfig().tunnel.profileId ?? 'default'}:${surface}`;
@@ -62,6 +72,14 @@ const requestedHere = (row: Row) => row.requestedVersion === APP_VERSION && (row
     (deferredExplicit.get(row.surface)?.rowId === row.id &&
       deferredExplicit.get(row.surface)?.publication === currentPublication(row.surface) &&
       currentPublication(row.surface)?.schemaId === row.requestedSchemaId));
+const unclaimedScopedRequest = (row: Row) => row.requestedSchemaId === row.schemaId &&
+  !row.attempted && !row.observe && !row.readOnlyRound && !row.manual;
+type RefreshReceiptAction = 'claim' | 'manual' | 'complete' | 'fail';
+function retainsScopedRequest(row: Row, action: RefreshReceiptAction): boolean {
+  if (!unclaimedScopedRequest(row) || requestedHere(row)) return true;
+  logInfo(`plugin refresh receipt refused surface=${row.surface} action=${action} reason=publication-grant-revoked`);
+  return false;
+}
 const legacyCheckCurrent = (row: Row) => !row.requestedSchemaId ||
   (requestedHere(row) && row.requestedSchemaId === currentPublication(row.surface)?.schemaId);
 const requestPending = (row: Row) => row.requestedAfterMaintenance === true || row.requestedFromVersion !== APP_VERSION || row.observe ||
@@ -157,8 +175,10 @@ function remember(current: Row[]): void {
 }
 async function save(current: Row[]): Promise<void> { await writeDurableNow('plugin-refresh', current); remember(current); }
 /** A new inspection round, never a new claim on an already consumed click. */
-function clearInspectionFailure(row: Row): void {
+function clearInspectionFailure(row: Row, transfers: DeferredTransfer[]): void {
+  const request = row.requestedSchemaId && requestedHere(row) ? deferredExplicit.get(row.surface) : undefined;
   row.id = randomUUID();
+  if (request) transfers.push({ request, nextRowId: row.id });
   if (row.attempted || row.observe || row.manual) row.readOnlyRound = true;
   delete row.error; delete row.failure; delete row.failures; delete row.parked; delete row.parkedBy; delete row.parkedByBuild;
 }
@@ -183,6 +203,7 @@ async function rows(): Promise<Row[]> {
   // Legacy fail() marked discovery failures as clicks. A real claim always commits a
   // concrete appId, so null proves these rows never crossed the refresh boundary.
   let repaired = false;
+  const transfers: DeferredTransfer[] = [];
   for (const row of result) if (row.attempted && row.appId === null) {
     row.attempted = false; delete row.error; delete row.failure; repaired = true;
   }
@@ -190,10 +211,13 @@ async function rows(): Promise<Row[]> {
   // because the extension could not read ChatGPT's new plugin page, and without a schema change
   // or a manual Restart the update that learned to read it would never have been tried.
   for (const row of result) if (row.parked && row.parkedBy !== APP_VERSION) {
-    clearInspectionFailure(row); repaired = true;
+    clearInspectionFailure(row, transfers); repaired = true;
     logInfo(`plugin refresh unparked surface=${row.surface} for app ${APP_VERSION}`);
   }
-  if (repaired) await save(result);
+  if (repaired) {
+    await save(result);
+    commitDeferredTransfers(transfers);
+  }
   return result;
 }
 function canonical(value: unknown): string {
@@ -392,11 +416,14 @@ export function rearmPluginRefresh(surface: PluginSurface): Promise<boolean> {
       wakeBrowserWork();
       return true;
     }
+    if (row.requestedSchemaId && !requestedHere(row)) return refuse('publication-grant-revoked');
     // A Restart can finish while its tunnel is reconnecting. Preserve the exact
     // unclaimed inspection debt; a later publication still has to match scope/schema.
     if (!publication && !(row.parked || (row.error && row.failure === 'inspection'))) return refuse('no-publication');
-    clearInspectionFailure(row);
+    const transfers: DeferredTransfer[] = [];
+    clearInspectionFailure(row, transfers);
     await save(current);
+    commitDeferredTransfers(transfers);
     logInfo(`plugin refresh retry queued surface=${surface} publication=${publication ? 'live' : 'deferred'} schema=${row.schemaId.slice(0, 12)}`);
     changed();
     wakeBrowserWork();
@@ -416,18 +443,19 @@ export function confirmedPluginSchemas(): Partial<Record<PluginSurface, string>>
 }
 /** Bind an explicit request to an actual reconciled publication. Never restore
  * a spent click when the stable declaration is the same one as before. */
-function bindExplicitRound(row: Row, publication?: PluginPublication): void {
+function bindExplicitRound(row: Row, publication: PluginPublication, transfers: DeferredTransfer[]): void {
   delete row.requestedAfterMaintenance;
-  if (legacyIdentity(row)) row.requestedSchemaId = publication?.schemaId;
+  if (legacyIdentity(row)) row.requestedSchemaId = publication.schemaId;
   else delete row.requestedSchemaId;
   if (legacyIdentity(row) || row.manual || row.attempted || row.readOnlyRound || row.completedSchemaId === row.schemaId) {
     row.id = randomUUID(); row.observe = true; row.readOnlyRound = true;
-  } else clearInspectionFailure(row);
+  } else clearInspectionFailure(row, transfers);
 }
 
 /** App IDs are stable connector identities. The browser must prove current installation. */
-function reconcileRows(current: Row[], bindHeld = true): boolean {
+function reconcileRows(current: Row[], bindHeld = true): { changed: boolean; transfers: DeferredTransfer[] } {
   let changed = false;
+  const transfers: DeferredTransfer[] = [];
   for (const publication of publications.values()) {
     if (currentPublication(publication.surface) !== publication || publicationSuspended.has(publication.surface)) continue;
     const stored = current.find(row => row.surface === publication.surface);
@@ -449,7 +477,7 @@ function reconcileRows(current: Row[], bindHeld = true): boolean {
       (!!stored.parked || stored.completedSchemaId !== stored.schemaId || (!!stored.error && stored.failure !== 'inspection'));
     if (superseded) logInfo(`plugin refresh starts over surface=${publication.surface}: an old build's receipt for an earlier schema failed`);
     if (stored && legacyIdentity(stored) && !superseded) {
-      if (heldRequest) { bindExplicitRound(stored, publication); changed = true; }
+      if (heldRequest) { bindExplicitRound(stored, publication, transfers); changed = true; }
       // A disconnected explicit request can adopt its first live publication once.
       if (stored.observe && requestedHere(stored) && !stored.requestedSchemaId) {
         stored.requestedSchemaId = publication.schemaId; changed = true;
@@ -458,7 +486,15 @@ function reconcileRows(current: Row[], bindHeld = true): boolean {
     }
     const found = stored?.tunnelKey === scope(publication.surface) ? stored : undefined;
     if (found?.schemaId === publication.schemaId) {
-      if (heldRequest) { bindExplicitRound(found, publication); changed = true; }
+      if (heldRequest) { bindExplicitRound(found, publication, transfers); changed = true; }
+      if (found.requestedSchemaId && !requestedHere(found) &&
+          found.requestedVersion === APP_VERSION && found.requestedFromVersion === APP_VERSION) {
+        // A later automatic round gets its own receipt, never the revoked explicit grant.
+        if (unclaimedScopedRequest(found)) found.id = randomUUID();
+        delete found.requestedSchemaId; delete found.requestedVersion; delete found.requestedFromVersion;
+        delete found.requestedTunnelKey; delete found.requestedStartupVersion; changed = true;
+        logInfo(`plugin refresh dropped explicit request surface=${found.surface}: publication changed`);
+      }
       if (found.requestedVersion === APP_VERSION && found.requestedFromVersion !== APP_VERSION) {
         found.requestedFromVersion = APP_VERSION; changed = true;
       }
@@ -472,24 +508,29 @@ function reconcileRows(current: Row[], bindHeld = true): boolean {
     const next: Row = { surface: publication.surface, tunnelKey: scope(publication.surface), observe: false, schemaId: publication.schemaId, id: randomUUID(), appId: found?.appId ?? null, completedSchemaId: unconfirmed ? null : found?.completedSchemaId ?? null, verifiedRun: unconfirmed ? undefined : found?.verifiedRun, attempted: false, manual: false };
     // A requested app update may introduce new schemas on restart. Adopt those once; a later
     // settings edit in the same build must not borrow Update all's one-shot authorization.
-    if (found?.requestedVersion && (!found.schemaId || found.requestedVersion !== APP_VERSION || found.requestedFromVersion !== APP_VERSION ||
-      (requestedHere(found) && found.requestedSchemaId === publication.schemaId))) {
+    const carried = found && found.requestedSchemaId === publication.schemaId && requestedHere(found)
+      ? deferredExplicit.get(found.surface) : undefined;
+    if (found?.requestedVersion && (!found.schemaId || found.requestedVersion !== APP_VERSION || found.requestedFromVersion !== APP_VERSION || carried)) {
       next.requestedVersion = found.requestedVersion;
       next.requestedFromVersion = found.requestedVersion === APP_VERSION ? APP_VERSION : found.requestedFromVersion;
       next.requestedTunnelKey = found.requestedTunnelKey;
       next.requestedStartupVersion = found.requestedStartupVersion;
+      if (carried) {
+        next.requestedSchemaId = publication.schemaId;
+        transfers.push({ request: carried, nextRowId: next.id });
+      }
     }
     if (heldRequest && stored) {
       next.requestedVersion = stored.requestedVersion;
       next.requestedFromVersion = stored.requestedFromVersion;
       next.requestedTunnelKey = stored.requestedTunnelKey;
       next.requestedStartupVersion = stored.requestedStartupVersion;
-      bindExplicitRound(next, publication);
+      bindExplicitRound(next, publication, transfers);
     }
     if (stored) current[current.indexOf(stored)] = next; else current.push(next);
     changed = true;
   }
-  return changed;
+  return { changed, transfers };
 }
 /** An explicit round does not enable the automatic preference or retry an ambiguous click. */
 export function requestPluginRefreshes(version: string, surfaces: PluginSurface[] = [...new Set([...publications.keys(), ...publicationSuspended])]): Promise<void> {
@@ -499,8 +540,8 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
     const current = await rows();
     // Binding a held request is the job of the pending-work transaction.
     // An unrelated explicit request must not consume that deferred intent.
-    reconcileRows(current, false);
-    const deferred = new Map<PluginSurface, { publication: PluginPublication; rowId: string }>();
+    const { transfers } = reconcileRows(current, false);
+    const deferred = new Map<PluginSurface, DeferredRequest>();
     for (const surface of surfaces) if (!current.some(row => row.surface === surface && (row.tunnelKey === scope(surface) || legacyIdentity(row)))) {
       const next: Row = { surface, tunnelKey: scope(surface), observe: false, schemaId: '', id: randomUUID(), appId: null, completedSchemaId: null, attempted: false, manual: false };
       const index = current.findIndex(row => row.surface === surface);
@@ -531,15 +572,25 @@ export function requestPluginRefreshes(version: string, surfaces: PluginSurface[
         deferred.set(row.surface, { publication, rowId: row.id });
         continue;
       }
-      delete row.requestedSchemaId;
+      if (target === APP_VERSION && legacyIdentity(row)) row.requestedSchemaId = currentPublication(row.surface)?.schemaId;
+      else delete row.requestedSchemaId;
       delete row.requestedStartupVersion;
+      if (target === APP_VERSION && (legacyIdentity(row) || row.manual || row.attempted || row.readOnlyRound || row.completedSchemaId === row.schemaId)) {
+        // A fresh explicit observation may open its own helper after the old one was closed.
+        // Keep the consumed click/manual flags: a new page identity grants no new Refresh.
+        row.id = randomUUID(); row.observe = true; row.readOnlyRound = true; row.requestedVersion = target; row.requestedFromVersion = APP_VERSION; continue;
+      }
       row.requestedVersion = target; row.requestedFromVersion = APP_VERSION;
-      if (target === APP_VERSION) bindExplicitRound(row, publication);
+      if (target === APP_VERSION) {
+        clearInspectionFailure(row, transfers);
+      }
     }
     await save(current);
+    commitDeferredTransfers(transfers);
     for (const surface of surfaces) {
       const entry = deferred.get(surface);
-      if (entry) deferredExplicit.set(surface, entry); else deferredExplicit.delete(surface);
+      if (entry && currentPublication(surface) === entry.publication) deferredExplicit.set(surface, entry);
+      else deferredExplicit.delete(surface);
     }
     changed();
     if (target === APP_VERSION) wakeBrowserWork();
@@ -554,7 +605,8 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
       return row.requestedAfterMaintenance && requestedHere(row) && publication
         ? [{ before: structuredClone(row), publication, epoch: publicationEpochs.get(row.surface) }] : [];
     });
-    let changed = reconcileRows(current);
+    const { changed: reconciled, transfers } = reconcileRows(current);
+    let updated = reconciled;
     // The bridge supplies a build only for the actual companion matching this
     // app's shipped extension. A same-version rebuild can fix a parked reader.
     // Reopen only unfinished pre-claim inspection, once per build, after scope
@@ -564,14 +616,14 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
         row.failure !== 'inspection' || row.completedSchemaId === row.schemaId ||
         row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId ||
         row.parkedByBuild === extensionBuild) continue;
-      clearInspectionFailure(row);
+      clearInspectionFailure(row, transfers);
       // Reserve the retry for this build before handing work out. A late failure
       // from another companion must not grant repeated retries of this build.
       row.parkedByBuild = extensionBuild;
-      changed = true;
+      updated = true;
       logInfo(`plugin refresh unparked surface=${row.surface} for extension build ${extensionBuild}`);
     }
-    if (changed) {
+    if (updated) {
       // Binding the deferred intent is also a durable admission boundary.
       // If another hold wins while we write, no helper was issued: retain
       // that same user request for the next settled publication.
@@ -587,6 +639,8 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
       }
       if (restored) { await save(current); wakeBrowserWork(); }
       if (failed) throw writeError;
+      commitDeferredTransfers(transfers);
+      changed();
       logInfo(`plugin refresh pending observed ${current.filter(row => !row.manual && row.completedSchemaId !== row.schemaId).map(row => `surface=${row.surface} schema=${row.schemaId.slice(0, 12)} dueInMs=${Math.max(0, (settling.get(row.surface)?.readyAt ?? 0) - Date.now())}`).join(' ')}`);
     }
     return current.flatMap(row => {
@@ -598,7 +652,7 @@ export function pendingPluginRefreshes(automatic = true, extensionBuild: string 
         // An observation must rediscover this enrolled app in the installed list; dropping its
         // identity makes other proven aliases on the same surface look like competing targets.
         ? [{ ...structuredClone(publication), id: row.id, appId: row.appId, ...(row.observe ? { observeOnly: true } : {}),
-          ...(row.observe && row.manual && requestedHere(row) ? { manualRecreation: true } : {}) }] : [];
+          ...(row.observe && row.manual && requestedHere(row) && scope(row.surface).startsWith('openai:') ? { manualRecreation: true } : {}) }] : [];
     });
   });
 }
@@ -625,16 +679,20 @@ function enrolls(row: Row, publication: PluginPublication, input: Enrollment): b
   if (enrollable(input.tools, publication)) return true;
   return typeof input.tunnelId === 'string' && input.tunnelId.length > 0 && input.ownsTunnel?.(row.surface, input.tunnelId) === true;
 }
-function provesLegacyTunnel(row: Row, input: Identity & Enrollment): boolean {
-  return row.appId === input.appId && !!input.tunnelId &&
+function provesOwnedNativeTunnel(row: Row, input: Enrollment): boolean {
+  return !!input.tunnelId &&
     scope(row.surface) === `openai:${getConfig().tunnel.profileId ?? 'default'}:${input.tunnelId}` &&
     input.ownsTunnel?.(row.surface, input.tunnelId) === true;
 }
-function exact(current: Row[], identity: Identity, allowLegacy = false): Row | undefined {
+function provesLegacyTunnel(row: Row, input: Identity & Enrollment): boolean {
+  return row.appId === input.appId && provesOwnedNativeTunnel(row, input);
+}
+function exact(current: Row[], identity: Identity, action: RefreshReceiptAction, allowLegacy = false): Row | undefined {
   if (!app.safeParse(identity.appId).success) return;
   return current.find(row => row.id === identity.id && !publicationSuspended.has(row.surface) &&
     !(row.requestedAfterMaintenance && requestedHere(row)) && !!currentPublication(row.surface) &&
-    ((allowLegacy && legacyIdentity(row) && legacyCheckCurrent(row)) || (row.tunnelKey === scope(row.surface) && currentPublication(row.surface)?.schemaId === row.schemaId)) &&
+    ((allowLegacy && legacyIdentity(row) && legacyCheckCurrent(row)) || (row.tunnelKey === scope(row.surface) && currentPublication(row.surface)?.schemaId === row.schemaId &&
+      retainsScopedRequest(row, action))) &&
     (settling.get(row.surface)?.readyAt ?? 0) <= Date.now());
 }
 /** A rejected, not-yet-issued claim can restore the original authority. A
@@ -677,8 +735,8 @@ async function savePublicationWrite(current: Row[], row: Row, before: Row, obser
 /** Commit one attempted click before the browser acts. A crash never re-arms it. */
 export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurrent?: boolean }, automatic = true): Promise<boolean> {
   return serial(async () => {
-    const current = await rows(); const row = exact(current, input, true);
-    if (!row || publicationSuspended.has(row.surface) || (!automatic && !requestedHere(row)) || !recognizable(input.tools, row.surface)) return false;
+    const current = await rows(); const row = exact(current, input, 'claim', true);
+    if (!row || (!automatic && !requestedHere(row)) || !recognizable(input.tools, row.surface)) return false;
     if (!acceptsReportedTunnel(row.surface, input)) return false;
     const publication = publications.get(row.surface)!;
     const legacy = legacyIdentity(row), migrationClick = legacy && refreshableLegacy(row, publication);
@@ -690,9 +748,10 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
     const recreated = !!row.appId && row.appId !== input.appId && !legacy &&
       row.observe && row.manual && requestedHere(row) && input.alreadyCurrent === true;
     if (row.appId && row.appId !== input.appId && !recreated) return false;
-    if (recreated && scope(row.surface).startsWith('openai:') &&
-        (!input.tunnelId || input.ownsTunnel?.(row.surface, input.tunnelId) !== true ||
-          scope(row.surface) !== `openai:${getConfig().tunnel.profileId ?? 'default'}:${input.tunnelId}`)) return false;
+    if (recreated && !provesOwnedNativeTunnel(row, input)) {
+      logWarn(`plugin refresh refused surface=${row.surface}: replacement App ID has no owned native tunnel proof`);
+      return false;
+    }
     if (!observation && !migrationClick && (row.attempted || row.readOnlyRound || row.manual || row.completedSchemaId === row.schemaId)) return false;
     // Unique-name discovery is initial enrollment only. Stale definitions can still
     // identify the surface; the complete post-refresh declarations must match below.
@@ -732,8 +791,8 @@ export function claimPluginRefresh(input: Identity & Enrollment & { alreadyCurre
  */
 export function requireManualPluginRefresh(input: Identity & Enrollment & { error: string }): Promise<boolean> {
   return serial(async () => {
-    const current = await rows(); const row = exact(current, input, true);
-    if (!row || publicationSuspended.has(row.surface) || !recognizable(input.tools, row.surface)) return false;
+    const current = await rows(); const row = exact(current, input, 'manual', true);
+    if (!row || !recognizable(input.tools, row.surface)) return false;
     if (!acceptsReportedTunnel(row.surface, input)) return false;
     const publication = publications.get(row.surface)!;
     const legacy = legacyIdentity(row);
@@ -759,7 +818,7 @@ export function requireManualPluginRefresh(input: Identity & Enrollment & { erro
 }
 export function completePluginRefresh(input: Identity & { tools: unknown; versionId?: string }): Promise<boolean> {
   return serial(async () => {
-    const current = await rows(); const row = exact(current, input);
+    const current = await rows(); const row = exact(current, input, 'complete');
     if (!row) {
       const interrupted = current.find(candidate => candidate.id === input.id && candidate.appId === input.appId && publicationInterrupted(candidate));
       if (interrupted && deferInterruptedObservation(interrupted)) { await save(current); changed(); wakeBrowserWork(); }
@@ -791,7 +850,8 @@ export function failPluginRefresh(input: { id: string; error: string; extensionB
     }
     const legacy = row && legacyIdentity(row);
     if (!row || publicationSuspended.has(row.surface) || row.requestedAfterMaintenance && requestedHere(row) || !currentPublication(row.surface) || (legacy ? !legacyCheckCurrent(row) :
-      row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId || (row.completedSchemaId === row.schemaId && !row.observe))) return false;
+      row.tunnelKey !== scope(row.surface) || currentPublication(row.surface)?.schemaId !== row.schemaId ||
+      !retainsScopedRequest(row, 'fail') || (row.completedSchemaId === row.schemaId && !row.observe))) return false;
     const before = structuredClone(row), expected = currentPublication(row.surface)!,
       publicationEpoch = publicationEpochs.get(row.surface);
     // Only claimPluginRefresh records an attempted click. Pre-claim failures remain

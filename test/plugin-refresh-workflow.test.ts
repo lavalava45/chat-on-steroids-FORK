@@ -594,6 +594,18 @@ it('relays the schema refusal reason only for the owned failed card', async () =
   expect(await (context.run as Function)({ id, appId: 'asdk_app_synthetic', connectorName: 'Chat On Steroids Core', tools })).toBe(false);
   expect(ask.mock.calls.map(([message]) => [message.action, message.diagnostic])).toEqual([['fail', 'schema_bound']]);
 });
+it('retains a closed schema diagnostic during an explicit replacement read without claiming Refresh', async () => {
+  const ask = vi.fn(async (_message: { action: string; diagnostic?: string }) => ({ data: { ok: true } }));
+  const read = vi.fn((...args: any[]) => { args[4]?.('schema_accessor'); return null; });
+  const context = vm.createContext({ URL, alive: true, generating: false, epoch: 1, ask, t: (_key: string, fallback: string) => fallback,
+    location: { pathname: '/settings/plugins-settings/plugin_asdk_app_synthetic', hash: '', href: pathRouted },
+    CLF_DOM: { generating: () => false, pluginManagementIdle: () => true, pluginRefreshView: read }
+  });
+  vm.runInContext(`${section}\nwaitPageView = async (read, current) => current() ? read() : null; globalThis.run = refreshManagedPlugin;`, context);
+  expect(await (context.run as Function)({ id, appId: 'asdk_app_previous', connectorName: 'Chat On Steroids Core', tools, observeOnly: true, manualRecreation: true })).toBe(false);
+  expect(read.mock.calls[0]?.[2]).toBeNull();
+  expect(ask.mock.calls.map(([message]) => [message.action, message.diagnostic])).toEqual([['fail', 'schema_accessor']]);
+});
 it('owns the path-routed settings page, so an unreadable card is reported rather than silent', async () => {
   const ask = vi.fn(async (_message: { action: string; error?: string }) => ({ data: { ok: true } }));
   const context = vm.createContext({ URL, alive: true, generating: false, epoch: 1, ask, t: (_key: string, fallback: string) => fallback,
