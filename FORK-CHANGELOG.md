@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-14 — Standalone portable FORK 2.1.60
+
+- Built the exact clean `main` commit `2bc6d416f0fef27923d164d044c6bf8d4d661f19` using a separate Windows `git archive` export with private build directories. Runtime code equals `72ffcc420`; upstream `c6602bf934`. Fresh npm ci, typecheck (Node 22.23.5), compilation, native dependency staging and Windows x64 portable packaging PASS. Prior 924 focused tests on unchanged runtime retained, not rerun.
+- Package `releases/testing/2.1.60-upstream-2bc6d416f`, Electron 45.7.0, companion `f5ee06e76f07`: static resource/architecture checks, exact 358 compiled and 33 extension files, MCP dependency manifests, both excluded Stop markers absent, all 316 package hashes identical before/after relocation. Receipt and logs `migration/b260-2bc6`. Full verify and packaged native execution not run; live acceptance open. No selection, running app, profile, extension or rollback change. See BUILD-MAP.
+
 ## 2026-12-14 — FORK source integration for upstream 2.1.60
 
 - Integrated official `c6602bf934` (`v2.1.60`) via `72ffcc420`. Resolved the overlap in the refresh ledger, Bridge and refresh tests. The author's #2510 contract now covers publication-bound Retry, UI notification and native tunnel proof for App ID replacement. The independent maintenance fence, confirmation flow and Plugins-only schema budget remain.

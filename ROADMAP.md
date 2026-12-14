@@ -1,5 +1,7 @@
 # COS FORK — Roadmap
 
+**14.12.2026 (REL-03):** standalone Windows x64 portable 2.1.60 built from `2bc6d416f`, exact runtime `72ffcc420`; typecheck, packaging and static byte integrity PASS, extension `f5ee06e76f07`. Package remains unselected. Full verify, packaged native execution and live acceptance remain open. Details in [BUILD-MAP](docs/BUILD-MAP.md) and FORK-CHANGELOG.
+
 **14.12.2026 (REL-03 / UP-01):** исходники FORK переведены на официальный 2.1.60 (`c6602bf934`, интеграция `72ffcc420`). Проверены typecheck, 924 целевых теста, notices и метаданные нативных исходников. Следующий шаг — отдельная Windows x64 сборка по [BUILD-MAP](docs/BUILD-MAP.md). Полный verify и живые сценарии (REL-01 и CMP) остаются открыты. Статусы принятых и ожидающих патчей в [реестре](FORK-PATCHES.md).
 
 
