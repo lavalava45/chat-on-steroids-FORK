@@ -7192,6 +7192,25 @@ action regressions stay with the view; real-Electron cross-feature acceptance is
 
 ## 19. Debugging, tests and working here
 
+**Local test policy for agents working on this fork.** On Windows, use targeted tests with
+explicit file names by default. Run checks one at a time. Agents must never use WSL for
+verification. A full local verification run requires explicit user approval for that candidate
+and that one run. Run it natively on Windows in an isolated checkout, with at most two Vitest
+workers (`VITEST_MAX_WORKERS=2`; keep the serial phase at one worker). Wait for the result before
+starting any other run. Bare `npm test` and bare `vitest run` count as full runs.
+
+**Protect the active COS installation and profile.** Before running tests, check setup and
+helpers for process launches, data directories, Bridge connections and desktop input. Use
+private temporary data and cache directories for the test process, separate from the installed
+app and its user profile. Verify the test Bridge cannot reach the installed app. Never stop,
+restart, replace, or reconfigure working COS; never create or switch its application profile
+or attach tests to its browser session. Use mocked app and browser dependencies for routine
+local tests. Real Electron fixtures are allowed only within a separately approved check, with
+their own temporary `userData` and cleanup restricted to test-owned processes and directories.
+Before a check that captures the desktop, moves the real mouse, changes focus, or shows test
+windows, explain those effects and obtain explicit permission for that check. If isolation
+cannot be verified, leave the check unrun and report why. Use CI for other runtime checks.
+
 Before editing, inspect `git status --short` and `git diff -- <intended files>`. Reproduce one
 concrete identity through the relevant owners. State the intended behavior and the first wrong
 transition, then repair that owner. For a race, pause A before publication, complete B, resume A
