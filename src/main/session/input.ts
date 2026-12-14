@@ -1030,7 +1030,11 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
-type InputCommitOptions = { notify?: boolean; stillCurrent?: () => boolean | Promise<boolean>; onStale?: () => InputEntry[] };
+type InputCommitOptions = {
+  notify?: boolean;
+  stillCurrent?: () => boolean | Promise<boolean>;
+  onStale?: () => InputEntry[];
+};
 /** The native ChatGPT Queue button promises After turn, not the desktop's
  * optional Astra Session-finish transport. It also may be clicked just after
  * a turn settles, before the user notices that the answer has finished. */
@@ -1044,8 +1048,7 @@ async function commit(next: InputEntry[], options: InputCommitOptions = {}): Pro
   let accepted = true;
   try {
     await writeDurableNow(STATE, durableRows(next));
-    // A write can outlast its authority. Resolve the stale attempt durably
-    // before exposing the resulting ledger to another caller.
+    // Repair a write whose authority changed before publishing any state to callers.
     const validity = options.stillCurrent?.() ?? true;
     if (!(typeof validity === 'boolean' ? validity : await validity)) {
       const fallback = options.onStale?.();
@@ -1960,17 +1963,14 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       }
     }
     const sessionId = row.sessionId;
-    const followsSession = (manualInput(row) || row.scheduled) && !row.opening && !row.branch &&
-      !row.edit && !row.directTurn && !row.silenceBoundary && !row.recovery;
+    const followsSession = sessionId && (manualInput(row) || row.scheduled) && row.purpose !== 'decision' &&
+      !row.opening && !row.branch && !row.edit && !row.directTurn && !row.silenceBoundary && !row.recovery;
     const authorized = await commit(current.map(entry => sameDelivery(row, entry)
       ? { ...entry, sendAuthorizedAt: Date.now() } : entry), sessionId && row.purpose !== 'decision' ? {
       stillCurrent: async () => (await getSession(sessionId))?.conversationId === conversationId,
-      // No authorization was returned to the old page. Release the root and
-      // any companion together, keeping the authored rows and queue positions.
       ...(followsSession ? { onStale: () => current.map(entry => sameDelivery(row, entry)
         ? { ...entry, state: 'queued', owner: null, offeredAt: undefined, requiresAuthorization: undefined,
-          completedTurnId: undefined, deliveryText: undefined, companionInputId: undefined,
-          error: undefined,
+          completedTurnId: undefined, deliveryText: undefined, companionInputId: undefined, error: undefined,
           ...(entry.scheduled ? { scheduledPickupMs: undefined, scheduledPickupSince: undefined } : { rebindPickupAt: null }) }
         : entry) } : {})
     } : {});

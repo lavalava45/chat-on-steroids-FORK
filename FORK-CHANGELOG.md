@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-14 — Integrate upstream #2536 and #2438
+
+- Integrated `585729543e6f5efe936bc7ccebd8040108507369` with upstream's accepted queue clock and Project navigation. Three conflicts resolved: DOM, session input and content-script test; both suites retained. Project selection counts the union of upstream named uniform controls and the known FORK compose glyph, not a preferred competing match. Keep active editor and draft guards, exact Project ID and sidebar reveal. Prior A/B: 51/59 upstream, 56/59 FORK (including one timeout); merged 61/61 with two new mixed-proof cases and content 9/9.
+- Author's requeue eligibility/clock retained; broader local post-write session ownership, companion handling and After Goal remain. 292 input + 383 delivery/finish/completion + 83 upstream Pets/provider tests PASS; TypeScript PASS. 828 selected cases total, native Windows, isolated process directories, one worker, no retries. Evidence `migration/integration-585729543-20261214`. No full verify or real Electron/browser execution; no new package, activation, selection or PR publication. Existing standalone portable is an earlier source revision.
+
 ## 2026-12-14 — Independent source receipt and dependent journal capture candidates
 
 - Fetched `585729543` with #2536 and #2438 merged, without changing canonical integrated upstream. Two local candidate commits `073fef7fe`, `a04c81b05` isolate recorded source custody and completed journal capture. Fail-first 2+3; candidate Bridge 21, Continuation 105, journal repro 7, Resume 25 PASS, typecheck PASS. Corrected the Resume duplicate-capture test to require exactly one native placement and no OS opening. See audit for the prior failed checks and actual dependency.

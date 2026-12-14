@@ -1,5 +1,11 @@
 # Обратный аудит COS-FORK: upstream как основной владелец
 
+## 14.12.2026 — integrated #2536 and #2438 on 585729543
+
+Baseline FORK `168be2c8a`, upstream `585729543e6f5efe936bc7ccebd8040108507369` (merged #2536 `bc1de08da`, #2438 `92b5b2933`). Same 59 Project Entry tests: clean upstream 51 PASS / 8 FAIL; prior FORK 56 PASS / 3 FAIL (one timeout in collapsed sidebar). Neither implementation alone satisfies the combined contracts. Merge uses author's exact-ID link/named uniform action and sidebar reveal; retains local active-editor/draft protections and known two-path SVG evidence. Union by element identity rejects different matching buttons; two added tests verify ambiguous distinct controls and a single control matching both. Integrated suite 61 PASS / 220 filtered, content Project Resume 9 PASS / 1239 filtered. All existing tests retained. No arbitrary click or draft clearing permitted by the fallback.
+
+Accepted queue clock and eligibility now match upstream, with the local wider post-write session check, companion atomic requeue and After Goal barrier retained. `session-input` 292 PASS, adjacent delivery/finish/completion 383 PASS, including two real simulated continuation commits with After Goal. Other integrated author changes tested via Pets/provider 83 PASS. Final typecheck exit 0. Total 828 targeted tests, no retries; isolated native Windows checks, mocked browser/Electron dependencies. No full verify, actual provider acceptance or new package. Evidence `migration/integration-585729543-20261214` (baseline, candidate, adjacent logs). The prior candidate extractions and PR status are separate from this source merge.
+
 ## 14.12.2026 — source receipt and journal handoff extraction
 
 Fetched upstream `585729543e6f5efe936bc7ccebd8040108507369`: #2536 merged via `bc1de08da`, #2438 via `92b5b2933`; Compact & Resume/Recorder source unchanged from `c6602bf934`. Canonical FORK still based on 2.1.60 `c6602bf934`; this fetch is not an integration or package update. Do not replay the newly accepted PRs mechanically; compare FORK-only differences at the next integration.

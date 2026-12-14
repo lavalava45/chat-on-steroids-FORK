@@ -2,7 +2,7 @@
 
 ## 14.12.2026 — исходники FORK 2.1.60
 
-Единственное рабочее дерево — `source/COS-FORK`, ветка `main`. Официальные `upstream/main` и `v2.1.60` указывают на `c6602bf9345d0ac5162da831655da45bbe8d690e`, который сохранён родителем интеграции `72ffcc4201176d13faf3e81247d36275a2f2d2d7`. Предыдущая база FORK сохранена в `backup/cos-before-2.1.60`. Код автора можно смотреть через `git show upstream/main:<путь>`, локальные изменения — через `git diff c6602bf934..72ffcc420 -- src extension test`.
+Единственное рабочее дерево — `source/COS-FORK`, ветка `main`. Канонический интегрированный upstream `585729543e6f5efe936bc7ccebd8040108507369` включает принятые #2536 и #2438. Релизная база `v2.1.60` — `c6602bf934`; прежний portable построен на `72ffcc420`. Для текущих локальных отличий используй `git diff 585729543..HEAD -- src extension test`. Предыдущая база FORK сохранена в `backup/cos-before-2.1.60`.
 
 Отчёты двух старых PR-проверок перенесены из `source/` в `archive/source-evidence-20261214/`. Сохранены их файлы и рабочее дерево FORK остаётся единственным каталогом в `source/`.
 
@@ -11,8 +11,8 @@
 | Warning Deduplication #2506, Named Goal Part B #2496 | Уже в upstream. Не накладывать повторно. |
 | Refresh Retry & Custody #2510 | Уже в upstream (`564ee5c17`). В интеграции действуют его привязка Retry к публикации, уведомление UI и проверка нативного туннеля для смены App ID. Сохранены локальные проверки окна обслуживания, точного подтверждения и увеличенного лимита внешних Plugins. |
 | Goal Plan Scope #2508 | Локальная реализация сохранена. Maximapple отложил PR до своей доработки повторного запроса Goal. |
-| Project Entry #2438 | MERGED в `92b5b2933`; tracking upstream `585729543` получен. В пока не обновлённом canonical FORK сохранён проверенный локальный fallback точного Project ID. При следующей интеграции проверить parity и заменить эквивалентную часть. |
-| Очередь Send #2536 | MERGED в `bc1de08da`; canonical FORK `2f1dfcdc6` уже содержит совместимую дельту pickup-clock из `118a3aa6b` (675 целевых тестов PASS). Merge не доказывает закрытие всех пограничных сценариев; при интеграции сохранить FORK-specific custody. |
+| Project Entry #2438 | Интегрирован `92b5b2933`. Авторская навигация и раскрытие sidebar/Projects, локальный SVG-fallback с единым подсчётом кандидатов, активный editor и защита draft. Одинаковые 59 сценариев: upstream 51/8, FORK 56/3; интеграция 61/61, включая 2 новых проверки смешанных доказательств, плюс 9/9 content. |
+| Очередь Send #2536 | Интегрирован `bc1de08da`. Авторский pickup-clock и eligibility requeue; сохранены более широкий FORK post-write custody, companion и After Goal. 292 + 383 целевых теста PASS. Не накладывать PR повторно; отдельные пограничные сценарии не считаются исчерпывающе проверенными. |
 | Compact & Resume: source receipt / journal handoff | Оба этапа опубликованы в одном Draft [#2552](https://github.com/totec448-spec/chat-on-steroids/pull/2552), head `2532e917` от `585729543`. На чистом upstream 6 fail-first отказов и 9 PASS, на кандидате 15 Bridge, 105 Continuation и 25 Resume PASS, typecheck PASS. Текущая сборка FORK не менялась. |
 | DIL handoff / mounted editor / Refresh marker | Независимые локальные кандидаты `8849364f3`, `27ebe53b5`, `caaedec98` от `c6602bf934`. Fail-first и 18/37/184 целевых тестов PASS. Не опубликованы. |
 | Refresh maintenance hold/epoch | Вынесено существующее владение в `plugins/refresh-publication-fence.ts`; журнал, scope и click fences сохранены, 158 Refresh tests PASS. Полная минимизация оставшегося Refresh не доказана. |

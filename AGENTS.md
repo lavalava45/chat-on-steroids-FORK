@@ -3837,6 +3837,13 @@ the source chat still retires its obsolete ticket. Turning ordinary
 Continue off revokes it only if neither Goal nor Loop independently enables recovery. Drafts,
 attachments and exact document/epoch are checked before Stop and Send. Countdown presentation
 projects the existing waiting/pickup deadline; it owns no timer or delivery authority.
+If an ordinary queued Send moves to another chat during the authorization write, the same
+durable row gets a fresh pickup minute. Its optional rebindPickupAt is null until the first
+pickup pass after the fallback write, and then checkpoints that pass's time without blocking
+the offer. A restart before the checkpoint gets a fresh minute. Keep its ID, createdAt, dueAt
+and queue position. Scheduled rows instead reset their eligible pickup time and start
+counting when offered again. A restart with only the authorization on disk retains ambiguous
+receipt custody; without the durable fallback it cannot prove the old page did not Send.
 
 The recorder classifies new native tool/thinking-headline identities and real interim text as
 the same working activity for every model. That activity renews the shared deadline and retires
@@ -4502,11 +4509,17 @@ The browser says writing only with current generation proof for the marked summa
 a sent checkpoint alone means waiting. Bootstrap folds require the app's exact recorded opening
 message id plus current route/epoch. Retired folds unwrap all native children and controls.
 
-Native ChatGPT Project destinations enter through the source chat's exact native Project-home
-link. The provider may move that control between top-level shells, so
-`chatgpt-dom.js::enterProject` identifies it by exact same-origin Project target rather than a
-header/banner wrapper, excludes transcript/extension/hidden-kept-page links and requires one
-visible candidate. The link alone is not readiness: the source editor must be mounted, empty,
+Native ChatGPT Project destinations enter through the source chat's exact native Project control.
+`chatgpt-dom.js::enterProject` prefers a unique same-origin Project-home link, independent of its
+header/banner wrapper. In the December shell without that link it finds the visible ChatGPT
+sidebar row by exact provider Project ID and requires a unique non-menu new-chat action.
+The upstream named uniform control and the FORK's observed two-path compose glyph are
+alternative evidence for the same control; count their union by element identity. If they
+identify different controls, refuse entry rather than prioritizing either proof.
+The Project name only associates that action with its row, never identifies a Project.
+It excludes transcript/extension/hidden-kept-page controls, preserves ambiguity refusals and
+reveals a collapsed sidebar and Projects section once when needed within the same readiness
+budget. A control alone is not readiness: the source editor must be mounted, empty,
 idle and attachment-free before the one click. Source readiness has a bounded 60-second phase;
 the native transition then gets its own bounded 12-second phase. Destination proof requires the
 exact Project home, a connected ready editor and no displayed source turns. ChatGPT keeps the text of a
@@ -4553,7 +4566,7 @@ ticket owns nothing and the chat's next automatic ticket files as after any ende
 One exception, measured: a replacement tab opens the source at `/c/<id>` and ChatGPT rewrites that
 route twice (`/g/<project>/c/<id>`, then with the Project's name). A click between the two is
 taken and then dropped by the second rewrite (8 of 14 handoffs in a Project timed out on
-2026-10-10). The source route changing under the click is that drop, so the same single link is
+2026-10-10). The source route changing under the click is that drop, so the same exact Project's control is
 clicked again, at most twice (`PROJECT_RECLICKS`); a 250 ms watch sees `replaceState`, which
 mutates no DOM. On a failed entry the worker retires that source tab (`?clf=<id>&clf_project=1`)
 after the page proves it idle and empty (`retireFailedCommandTab`, `failedEntry` in content.js).
@@ -4618,12 +4631,11 @@ one-minute pickup deadline from counting held time, across restarts), Goal/Loop 
 page keeps it untyped and refuses Send), and worker spawn/wake in `agents.ts`
 (`CHATS_AT_ONCE` refusal like `GLOBAL_WORKER_LIMIT`; the calling prime's slot passes to its
 workers). Never gated: the person's messages, Stop, approvals, the Goal helper's own question.
-After a stale Send authorization is durably requeued on a session rebind, the optional
-`rebindPickupAt` is null until the next pickup pass, then a nonnegative timestamp saved
-in the background. Missing (old saved data) retains the original deadline; null on
-reload grants a new pickup window, never Send permission. Scheduled rows reset both
-eligible pickup counters. The authored creation/due times and exclusive Send/ACK custody
-remain unchanged. Invalid saved timestamp data is rejected with the rest of the ledger.
+The upstream rebind pickup clock applies to ordinary and scheduled rows. FORK retains
+the wider post-write conversation check for non-decision session rows; only eligible
+following rows may be requeued, with their companion in the same durable transition.
+After Goal retains its independent completion barrier. Missing old timestamps retain
+the original deadline; invalid saved timestamps are rejected with the rest of the ledger.
 Waiters go in the order they began to wait (one gone two minutes leaves the line); an admitted
 send holds its slot until its chat shows as working (at most two minutes; a starting or waking
 worker `WORKER_ADMISSION_HOLD_MS`, six, the revival window). Two chats showing ChatGPT's limit (any
@@ -5350,6 +5362,13 @@ On Windows the desktop Pets host must receive a bounded native shape before it i
 shown, and it stays bounded to the visible pet/tray/menu regions while click-through.
 The `pet-overlay:bounds` projection advertises that idle-shape requirement to the
 renderer; Linux/macOS retain their existing full click-through visual-surface contract.
+The overlay window runs in the private in-memory partition `cos-pet-overlay`, never a `persist:` one: a
+saved-data session opens Chromium's cookie store, and on macOS that asks for the "Safe Storage" Keychain
+key as soon as a pet is shown. Where each desktop pet stands is saved by the app itself, in the `pet-library`
+durable state (`positions`, `{ x, y }` per pet id, plus an optional `positionOrder` id list, oldest first, that decides which saved position makes room at 201 entries; cleaned and bounded on load, dropped with the pet). The overlay
+preload reads it with `pets:positions` and saves a drop with `pets:position` (`{ id, x, y }`, strict zod; an
+unknown pet, a non-finite number or a value beyond 100,000 is refused). The old `localStorage` positions
+(`cos.ui.petDesktop.<id>.v1`) are not read: pets stand at their default place once after the update.
 
 `renderer/main.ts` owns the shell/setup/settings; `chat.ts` owns sessions, composer and timeline.
 Projects, workers, plans, model choice, usage and plugins have focused modules (§4). The renderer
