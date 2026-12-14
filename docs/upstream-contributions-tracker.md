@@ -1,4 +1,20 @@
-# Upstream contributions — current check 2026-12-13
+# Upstream contributions — current check 2026-12-14
+
+## 2026-12-14 — checked against upstream v2.1.60
+
+| Contribution | Current status |
+|---|---|
+| [Warning Deduplication #2506](https://github.com/totec448-spec/chat-on-steroids/pull/2506) | Merged as `1023c247a`. |
+| [Named Goal Part B #2496](https://github.com/totec448-spec/chat-on-steroids/pull/2496) | Merged as `2b2df5ac2`. |
+| [Refresh Retry & Custody #2510](https://github.com/totec448-spec/chat-on-steroids/pull/2510) | Merged as `564ee5c17`. |
+| [Project Entry #2438](https://github.com/totec448-spec/chat-on-steroids/pull/2438) | Open. Maximapple asked the PR author @altervantis for a selector comment. The FORK retains its exact-ID Project entry fallback. |
+| [Goal Plan Scope #2508](https://github.com/totec448-spec/chat-on-steroids/pull/2508) | Open. Maintainer is holding it for upstream's bounded Goal re-ask. The FORK retains the local behavior. |
+| [Queued Send rebind #2536](https://github.com/totec448-spec/chat-on-steroids/pull/2536) | Ready for review at `acf016aad`. The [exact-head upstream matrix](https://github.com/totec448-spec/chat-on-steroids/actions/runs/49268431584) passed; awaiting the maintainer's review. |
+
+Maximapple approved focused Windows verification plus the exact-head green matrix for #2536. Both ordinary and scheduled regressions failed on clean `c6602bf934` before the fix. The updated head passed 638 focused Windows cases and typecheck. Release of old-page authorization and rejection of a late acknowledgment now have separate tests. The PR body records the live-proof waiver and explains the controlled regression. [Maintainer response](https://github.com/totec448-spec/chat-on-steroids/pull/2536#issuecomment-7692847876).
+
+FORK `main` integrates the official `v2.1.60` base in `72ffcc420`. Earlier checkpoints below are historical. The active source and build handoff are in [FORK-PATCHES](../FORK-PATCHES.md) and [BUILD-MAP](BUILD-MAP.md).
+
 ## 2026-12-13 — all four fork CI runs green; local policy blocks submission (13:48 Israel)
 
 This supersedes the earlier permission interpretation and running-test checkpoints below. The literal owner-added AGENTS.md lines 7111–7128 prohibit full local verification even on Windows, including through scripts or alternate checkouts; they contain no permission exception. The earlier request for full verification predates this restriction, and the resumed task explicitly requires respecting it. CONTRIBUTING.md line 106 separately requires a successful `npm run verify` on the contributor's machine. Do not equate hosted CI with that local receipt. No policy change or waiver was made.

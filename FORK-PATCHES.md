@@ -1,5 +1,24 @@
 # COS FORK — актуальные патчи
 
+## 14.12.2026 — исходники FORK 2.1.60
+
+Единственное рабочее дерево — `source/COS-FORK`, ветка `main`. Официальные `upstream/main` и `v2.1.60` указывают на `c6602bf9345d0ac5162da831655da45bbe8d690e`, который сохранён родителем интеграции `72ffcc4201176d13faf3e81247d36275a2f2d2d7`. Предыдущая база FORK сохранена в `backup/cos-before-2.1.60`. Код автора можно смотреть через `git show upstream/main:<путь>`, локальные изменения — через `git diff c6602bf934..72ffcc420 -- src extension test`.
+
+Отчёты двух старых PR-проверок перенесены из `source/` в `archive/source-evidence-20261214/`. Сохранены их файлы и рабочее дерево FORK остаётся единственным каталогом в `source/`.
+
+| Патч | Статус для сборки |
+|---|---|
+| Warning Deduplication #2506, Named Goal Part B #2496 | Уже в upstream. Не накладывать повторно. |
+| Refresh Retry & Custody #2510 | Уже в upstream (`564ee5c17`). В интеграции действуют его привязка Retry к публикации, уведомление UI и проверка нативного туннеля для смены App ID. Сохранены локальные проверки окна обслуживания, точного подтверждения и увеличенного лимита внешних Plugins. |
+| Goal Plan Scope #2508 | Локальная реализация сохранена. Maximapple отложил PR до своей доработки повторного запроса Goal. |
+| Project Entry #2438 | Открыт PR @altervantis. В FORK сохранён ранее проверенный локальный fallback точного Project ID. |
+| Очередь Send #2536 | Исправление FORK `2e3a65754` сохранено. Две раздельные регрессии из `acf016aad` проверяют отзыв разрешения и отказ запоздавшему ACK старой вкладки. PR готов к ревью, CI зелёный. |
+| Core MCP `session_stop_status` и Photoshop Host Stop | Исключены из будущих FORK-сборок по решению владельца. Штатные Stop/Block, права проектов и Guard PaintPilot сохраняются. |
+| Остальной согласованный стек | Сохранён через merge. Статусы предыдущей сверки действуют для независимых патчей, которые здесь не менялись. |
+
+На интегрированном дереве прошли typecheck, 905 тестов DOM/Project Entry, очереди и Refresh, 6 целевых сценариев Bridge и 13 сценариев Goal. Проверки notices и метаданных нативных исходников прошли. См. [карту и передачу сборки](docs/BUILD-MAP.md). Старые записи ниже описывают свои контрольные точки.
+
+
 **13.12.2026 — upstream canonical integration:** upstream `7ecebc61b11897b882a2d790eb22953e5c467434` is the first parent of merge `bd2dfd5c`; packaged source `8bc8e908b`. Owner rule: prefer the author's implementation; retain a local fix only for a demonstrated remaining defect, or retain an explicitly wanted independent feature with compatible tests. Accepted #2475, #2476, #2477, #2479, #2491, #2492, #2493, #2496 and #2506 are not independent patches to replay. MCP retirement and owed-Continue source match upstream exactly; other overlapping files combine the accepted contracts with independent FORK behavior. Core schema accounting uses upstream bounds; external Plugins alone retain the configurable 8 MiB + framing and 2049-declaration contract. Project entry retains the locale-independent exact-ID compose-button fallback: 3 expected failures against clean upstream, 56/56 on candidate. Strict handoff complete-or-refuse and the two optional Stop exclusions remain. See FORK-CHANGELOG and BUILD-MAP for verified scope; other previously agreed feature families are provisionally retained, not freshly proved by a full comparative audit. Earlier checkpoints below are historical.
 
 **12.12.2026 — upstream accepted contributions (UP-01):** #2475 (`eda606939`, Fiber sightings), #2479 (`2d897479c`, continuation WAL), #2477 (`2237b1967`, handoff generation), #2476 (`3f80881b`, MCP retirement with review fixes) merged by the author. These are now upstream behavior, not patches to reapply verbatim. The running FORK package and its integrated upstream `8f7ea54d2` are unchanged; the newer upstream commits are fetched but not integrated into FORK main. On the next integration, compare each accepted delta with its wider local implementation and preserve non-equivalent local fixes and the agreed Stop exclusions. Rotation, Large schema and Compaction late final remain separate candidates; exact current status and evidence in [PR tracker](docs/upstream-contributions-tracker.md).

@@ -1,5 +1,13 @@
 # COS FORK — Changelog
 
+## 2026-12-14 — FORK source integration for upstream 2.1.60
+
+- Integrated official `c6602bf934` (`v2.1.60`) via `72ffcc420`. Resolved the overlap in the refresh ledger, Bridge and refresh tests. The author's #2510 contract now covers publication-bound Retry, UI notification and native tunnel proof for App ID replacement. The independent maintenance fence, confirmation flow and Plugins-only schema budget remain.
+- Retained the Project Entry fallback, Goal Plan Scope and the Send rebind fix. Imported the split Send regressions from #2536 for ordinary and scheduled inputs. Both optional Stop integrations remain excluded. Committed the owner's existing Windows test policy locally in `23b68a719`.
+- Windows x64, Node 26.15.0, Vitest 5.1.2, one worker, no retries. Typecheck PASS, 905 DOM/refresh/queue tests PASS, 6 selected Bridge tests PASS and 13 selected Goal tests PASS. Notices validated 103 production packages and 7 catalog entries, native source metadata validated 882 archives and patches. Evidence in `migration/v260`.
+- Source handoff ready. Packaging and live acceptance open. See [BUILD-MAP](docs/BUILD-MAP.md) for an isolated package destination and [PR tracker](docs/upstream-contributions-tracker.md) for acceptance status.
+
+
 ## 2026-12-13 — Canonical upstream integration and Project-entry local acceptance build
 
 - Live log: the running 2.1.59 package `22825a1d3` saved a handoff but failed Project entry with `source-ready-timeout:last=candidate-count-0`. The clean `7ecebc61` DOM implementation fails the three native Project button cases (EN/DE/RU); the exact-ID, unique visible compose-button fallback fixes them. Candidate Project-entry suite 56/56 PASS. No claim that the historical live page has already been repaired.
