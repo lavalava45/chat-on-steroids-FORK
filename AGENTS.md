@@ -4618,6 +4618,12 @@ one-minute pickup deadline from counting held time, across restarts), Goal/Loop 
 page keeps it untyped and refuses Send), and worker spawn/wake in `agents.ts`
 (`CHATS_AT_ONCE` refusal like `GLOBAL_WORKER_LIMIT`; the calling prime's slot passes to its
 workers). Never gated: the person's messages, Stop, approvals, the Goal helper's own question.
+After a stale Send authorization is durably requeued on a session rebind, the optional
+`rebindPickupAt` is null until the next pickup pass, then a nonnegative timestamp saved
+in the background. Missing (old saved data) retains the original deadline; null on
+reload grants a new pickup window, never Send permission. Scheduled rows reset both
+eligible pickup counters. The authored creation/due times and exclusive Send/ACK custody
+remain unchanged. Invalid saved timestamp data is rejected with the rest of the ledger.
 Waiters go in the order they began to wait (one gone two minutes leaves the line); an admitted
 send holds its slot until its chat shows as working (at most two minutes; a starting or waking
 worker `WORKER_ADMISSION_HOLD_MS`, six, the revival window). Two chats showing ChatGPT's limit (any

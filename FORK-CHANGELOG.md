@@ -1,5 +1,9 @@
 # COS FORK — Changelog
 
+## 2026-12-14 — Queued Send rebind pickup window
+
+- Adopted the compatible pickup-clock part of #2536 `118a3aa6b` in `session/input.ts`: durable ordinary `rebindPickupAt` null/timestamp, background checkpoint, scheduled counter reset, explicit stale authorization log. Retained broader local custody/companion handling and After Goal. Transferred the exact seven additional PR tests and extended its existing test helper without deleting other regressions. 292/292 session-input + 383/383 adjacent delivery/finish/completion tests PASS, typecheck PASS on isolated native Windows Node 22.23.5, no retries. The previous 3 FAIL are now green. Separate PR review concerns are not certified fixed. No build, selection, provider or GitHub mutation.
+
 ## 2026-12-14 — Standalone portable FORK 2.1.60
 
 - Built the exact clean `main` commit `2bc6d416f0fef27923d164d044c6bf8d4d661f19` using a separate Windows `git archive` export with private build directories. Runtime code equals `72ffcc420`; upstream `c6602bf934`. Fresh npm ci, typecheck (Node 22.23.5), compilation, native dependency staging and Windows x64 portable packaging PASS. Prior 924 focused tests on unchanged runtime retained, not rerun.
