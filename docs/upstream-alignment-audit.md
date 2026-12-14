@@ -1,5 +1,36 @@
 # Обратный аудит COS-FORK: upstream как основной владелец
 
+## 14.12.2026 — сравнительный проход после P0 Send
+
+Canonical upstream `c6602bf934`, FORK before comparison `2f1dfcdc6`. The latter fixes the compatible #2536 `118a3aa6b` pickup-clock delta (292 input + 383 adjacent PASS, typecheck PASS). Separate preparation-budget/A→B→A review issues remain open. No live/profile/package/remote mutations.
+
+| Focused same-scenario comparison | Clean upstream | FORK |
+|---|---:|---:|
+| Compact & Resume (six added test declarations plus upstream controls) | 6 PASS / 5 FAIL | 12 PASS (one duplicated WAL test) |
+| DIL handoff | 7 FAIL | 7 PASS |
+| Active native editor | 3 FAIL | 3 PASS |
+| Refresh confirmation subset | 3 PASS / 1 FAIL | 4 PASS |
+
+Compaction failures: exact source journal marker does not bind the armed dispatch; late receipt response differs at the first assertion; terminal journal capture without the second page checkpoint (two cases); missing maintenance placement. Preserve the proven FORK cases. The late-receipt status difference alone is not proof of every later assertion; no independent minimal Recorder/Bridge candidate yet. Recorder exact live request/turn provenance, trace and Goal revision changes are also tied to independent local consumers; do not submit them wholesale as generic bug fixes.
+
+### Three independent local candidates
+
+Each branch has exactly one commit on `c6602bf9345d0ac5162da831655da45bbe8d690e`, exact independently tested tree, no FORK ancestors beyond the common upstream. Fail-first tests were added to the original tree, then only the selected production hunks were applied.
+
+| Branch (audit/pr-…-v260) | Commit | Production / total changed lines | Baseline → candidate | Focused adjacent PASS |
+|---|---|---:|---|---:|
+| dil-handoff | `8849364f3` | 97 / 195 | 7 FAIL → 7 PASS | 18 |
+| mounted-editor | `27ebe53b5` | 24 / 53 | 3 FAIL → 3 PASS | 37 (32 DOM + 5 content) |
+| refresh-control-mark | `caaedec98` | 16 / 44 | 1 FAIL + 3 PASS → 4 PASS | 184 |
+
+DIL uses upstream shellLiveMapping and only adds exact-source consolidated final separation plus current-marker checks. No local trace/Recorder delta is imported. Mounted editor refuses hidden/inert or ambiguous retained editors and preserves unavailable-vs-missing diagnostics. Refresh removes obsolete markers when the native card reuses its controls; the other three receipt cases already pass upstream, so do not replay #2510. These are local candidates, not approved submissions; full verification, candidate typechecks, author CI and live proof not performed. Broad Shell run interrupted without a final result; the later 18-test targeted selection completed. Counts are not additive unique coverage across reruns.
+
+### Local maintenance isolation
+
+Extracted existing hold/epoch ownership to `src/main/plugins/refresh-publication-fence.ts`; stable publication, durable receipt and authority decisions remain in `plugin-refresh.ts`. No new state machine or changed claim/click policy. Main file net −8 lines, new module +34 lines: smaller coupling surface, not a reduction of the total production diff. Removed the identical duplicate WAL test, retaining the author's original test location (−25 test lines). Native Windows Node 22.23.5, one worker, no retries: 158/158 Refresh ledger/evidence/confirmation/late-custody PASS, 2/2 Bridge WAL/older-page PASS, TypeScript PASS. The remaining non-equivalent maintenance/schema/confirmation logic is retained rather than deleted based on three passing upstream controls. Further reduction and separate Recorder/compaction extraction remain open.
+
+Evidence: `migration/audit-v260-20261214/compare-*.log`, `comparative-results.json`, `independent-candidates.json`, `independent-candidate-commits.json`, `candidate-*-{before,after,neighbors,content}.log`, `candidate-*.patch`, `refresh-publication-fence-{main,typecheck}.log`, `compaction-wal-dedup-main.log`. Temporary archive snapshot used mocked/isolated tests and shared dependency junction only, never live COS or Chrome.
+
 ## 14.12.2026 — остаточный аудит FORK 2.1.60
 
 Срез: удалённый `upstream/main` и локальный tracking ref `c6602bf9345d0ac5162da831655da45bbe8d690e`; исходный FORK main `42e799c87a784d16d95dad3d8763bcac0a872112`, runtime `72ffcc420`. `git diff c6602bf934 42e799c87 -- src extension test`: 144 файла +12289/-1260, из них 55 production-файлов без локализаций +4556/-892, 25 файлов локализаций +1013/-38, 64 test-файла +6720/-330. `mcp/server.ts`, `owed-continue.ts`, `mcp/surfaces.ts`, `test/mcp-shutdown.test.ts`, `test/continue-rebind.test.ts`, package.json/lockfile идентичны upstream. Это инвентаризация по текущему diff, а не исчерпывающая верификация каждого hunk.

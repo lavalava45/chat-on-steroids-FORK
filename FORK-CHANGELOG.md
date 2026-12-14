@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-14 — Residual comparison and maintenance boundary
+
+- On exact upstream 2.1.60 `c6602bf934`, reproduced remaining compaction/DIL/editor/Refresh-control counterexamples. Created three independent local candidate commits `8849364f3`, `27ebe53b5`, `caaedec98` with fail-first and 18/37/184 targeted tests PASS. No fork-only Recorder/Goal/maintenance changes in those candidates. Full verification and live proof remain open.
+- Isolated existing local Refresh maintenance hold/epoch into `plugins/refresh-publication-fence.ts` while keeping the receipt ledger and authority decisions in `plugin-refresh.ts`. Removed one exact duplicate upstream WAL test, retaining the original. 158/158 Refresh + 2/2 selected Bridge PASS; TypeScript PASS. No speculative removal of still-distinct local features, no build or live change. See [audit](docs/upstream-alignment-audit.md).
+
 ## 2026-12-14 — Queued Send rebind pickup window
 
 - Adopted the compatible pickup-clock part of #2536 `118a3aa6b` in `session/input.ts`: durable ordinary `rebindPickupAt` null/timestamp, background checkpoint, scheduled counter reset, explicit stale authorization log. Retained broader local custody/companion handling and After Goal. Transferred the exact seven additional PR tests and extended its existing test helper without deleting other regressions. 292/292 session-input + 383/383 adjacent delivery/finish/completion tests PASS, typecheck PASS on isolated native Windows Node 22.23.5, no retries. The previous 3 FAIL are now green. Separate PR review concerns are not certified fixed. No build, selection, provider or GitHub mutation.

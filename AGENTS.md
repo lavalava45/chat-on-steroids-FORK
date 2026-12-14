@@ -6518,6 +6518,13 @@ recreation may observe a replacement App ID, requiring full declaration equality
 native tunnel proof. Manual tunnels may reobserve the bound App ID. No recreation or
 observation grants a new click.
 
+The local Plugins maintenance hold and publication epoch belong to
+`plugins/refresh-publication-fence.ts`. `plugin-refresh.ts` retains the stable publication,
+durable receipt and authorization decisions. A hold invalidates the previous epoch even
+when the schema is unchanged; releasing it renews the epoch in the same synchronous
+publication update. Neither maintenance nor a stale asynchronous receipt can reissue
+a consumed click. Existing Refresh evidence and custody tests exercise this boundary.
+
 | Receipt | Readiness evidence | Refresh authority |
 | --- | --- | --- |
 | Missing or foreign scope | Unknown | No borrowed grant |
