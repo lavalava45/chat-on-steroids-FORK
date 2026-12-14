@@ -7,9 +7,10 @@
 | [Warning Deduplication #2506](https://github.com/totec448-spec/chat-on-steroids/pull/2506) | Merged as `1023c247a`. |
 | [Named Goal Part B #2496](https://github.com/totec448-spec/chat-on-steroids/pull/2496) | Merged as `2b2df5ac2`. |
 | [Refresh Retry & Custody #2510](https://github.com/totec448-spec/chat-on-steroids/pull/2510) | Merged as `564ee5c17`. |
-| [Project Entry #2438](https://github.com/totec448-spec/chat-on-steroids/pull/2438) | Open. Maximapple asked the PR author @altervantis for a selector comment. The FORK retains its exact-ID Project entry fallback. |
+| [Project Entry #2438](https://github.com/totec448-spec/chat-on-steroids/pull/2438) | Merged as `92b5b2933`. Maximapple is taking care of the selector comment. |
 | [Goal Plan Scope #2508](https://github.com/totec448-spec/chat-on-steroids/pull/2508) | Open. Maintainer is holding it for upstream's bounded Goal re-ask. The FORK retains the local behavior. |
-| [Queued Send rebind #2536](https://github.com/totec448-spec/chat-on-steroids/pull/2536) | Ready for review at `acf016aad`. The [exact-head upstream matrix](https://github.com/totec448-spec/chat-on-steroids/actions/runs/49268431584) passed; awaiting the maintainer's review. |
+| [Queued Send rebind #2536](https://github.com/totec448-spec/chat-on-steroids/pull/2536) | Merged as `bc1de08da`. The final head `118a3aa6b` passed 645 focused Windows tests and the [exact-head upstream matrix](https://github.com/totec448-spec/chat-on-steroids/actions/runs/49302514862). |
+| [Compact & Resume journal recovery #2552](https://github.com/totec448-spec/chat-on-steroids/pull/2552) | Open as draft at `2532e917` on `585729543`. Six baseline Bridge failures. 145 focused Windows tests and typecheck passed. The PR asks whether the controlled Bridge evidence and hosted CI suffice for Ready. |
 
 Maximapple approved focused Windows verification plus the exact-head green matrix for #2536. Both ordinary and scheduled regressions failed on clean `c6602bf934` before the fix. The updated head passed 638 focused Windows cases and typecheck. Release of old-page authorization and rejection of a late acknowledgment now have separate tests. The PR body records the live-proof waiver and explains the controlled regression. [Maintainer response](https://github.com/totec448-spec/chat-on-steroids/pull/2536#issuecomment-7692847876).
 
