@@ -16,7 +16,7 @@
 | Compact & Resume: source receipt / journal handoff | [#2552](https://github.com/totec448-spec/chat-on-steroids/pull/2552) в Ready. Head `76841dc65` исправляет зависшую повторную попытку после смены ревизии и пишет причину позднего отказа. 153 целевых теста и typecheck прошли. Слит в upstream через `aaa3afc80`. CI на этом head зелёный. |
 | DIL handoff | Локальный кандидат `8849364f3`, 18 целевых тестов PASS. |
 | Active Project composer | Готовая локальная ветка `review/native-active-project-composer`, `ff11e693d` от upstream `5492ff010`. Три fail-first отказа, 52 целевых Windows-теста и typecheck PASS. Описание PR сохранено в `migration/pr-mounted-editor/pr-body.md`. |
-| [Plugins Refresh marker #2569](https://github.com/totec448-spec/chat-on-steroids/pull/2569) | Ready for review на `10b59847a` от `6bab08940`. Регрессия на чистом upstream воспроизведена, 184 целевых теста и typecheck прошли. |
+| [Plugins Refresh marker #2569](https://github.com/totec448-spec/chat-on-steroids/pull/2569) | Слит в upstream через 395f5b082. Финальный head 10b59847a, 184 целевых теста и typecheck в Windows, CI зелёный. |
 | Refresh maintenance hold/epoch | Вынесено существующее владение в `plugins/refresh-publication-fence.ts`; журнал, scope и click fences сохранены, 158 Refresh tests PASS. Полная минимизация оставшегося Refresh не доказана. |
 | Core MCP `session_stop_status` и Photoshop Host Stop | Исключены из будущих FORK-сборок по решению владельца. Штатные Stop/Block, права проектов и Guard PaintPilot сохраняются. |
 | Остальной согласованный стек | Сохранён через merge. Статусы предыдущей сверки действуют для независимых патчей, которые здесь не менялись. |
