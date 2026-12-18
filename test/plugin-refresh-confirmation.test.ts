@@ -121,6 +121,7 @@ it.each([false, true])('keeps Update all scoped to a settling publication (catal
     vi.useRealTimers();
   }
 });
+
 it('removes the obsolete Refresh mark when a native card reuses connected buttons', async () => {
   const dom = new JSDOM('<main><button id="a">Refresh tools</button><button id="b">Edit</button></main>', {
     runScripts: 'outside-only', url: 'https://chatgpt.com/settings/plugins-settings/plugin_' + appId

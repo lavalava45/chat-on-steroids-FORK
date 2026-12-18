@@ -23,7 +23,7 @@
 
 import { modelFacingText } from '../../shared/content-reference.js';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
-import { isProModel } from '../../shared/chat-models.js';
+import { chatUsesProModel } from '../../shared/chat-models.js';
 import { constants as fsConstants, promises as fs, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import type {
@@ -636,9 +636,16 @@ export async function withHandoffSource<T>(
 ): Promise<T | null> {
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'source handoff receipt fence', async () => {
-    if (entry.summary.conversationId !== conversationId) return null;
+    if (entry.summary.conversationId !== conversationId) {
+      logInfo('handoff source receipt fence refused: source chat changed');
+      return null;
+    }
     const matches = handoffSourceMessageIds(entry, conversationId, token);
-    if (messageId === null ? matches.length !== 0 : matches.length !== 1 || matches[0] !== messageId) return null;
+    if (messageId === null ? matches.length !== 0 : matches.length !== 1 || matches[0] !== messageId) {
+      logInfo(messageId === null ? 'handoff source dispatch or release refused: journal already records a marker'
+        : 'handoff source receipt refused: journal does not have one matching marker');
+      return null;
+    }
     return operation();
   });
 }
@@ -657,7 +664,11 @@ export async function withHandoffResponseRevision<T>(id: string, conversationId:
   operation: (summary: Readonly<SessionSummary>) => Promise<T>): Promise<T | null> {
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'handoff response commit fence', async () => {
-    if (entry.summary.conversationId !== conversationId || entry.nextSeq !== revision) return null;
+    if (entry.summary.conversationId !== conversationId || entry.nextSeq !== revision) {
+      logInfo(entry.summary.conversationId !== conversationId ? 'journal handoff commit refused: source chat changed'
+        : 'journal handoff commit refused: journal advanced during preparation');
+      return null;
+    }
     return operation(entry.summary);
   });
 }
@@ -1421,10 +1432,8 @@ function applyToSummary(summary: SessionSummary, event: SessionEvent, identity: 
  */
 export function automaticCompactionAllowed(summary?: SessionSummary | null): boolean {
   const config = getConfig();
-  const selected = summary?.selectedModel;
   // The selected model owns this exemption; Infinite Astra with Sol still compacts.
-  return config.compaction.auto &&
-    !(selected?.conversationId === summary?.conversationId && isProModel(selected?.model, selected?.reasoningEffort));
+  return config.compaction.auto && !chatUsesProModel(summary);
 }
 
 export function autoCompactionReady(
@@ -3983,28 +3992,43 @@ export async function getSessionOrNullIfMissing(id: string): Promise<SessionSumm
   throw new Error('The session exists but its metadata could not be read.');
 }
 
+/** Why a plan.json that exists could not be used: it is read as no plan, and callers that decide something can say so. */
+export type PlanDamage = 'oversized' | 'unparsable' | 'invalid';
+
 /** A plan is one replaceable session document, not another execution queue. */
-async function readPlanFile(id: string): Promise<AgentPlan | null> {
+async function readPlanFileDetailed(id: string): Promise<{ plan: AgentPlan | null; damage: PlanDamage | null }> {
   let handle;
   try {
     handle = await fs.open(path.join(sessionDir(id), 'plan.json'), 'r');
     const buffer = Buffer.alloc(MAX_AGENT_PLAN_BYTES + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead > MAX_AGENT_PLAN_BYTES) return null;
+    if (bytesRead > MAX_AGENT_PLAN_BYTES) return { plan: null, damage: 'oversized' };
     const parsed = agentPlanSchema.safeParse(JSON.parse(buffer.toString('utf8', 0, bytesRead)));
-    return parsed.success ? parsed.data : null;
+    return parsed.success ? { plan: parsed.data, damage: null } : { plan: null, damage: 'invalid' };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof SyntaxError) return null;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { plan: null, damage: null };
+    if (error instanceof SyntaxError) return { plan: null, damage: 'unparsable' };
     throw error;
   } finally {
     await handle?.close();
   }
 }
 
+async function readPlanFile(id: string): Promise<AgentPlan | null> {
+  return (await readPlanFileDetailed(id)).plan;
+}
+
 export async function readSessionPlan(id: string): Promise<AgentPlan | null> {
   assertSessionId(id);
   await open.get(id)?.queue;
   return readPlanFile(id);
+}
+
+/** Like readSessionPlan, and says whether a null plan is a missing file (`damage` null) or a damaged one. */
+export async function inspectSessionPlan(id: string): Promise<{ plan: AgentPlan | null; damage: PlanDamage | null }> {
+  assertSessionId(id);
+  await open.get(id)?.queue;
+  return readPlanFileDetailed(id);
 }
 
 export async function updateSessionPlan(

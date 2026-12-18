@@ -45,8 +45,9 @@ import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from '
 import { acceptWebChatTitle, authorizeWebChatRename, offerWebChatTitleCheck } from './web-chat-title.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage } from './session/usage.js';
-import { inBrowserDelivery, deliveryProof, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, enqueueInput, editQueuedInput, cancelInput, reorderQueuedInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
+import { inBrowserDelivery, deliveryProof, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, enqueueInput, editQueuedInput, cancelInput, reorderQueuedInputs, fileSilenceInput, fileRecoveryInput, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferWait, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
 import { queuedFollowup } from '../shared/input.js';
+import { queueWaitLogText } from '../shared/queue-wait.js';
 /**
  * The local bridge between the Chrome extension and this app.
  *
@@ -175,6 +176,7 @@ import {
   requestTurnOwnershipCutoff
 } from './session/store.js';
 import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
+import { idlePageCloseAfterMs, selectIdlePages, type IdlePageFacts } from './idle-page-close.js';
 import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT, MAX_COMPACT_FOCUS_CHARS } from '../shared/handoff.js';
@@ -1084,11 +1086,23 @@ function inputHeldElsewhere(input: { id: string; conversationId: string | null }
 let versionWarned = false;
 /** The send-check hold (by attempt) each held message's claim was last logged for. */
 const heldClaimsLogged = new Map<string, number>();
-let latestCompanionDiagnostics: CompanionDiagnostics | null = null;
-/** When this app received that report: the browser's own clock may differ. */
-let latestCompanionDiagnosticsAt = 0;
+/**
+ * The newest diagnostics snapshot of each browser, keyed by host and the browser's own id (#2592). One shared
+ * "latest" let an idle external Chrome's snapshot stand for the report while the built-in browser was the one in use.
+ */
+interface CompanionReport {
+  diagnostics: CompanionDiagnostics;
+  /** When this app received it: the browser's own clock may differ. */
+  at: number;
+  /** The value of `companionDiagnosticsRevision` this snapshot set. */
+  revision: number;
+  cos: boolean;
+}
+const companionReports = new Map<string, CompanionReport>();
+const COMPANION_REPORTS_MAX = 16;
 let companionDiagnosticsRevision = 0;
-const companionDiagnosticsWaiters = new Set<() => void>();
+/** Told of every snapshot (and which browser sent it) and of a reset (`cleared`), which ends every wait with nothing. */
+const companionDiagnosticsWaiters = new Set<(cleared: boolean, fromCos?: boolean) => void>();
 
 function diagnosticObject(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -1275,7 +1289,7 @@ const ERROR_PAGE_SKIPS: Record<string, (nextIn: number) => string> = {
   backoff: nextIn => `the next reload is in ${nextIn} s (it backs off after each reload)`,
   unreadable: () => 'not reloaded, because the extension could not read when it last reloaded it'
 };
-function recordCompanionDiagnostics(value: unknown, browser = ''): void {
+function recordCompanionDiagnostics(value: unknown, browser = '', cos = false): void {
   const next = sanitiseCompanionDiagnostics(value);
   if (!next) return;
   const decision = diagnosticObject(diagnosticObject(value)?.closeOutboxDecision);
@@ -1333,10 +1347,12 @@ function recordCompanionDiagnostics(value: unknown, browser = ''): void {
   // Remember what the extension holds, but only values it actually stored: a fresh install
   // reports its defaults, and those must not overwrite the choices it is about to get back.
   if (diagnosticObject(value)?.preferencesStored === true) rememberBrowserPreferences(next.preferences);
-  latestCompanionDiagnostics = next;
-  latestCompanionDiagnosticsAt = Date.now();
   companionDiagnosticsRevision += 1;
-  for (const waiter of companionDiagnosticsWaiters) waiter();
+  const reportKey = `${cos ? 'cos' : 'browser'}:${browser}`;
+  companionReports.delete(reportKey);
+  companionReports.set(reportKey, { diagnostics: next, at: Date.now(), revision: companionDiagnosticsRevision, cos });
+  if (companionReports.size > COMPANION_REPORTS_MAX) companionReports.delete(companionReports.keys().next().value!);
+  for (const waiter of companionDiagnosticsWaiters) waiter(false, cos);
 }
 
 /**
@@ -1345,12 +1361,28 @@ function recordCompanionDiagnostics(value: unknown, browser = ''): void {
  */
 export function browserPickupContext(now = Date.now()): string {
   const wake = `wake channel ${browserWakeConnected() ? 'connected' : 'not connected'}`;
-  const tabs = latestCompanionDiagnostics?.environment?.tabs;
-  if (!tabs) return `${wake}; no tab report from the browser yet`;
-  const age = Math.max(0, Math.round((now - latestCompanionDiagnosticsAt) / 1000));
+  const report = companionReport();
+  const tabs = report?.diagnostics.environment?.tabs;
+  if (!report || !tabs) return `${wake}; no tab report from the browser yet`;
+  const age = Math.max(0, Math.round((now - report.at) / 1000));
   return `${wake}; ChatGPT tabs ${tabs.open} open, ${tabs.discarded} discarded, ${tabs.frozen} frozen, ${tabs.loading} loading, ` +
     `${tabs.inBackgroundWindow} in the background window, reported ${age} s ago`;
 }
+
+/** The browser the person chose is the one the report is about: the built-in one while it is chosen and present, else the external one. */
+function chosenCompanionIsCos(): boolean {
+  return getConfig().ui.chatBrowser === 'cos' && cosExtensionPresent();
+}
+function newestCompanionReport(only?: boolean): CompanionReport | null {
+  let newest: CompanionReport | null = null;
+  for (const report of companionReports.values()) if ((only === undefined || report.cos === only) && (!newest || report.revision > newest.revision)) newest = report;
+  return newest;
+}
+/** The newest snapshot of the chosen browser, or of any browser when the chosen one has sent none. */
+function companionReport(): CompanionReport | null {
+  return newestCompanionReport(chosenCompanionIsCos()) ?? newestCompanionReport();
+}
+const browserName = (cos: boolean): string => cos ? 'built-in' : 'external';
 
 /**
  * How long a report waits for the extension's fresh snapshot. On a cache miss the page reads the model picker
@@ -1359,35 +1391,59 @@ export function browserPickupContext(now = Date.now()): string {
  * snapshot arrives; only an extension that never answers holds it for the whole time.
  */
 export const COMPANION_DIAGNOSTICS_WAIT_MS = 10_000;
-/** Ask the companion for a fresh popup-equivalent snapshot, but keep a bounded wait. */
+/**
+ * Ask the companion for a fresh popup-equivalent snapshot, but keep a bounded wait. The wait ends when the chosen
+ * browser answers (#2592); if it never does, the newest snapshot of any browser is better than none.
+ */
 export function companionDiagnostics(): Promise<CompanionDiagnostics | null> {
   const before = companionDiagnosticsRevision;
+  const wantCos = chosenCompanionIsCos();
   wakeBrowserWork();
-  if (!browserPresent()) return Promise.resolve(latestCompanionDiagnostics ? structuredClone(latestCompanionDiagnostics) : null);
+  if (!browserPresent()) {
+    const stored = companionReport();
+    logInfo(`bridge: the diagnostics report was asked for with no browser present; it uses the newest stored snapshot (${stored ? `${browserName(stored.cos)} browser` : 'none'})`);
+    return Promise.resolve(stored ? structuredClone(stored.diagnostics) : null);
+  }
+  const answered = (): boolean => (newestCompanionReport(wantCos)?.revision ?? 0) > before;
+  logInfo(`bridge: the diagnostics report waits for a snapshot of the ${browserName(wantCos)} browser`);
   return new Promise((resolve) => {
-    let done = false;
-    const finish = (): void => {
+    let done = false, skipLogged = false;
+    const finish = (how: 'answered' | 'timeout' | 'cleared'): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       companionDiagnosticsWaiters.delete(onUpdate);
-      resolve(latestCompanionDiagnostics ? structuredClone(latestCompanionDiagnostics) : null);
+      if (how === 'cleared') {
+        logInfo('bridge: the diagnostics report stopped waiting: the bridge was reset, so there is no snapshot');
+        return resolve(null);
+      }
+      // A report that got its answer describes the browser it waited for, chosen when it began: the selection may have
+      // changed since, and the log line names that browser. One that did not takes the newest snapshot of any
+      // browser: an older one of the chosen browser must not hide a newer one of the other (#2592).
+      const report = how === 'answered' ? newestCompanionReport(wantCos) : newestCompanionReport();
+      if (how === 'answered') logInfo(`bridge: the diagnostics report uses the snapshot the ${browserName(wantCos)} browser just sent`);
+      else if (!report) logInfo(`bridge: the diagnostics report has no snapshot: the ${browserName(wantCos)} browser sent none within ${COMPANION_DIAGNOSTICS_WAIT_MS / 1000} s`);
+      else logInfo(`bridge: the diagnostics report describes the ${browserName(report.cos)} browser: the ${browserName(wantCos)} one sent no new snapshot within ${COMPANION_DIAGNOSTICS_WAIT_MS / 1000} s`);
+      resolve(report ? structuredClone(report.diagnostics) : null);
     };
-    const onUpdate = (): void => {
-      if (companionDiagnosticsRevision > before) finish();
+    const onUpdate = (cleared: boolean, fromCos?: boolean): void => {
+      if (cleared) return finish('cleared');
+      if (answered()) return finish('answered');
+      if (fromCos !== undefined && fromCos !== wantCos && !skipLogged) {
+        skipLogged = true;
+        logInfo(`bridge: the diagnostics report skipped a snapshot of the ${browserName(fromCos)} browser while it waits for the ${browserName(wantCos)} one`);
+      }
     };
-    const timer = setTimeout(finish, COMPANION_DIAGNOSTICS_WAIT_MS);
+    const timer = setTimeout(() => finish('timeout'), COMPANION_DIAGNOSTICS_WAIT_MS);
     timer.unref?.();
     companionDiagnosticsWaiters.add(onUpdate);
-    if (companionDiagnosticsRevision > before) finish();
   });
 }
 
 function clearCompanionDiagnostics(): void {
-  latestCompanionDiagnostics = null;
-  latestCompanionDiagnosticsAt = 0;
+  companionReports.clear();
   companionDiagnosticsRevision++;
-  for (const waiter of companionDiagnosticsWaiters) waiter();
+  for (const waiter of companionDiagnosticsWaiters) waiter(true);
 }
 
 export function onBridgeChange(listener: () => void): () => void {
@@ -2810,7 +2866,8 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     canSendDirectly: !blocked && !!inputPolicy.directTurn,
     finishGoalDraft: getSessionFinishDraft(sessionId, activeTurnId),
     finishWaiting,
-    goalDraft: draft ? { stage: draft.stage, model: draft.model, text: draft.text.slice(-8000), error: draft.error } : null,
+    goalDraft: draft ? { stage: draft.stage, model: draft.model, text: draft.text.slice(-8000), error: draft.error,
+      ...(draft.userAction !== undefined ? { userAction: draft.userAction } : {}) } : null,
     goalWait,
     stopPending: commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === activeTurnId),
     objective: goalObjectiveFor(id),
@@ -3910,7 +3967,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
 
   if (route === '/diagnostics' && req.method === 'POST') {
-    recordCompanionDiagnostics(await readBody(req), browserOf(req) ?? '');
+    recordCompanionDiagnostics(await readBody(req), browserOf(req) ?? '', req.headers['x-extension-host'] === 'cos');
     return json(res, 200, { ok: true }, origin);
   }
 
@@ -4402,7 +4459,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           if (heldClaimsLogged.get(automatic.id) !== hold.attempt) {
             heldClaimsLogged.set(automatic.id, hold.attempt);
             if (heldClaimsLogged.size > 256) heldClaimsLogged.delete(heldClaimsLogged.keys().next().value!);
-            logInfo(`send check: ${kind} ${automatic.id} attempt ${hold.attempt} still held until ${new Date(hold.nextAt).toISOString()} (${hold.reason}); a page asked to send it`);
+            logInfo(`input ${automatic.id} waits: ${queueWaitLogText('send-check', `${kind} attempt ${hold.attempt} still held until ${new Date(hold.nextAt).toISOString()} (${hold.reason}); a page asked to send it`)}`);
           }
           return json(res, 200, { input: null }, origin);
         }
@@ -8927,28 +8984,50 @@ async function captureRecordedBrief(
       `bridge: compaction ${token.slice(0, 8)} has ambiguous handoff ownership — not capturing a brief`);
   }
   if (response.status !== 'complete') return null;
+  if (currentOnly && briefShortfall(response.text, session.estimatedTokens)) {
+    noticeRefusal('journal-brief-short:' + token, 'bridge: journal handoff is incomplete; retaining source ticket');
+    return null;
+  }
   const current = continuationByToken(token);
   if (!current || current.state !== 'awaiting-summary' || current.sourceSend.state !== 'sent' ||
       current.sourceSend.messageId !== anchor) return null;
-  const allowed = (summary: Readonly<SessionSummary>) => !isChatBlocked(conversationId) &&
-    !stopAdmissions.has(current.sessionId) && !stopRequestedFor(conversationId) && runningToolCalls(conversationId) === 0 &&
-    (!current.automatic || automaticCompactionAllowed(summary)) &&
-    (!currentOnly || summary.browserRecoveryDismissedAt === undefined);
-  if (!allowed(session)) return null;
+  const allowed = (summary: Readonly<SessionSummary>, stage: 'preparation' | 'commit') => {
+    const reason = recordedHandoffLiveHold(conversationId, current.sessionId) ??
+      (current.automatic && !automaticCompactionAllowed(summary) ? 'automatic compaction is no longer allowed'
+        : currentOnly && summary.browserRecoveryDismissedAt !== undefined ? 'the source browser was dismissed' : null);
+    if (reason) noticeRefusal('journal-handoff-policy:' + token + ':' + stage + ':' + reason,
+      'bridge: journal handoff postponed at ' + stage + ': ' + reason);
+    return reason === null;
+  };
+  if (!allowed(session, 'preparation')) return null;
   return captureCompactionBrief(conversationId, current, response.text, session, collectPlacement,
-    { anchor, revision: response.revision, allowed });
+    { anchor, revision: response.revision, allowed: summary => allowed(summary, 'commit') });
+}
+
+function recordedHandoffLiveHold(conversationId: string, sessionId: string): string | null {
+  if (stopAdmissions.has(sessionId)) return 'Stop is pending';
+  if (isChatBlocked(conversationId)) return 'chat is blocked';
+  if (stopRequestedFor(conversationId)) return 'Stop is pending';
+  return runningToolCalls(conversationId) > 0 ? 'tools are running' : null;
 }
 
 /** The journal is a second capture trigger, not a new source of send authority. */
 async function recoverRecordedSourceBrief(conversationId: string, sessionId: string, sourcePlacement = false) {
   const entry = continuationForSession(sessionId);
-  if (!entry || entry.from !== conversationId || entry.state !== 'awaiting-summary' || entry.askedAt === null ||
-      isChatBlocked(conversationId) || stopAdmissions.has(sessionId) || stopRequestedFor(conversationId) ||
-      runningToolCalls(conversationId) > 0) return null;
+  if (!entry || entry.from !== conversationId || entry.state !== 'awaiting-summary' || entry.askedAt === null) return null;
+  const postponed = () => {
+    const reason = recordedHandoffLiveHold(conversationId, sessionId);
+    if (reason) noticeRefusal('journal-handoff-policy:' + entry.token + ':' + reason, 'bridge: journal handoff postponed: ' + reason);
+    return reason !== null;
+  };
+  if (postponed()) return null;
   try {
     const session = await getSession(sessionId);
     if (session?.conversationId !== conversationId || session.browserRecoveryDismissedAt !== undefined ||
-        (entry.automatic && !automaticCompactionAllowed(session))) return null;
+        (entry.automatic && !automaticCompactionAllowed(session))) {
+      noticeRefusal('journal-handoff-source:' + entry.token, 'bridge: journal handoff postponed: source chat or compaction policy changed');
+      return null;
+    }
     const anchor = entry.sourceSend.messageId ?? await recordedHandoffSourceMessageId(sessionId, conversationId, entry.token);
     if (!anchor) return null;
     if (entry.sourceSend.state !== 'sent') {
@@ -8956,8 +9035,7 @@ async function recoverRecordedSourceBrief(conversationId: string, sessionId: str
       // even before its answer completes. No replacement Send may follow it.
       if (!await bindContinuationSourceMessageNow(entry.token, anchor, undefined, true)) return null;
     }
-    if (isChatBlocked(conversationId) || stopAdmissions.has(sessionId) || stopRequestedFor(conversationId) ||
-        runningToolCalls(conversationId) > 0) return null;
+    if (postponed()) return null;
     return await captureRecordedBrief(conversationId, entry.token, anchor, sourcePlacement ? 'journal' : false, true);
   } catch (err) {
     logWarn(`bridge: could not reconcile recorded compaction ${entry.token.slice(0, 8)} — ${err instanceof Error ? err.message : String(err)}`);
@@ -11186,9 +11264,27 @@ async function browserTabPolicy(openConversations: Set<string>) {
   });
   const quietFor = (id: string, ms: number) => Date.now() - lastActivity.get(id)! >= ms;
   const idlePages = available.filter(id => quietFor(id, 300_000));
+  // Opt-in (#2303): the user's own recorded chats, which the five-minute rule above never touches.
+  const idleAfterMs = idlePageCloseAfterMs(getConfig().ui.idlePageCloseMinutes);
+  // The reads above were awaited one after another, so a turn recorded and completed meanwhile is
+  // missing from `summaries`. The grant is decided from a view read again just before it is made:
+  // the queue first, the summaries last, and nothing awaited between that read and the decision.
+  let userIdle: string[] = [];
+  if (idleAfterMs !== null) {
+    const freshInputs = await listInputs();
+    const freshSummaries = await listUsageSessions();
+    userIdle = selectIdlePages(
+      idlePageFacts(openConversations, managed, freshSummaries, freshInputs),
+      idleAfterMs, Date.now(), logInfo,
+      new Set([...openConversations, ...[...browserChats.values()].flatMap(chats => [...chats])])
+    ).sort();
+  } else selectIdlePages([], null, Date.now(), logInfo);
   return {
     idleReuseAfterMs: 120_000,
     idleCloseAfterMs: 300_000,
+    // The extension keeps a page the user looked at within this long, for the chats listed below.
+    userIdleCloseAfterMs: idleAfterMs ?? 0,
+    userIdleConversations: userIdle,
     cancelledDecisionClaims: cancelledDecisionClaims.map(row => ({ id: row.id, owner: row.owner, conversationId: row.conversationId })),
     // Only terminal/blocked helpers and superseded sources grant close authority.
     retiredConversations: [...new Set([...idle, ...supersededSourceConversations()])]
@@ -11199,8 +11295,80 @@ async function browserTabPolicy(openConversations: Set<string>) {
       !supersededSourceConversations().includes(id)).sort(),
     nonDiscardableConversations: [...protectedChats].sort(),
     blockedConversations: blocked.sort(),
-    closableConversations: [...new Set([...idlePages, ...idle, ...supersededSourceConversations().filter(id => openConversations.has(id) && !protectedChats.has(id))])].sort()
+    closableConversations: [...new Set([...idlePages, ...idle, ...userIdle, ...supersededSourceConversations().filter(id => openConversations.has(id) && !protectedChats.has(id))])].sort()
   };
+}
+
+/**
+ * What the idle page closer needs to know about each open chat the app recorded but does not own.
+ * Everything is read from the views passed in and from in-memory state, with nothing awaited, so
+ * the facts of one chat are coherent with each other.
+ */
+function idlePageFacts(
+  openConversations: Set<string>, managed: Set<string>, summaries: SessionSummary[], inputs: Awaited<ReturnType<typeof listInputs>>
+): IdlePageFacts[] {
+  const storedTurnOpen = new Set<string>();
+  const recorded = new Set<string>();
+  // Only work counts as activity: a turn, a tool call, a final answer or a delivered message. The
+  // time a session was created or first seen is not work (an empty batch of events creates one).
+  const workAt = new Map<string, number>();
+  const work = (id: string | null | undefined, at: number | null | undefined) => {
+    if (id && typeof at === 'number' && Number.isFinite(at) && at > 0) workAt.set(id, Math.max(workAt.get(id) ?? 0, at));
+  };
+  const conversationOfSession = new Map<string, string>();
+  for (const row of summaries) {
+    if (row.conversationId) conversationOfSession.set(row.id, row.conversationId);
+    if (!row.conversationId || !openConversations.has(row.conversationId) || managed.has(row.conversationId)) continue;
+    recorded.add(row.conversationId);
+    work(row.conversationId, row.lastToolCallAt);
+    work(row.conversationId, row.lastTurnEndAt);
+    work(row.conversationId, row.lastAssistantFinalAt);
+    if (row.activeTurnId) {
+      storedTurnOpen.add(row.conversationId);
+      // A turn that began and has not ended is work in progress; it dates from when the session began.
+      work(row.conversationId, row.startedAt);
+    }
+  }
+  const queuedTargets = new Set<string>();
+  for (const row of inputs) {
+    work(row.conversationId, row.deliveredAt);
+    if (!['queued', 'browser', 'decision'].includes(row.state)) continue;
+    const target = row.state === 'queued' && row.sessionId && row.purpose !== 'decision'
+      ? conversationOfSession.get(row.sessionId) : row.conversationId;
+    if (target) queuedTargets.add(target);
+  }
+  const liveTurnOpen = new Set(liveConversations()
+    .filter(entry => entry.generating || Boolean(entry.activeTurnId)).map(entry => entry.conversationId));
+  // What the app holds a page for: a worker it keeps, a live-work grant, a Compact & Resume source.
+  const held = new Set(nonDiscardableAgentConversations());
+  const openTickets = pendingContinuations();
+  for (const entry of openTickets) held.add(entry.from);
+  for (const [id, grant] of activeUntil) if (grant.until > Date.now()) held.add(id);
+  // Destinations of Compact & Resume tickets that are not finished (#1012). A ticket names its new
+  // chat only late (`to` while committing, the sent brief's chat before that), so the chat the app
+  // opened for it is also found by the resume stamp its session carries. That stamp only counts for
+  // a chat that began after the ticket was opened: a shadow left by an earlier, aborted ticket of
+  // the same session is the user's own chat again.
+  const destinations = new Set<string>();
+  for (const entry of openTickets) {
+    if (entry.to) destinations.add(entry.to);
+    if (entry.destinationSend.conversationId) destinations.add(entry.destinationSend.conversationId);
+    for (const row of summaries) {
+      if (row.conversationId && row.origin?.kind === 'resume' && row.origin.fromSessionId === entry.sessionId &&
+          row.startedAt >= entry.openedAt) destinations.add(row.conversationId);
+    }
+  }
+  return [...recorded].map(id => ({
+    conversationId: id,
+    lastWorkAt: workAt.get(id) ?? null,
+    turnOpen: storedTurnOpen.has(id) || liveTurnOpen.has(id),
+    runningToolCalls: runningToolCalls(id),
+    queuedInput: queuedTargets.has(id),
+    approvalWaiting: approvalCardWaiting(id),
+    goalActive: goalActiveFor(id),
+    appHold: held.has(id),
+    continuationDestination: destinations.has(id)
+  }));
 }
 
 /**
@@ -11761,7 +11929,7 @@ async function inspectOwedPickups(now: number, focus?: PickupFocus): Promise<boo
     // Not while its pages refuse it because the chat shows another last question: as an ordinary message it
     // would lose that check and answer the wrong question (CodeRabbit on #2030).
     if (reply.queued && reply.inputId && now - reply.acceptedAt >= RECOVERY_ORDINARY_AFTER_MS && !questionChangedRefusalActive(reply.inputId, now)) {
-      const stuck = watch.stoppedAt || watch.attempts >= 1 ? `not claimed after ${watch.attempts} reload(s)` : await queuedInputOfferBlocker(reply.inputId);
+      const stuck = watch.stoppedAt || watch.attempts >= 1 ? `not claimed after ${watch.attempts} reload(s)` : await queuedInputOfferWait(reply.inputId).then(wait => wait ? queueWaitLogText(wait.reason, wait.text) : null);
       if (stuck) {
         const outcome = await continueAsOrdinaryMessage(reply.inputId, stuck, RECOVERY_ORDINARY_AFTER_MS);
         if ('row' in outcome) {
@@ -11810,7 +11978,8 @@ async function inspectOwedPickups(now: number, focus?: PickupFocus): Promise<boo
     // only spends the budget (2026-10-31: three reloads for an automatic Continue the app withheld,
     // then a stop, and no word of why). Say which gate holds it, once per chat and reason.
     if (reply.queued && reply.inputId) {
-      const blocker = await queuedInputOfferBlocker(reply.inputId);
+      const wait = await queuedInputOfferWait(reply.inputId);
+      const blocker = wait ? queueWaitLogText(wait.reason, wait.text) : null;
       if (blocker) {
         const key = `${reply.conversationId}|${reply.inputId}|${blocker}`;
         if (!pickupWithheldLogged.has(key)) {
@@ -13519,7 +13688,7 @@ function observeModelSelection(command: Command, value: unknown): boolean {
     (trace.selected && (trace.after?.model !== trace.selected.model || trace.after?.effort !== trace.selected.effort));
   const line = `bridge: model selection command=${command.id} type=${command.spec.type} owner=${specKey(command.spec)} ${JSON.stringify(trace)}`;
   if (trace.outcome === 'failed' || (trace.outcome === 'confirmed' && changed)) logWarn(line);
-  else if (trace.outcome === 'confirmed' && (trace.attempt > 1 || trace.skippedVersions?.length)) logInfo(line);
+  else if (trace.outcome === 'confirmed' && (trace.attempt > 1 || trace.skippedVersions?.length || trace.lockedFallback)) logInfo(line);
   return true;
 }
 

@@ -1163,7 +1163,12 @@ var CLF_DOM = (() => {
       // A label waits for the value of its own row; a second label, another row or any other block
       // shows it alone. A pair longer than a line keeps label and value on lines of their own.
       let term = null;
+      let altered = false;
       for (const [owner, text] of groups) {
+        // Inside a command, `a  b` and `a b` are different words. Collapsing them makes two requests
+        // read alike, so a line that collapsing changed (a run of spaces, a tab, a newline) says the
+        // card is not fully shown, and the app never answers it for the person.
+        if (/[^\S ]| {2}/.test(text.trim())) altered = true;
         const line = text.replace(/\s+/g, ' ').trim().slice(0, 300);
         if (!line) continue;
         const pairs = owner.tagName === 'DD' && term && term.row === owner.parentElement;
@@ -1174,8 +1179,21 @@ var CLF_DOM = (() => {
         term = null;
       }
       if (term) push(term.line);
-      return { node, lines, allow: approvalButton(node, 'allow') !== null };
+      return { node, lines, allow: approvalButton(node, 'allow') !== null, more: altered || approvalHidesDetail(node) };
     }, null);
+  }
+
+  /**
+   * Whether the card holds anything besides Deny, Allow once and the options menu beside it (a
+   * "Details" button, a disclosure): then part of the request is not in the text the app shows, and
+   * the app must not allow it for a whole chat (#2393). No label is read: the buttons are told
+   * apart by their key hints and `aria-haspopup`, so every language counts.
+   */
+  function approvalHidesDetail(card) {
+    const hinted = new Set(['Esc', '\u23CE']);
+    return [...card.querySelectorAll('button, summary, details, [role="button"]')].some(control =>
+      control.tagName !== 'BUTTON' || (control.getAttribute('aria-haspopup') !== 'menu' &&
+        ![...control.querySelectorAll('kbd')].some(kbd => hinted.has(kbd.textContent.trim()))));
   }
 
   /** Deny carries an Esc key hint and Allow once a Return hint (2026-10-14); no label is read. */
@@ -4163,14 +4181,27 @@ var CLF_DOM = (() => {
     return trigger?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
       trigger.getAttribute('data-clf-picker-route') === location.pathname;
   }
-  function nativeReasoningMatches(effort, nativeOwned) {
+  // With the shared allowance used up, ChatGPT forces the account onto its Instant fallback and shows it
+  // locked. The native reasoning control then keeps the saved preference (Medium) instead of the effective
+  // effort, so its value says nothing about this lane (#2571: model slug gpt-instant-fallback, effort none,
+  // native medium). Only this one slug on the Instant lane is excused from the value comparison, and only
+  // while the control is still route-owned. Elsewhere nothing changes: the comparison still runs for none/low/
+  // medium/high on a route-owned control, and still passes without one for legacy layouts and other efforts.
+  const INSTANT_FALLBACK_MODEL = /^gpt-instant-fallback$/;
+  function nativeReasoningMatches(choice, nativeOwned, onFallback) {
     // Fiber can retain High while the separate native control says Medium or
     // disappears. Preserve the old layout and non-standard effort mappings.
+    const effort = choice?.effort;
     const native = nativeOwned ? modelPickerTrigger() : null;
+    const owned = native?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
+      native.getAttribute('data-clf-picker-route') === location.pathname;
+    if (owned && effort === 'none' && INSTANT_FALLBACK_MODEL.test(choice.id || '') &&
+        native.getAttribute('data-selected-reasoning-effort') !== 'none') {
+      if (typeof onFallback === 'function') onFallback();
+      return true;
+    }
     return !nativeOwned || !['none', 'low', 'medium', 'high'].includes(effort) ||
-      (native?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
-        native.getAttribute('data-clf-picker-route') === location.pathname &&
-        native.getAttribute('data-selected-reasoning-effort') === effort);
+      (owned && native.getAttribute('data-selected-reasoning-effort') === effort);
   }
   async function inspectModelSettings(stillCurrent = () => true, failure = () => {}, cleanupCurrent = stillCurrent) {
     let interrupted = false, cleaning = false, ownershipLost = false, inspectedPanel = null;
@@ -4196,7 +4227,8 @@ var CLF_DOM = (() => {
     let nativeOwned = nativeReasoningOwned();
     const ui = modelPickerAccess(canTouch, () => { nativeOwned = nativeOwned || nativeReasoningOwned(); });
     const result = new Map();
-    let original = null, previous = null, restored = false, closed = false, skipped = 0;
+    let original = null, previous = null, restored = false, closed = false, skipped = 0, fallback = false;
+    const onFallback = () => { fallback = true; };
     document.addEventListener('pointerdown', interrupt, true);
     document.addEventListener('keydown', interrupt, true);
     try {
@@ -4204,7 +4236,7 @@ var CLF_DOM = (() => {
       inspectedPanel = document.querySelector(PICKER);
       if (!original) { failure('picker_unavailable'); return null; }
       previous = original.choices.find(c => c.bucket === original.currentBucket);
-      if (!nativeReasoningMatches(previous.effort, nativeOwned)) { failure('restore_failed'); return null; }
+      if (!nativeReasoningMatches(previous, nativeOwned, onFallback)) { failure('restore_failed'); return null; }
       // One observation per version, not one mutation per effort. Computed choices
       // include account/workspace denials which the raw global preset list does not prove.
       // A version that cannot be read (#2305: ChatGPT's older models sit in a submenu with no row in the
@@ -4249,7 +4281,7 @@ var CLF_DOM = (() => {
           // Escape itself can change the selection (#2085). Verify the closed
           // native state before allowing any catalog to replace the saved one.
           if (restored && closed) restored = Boolean(canTouch() && matchesOriginal(await readPickerState()) && canTouch() &&
-            nativeReasoningMatches(previous.effort, nativeOwned || nativeReasoningOwned()));
+            nativeReasoningMatches(previous, nativeOwned || nativeReasoningOwned(), onFallback));
         } catch { restored = false; }
         finally {
           document.removeEventListener('pointerdown', interrupt, true);
@@ -4262,6 +4294,8 @@ var CLF_DOM = (() => {
     if (!inspecting()) { failure('inspection_failed'); return null; }
     if (!restored || !closed || !result.size) return null;
     if (skipped) failure('versions_skipped');
+    // The catalog is the account's own: the Instant fallback only, named so the app logs why (#2571).
+    if (fallback) failure('instant_fallback');
     return [...result.values()];
   }
   /**
@@ -4310,6 +4344,8 @@ var CLF_DOM = (() => {
       if (trace.failedPhase === null) { trace.failedPhase = trace.phase; trace.failedVersion = trace.targetVersion; trace.failure = !stillCurrent() ? 'owner-lost' : code || 'unknown'; }
       return false;
     };
+    // The shown Instant fallback was accepted although the native control kept another value (#2571).
+    const onFallback = () => { trace.lockedFallback = true; };
     const confirmAfterClose = async (expected, version, nativeOwned) => {
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
       const after = await readPickerState(); observe(after);
@@ -4317,7 +4353,7 @@ var CLF_DOM = (() => {
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
       return after?.version === version && current?.available === true &&
         current.id === expected.id && current.familyId === expected.familyId &&
-        current.effort === expected.effort && nativeReasoningMatches(current.effort, nativeOwned || nativeReasoningOwned()) ||
+        current.effort === expected.effort && nativeReasoningMatches(current, nativeOwned || nativeReasoningOwned(), onFallback) ||
         selectionFailed('the model or reasoning effort changed after closing the picker', 'changed');
     };
     let result = false, discovered = null;
@@ -4334,7 +4370,7 @@ var CLF_DOM = (() => {
         nativeOwned = nativeOwned || nativeReasoningOwned();
         if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
         if (now?.available && (!model || now.id === model || now.familyId === model) &&
-            (!effort || now.effort === effort) && nativeReasoningMatches(now.effort, nativeOwned)) {
+            (!effort || now.effort === effort) && nativeReasoningMatches(now, nativeOwned, onFallback)) {
           trace.resolved = pair(now); trace.selected = pair(now); return stillCurrent();
         }
       }
@@ -4350,7 +4386,7 @@ var CLF_DOM = (() => {
           const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
           nativeOwned = nativeOwned || nativeReasoningOwned();
           if (stillCurrent() && now?.available && (!model || now.id === model || now.familyId === model) &&
-              (!effort || now.effort === effort) && nativeReasoningMatches(now.effort, nativeOwned)) {
+              (!effort || now.effort === effort) && nativeReasoningMatches(now, nativeOwned, onFallback)) {
             trace.resolved = pair(now); trace.selected = pair(now);
             phase('close'); const closed = trace.closed = await ui.close();
             if (!closed) return selectionFailed('the picker did not close', 'close-failed');
@@ -4601,6 +4637,8 @@ var CLF_DOM = (() => {
       return unique(buttons);
     };
     const collapsedProjectsControl = () => {
+      // The heading attribute holds a fixed key, not the localized heading: a Chinese layout
+      // shows "项目" but still reports "Projects" here (checked in #2438).
       const sections = [...document.querySelectorAll('[data-app-action-sidebar-section][data-app-action-sidebar-section-heading="Projects"][data-app-action-sidebar-section-collapsed="true"]')].filter(available);
       if (sections.length !== 1) return null;
       return unique([...sections[0].querySelectorAll('button[data-app-action-sidebar-section-toggle][aria-expanded="false"]')]

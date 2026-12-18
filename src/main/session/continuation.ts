@@ -1470,6 +1470,10 @@ async function settle(entry: Continuation, capture: Promise<Handoff | null>): Pr
     if (err instanceof HandoffBudgetError) throw err;
     logWarn(`continuation ${entry.token.slice(0, 8)} could not store the brief — ${(err as Error).message}`);
     return null;
+  } finally {
+    // A revoked proof also settles without publishing the WAL. Let a new
+    // attempt re-read it while preserving a newer or committed capture.
+    if (!entry.handoff && entry.capture === capture) entry.capture = null;
   }
 }
 
@@ -2072,6 +2076,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       error: typeof raw.error === 'string' ? raw.error : null,
       abortEvidence: raw.state === 'aborted' ? restoredAbortEvidence(raw.abortEvidence, now) : null
     };
+    // A release does not erase the durable first-dispatch receipt across restart.
     if (handoffAsked(entry) || (entry.sourceSend.state === 'attempted-unresolved' && typeof raw.askedAt === 'number' && Number.isFinite(raw.askedAt))) {
       // A record from before the automatic deadline existed starts its clock at this
       // restart: this process has watched the handover for exactly no time.

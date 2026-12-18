@@ -484,10 +484,13 @@ describe('one press, one transaction', () => {
     expect(one.body.handoffId).toBe(two.body.handoffId);
     expect(three.body.handoffId).toBe(one.body.handoffId);
     expect((await sessionHandoffCount(sessionId)) - before).toBe(1);
-    // Exactly one pending successor, not three. The bridge offers its opening
-    // to the source browser first; an OS-level open is only a bounded fallback.
-    expect(pendingCommands()).toHaveLength(1);
-    expect(opened).toHaveLength(0);
+    // Concurrent page receipts keep native placement with the source, rather
+    // than racing through a shared collector and opening via the OS.
+    const commands = pendingCommands();
+    expect(commands).toHaveLength(1);
+    const placements = [one.body.placement, two.body.placement, three.body.placement].filter(Boolean);
+    expect(placements).toEqual([expect.objectContaining({ id: commands[0]!.id, homeConversationId: CHAT_A })]);
+    expect(opened).toEqual([]);
   });
 
   it('reports a rejected handoff WAL write as retryable while the continuation still awaits its brief', async () => {
