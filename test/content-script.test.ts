@@ -2340,7 +2340,7 @@ describe('desktop input delivery and helper ownership', () => {
     const result = await accepting;
     await settle();
     const authorizations = live.sent.filter(message => message.type === 'desktop_input' && message.authorize);
-    if (kind === 'recovery') {
+    if (kind === 'recovery' || kind === 'plain input') {
       expect(result).toEqual({ ok: true });
       expect(sends()).toBe(1);
       expect(authorizations).toHaveLength(1);
@@ -2396,6 +2396,55 @@ describe('desktop input delivery and helper ownership', () => {
     await settle();
     expect(await accepting).toEqual({ ok: false });
     expect(sends()).toBe(0);
+  });
+  /** The live 2.1.61 decision helper claimed its ticket then failed at the final
+   * composer guard. Model a React remount during the asynchronous app handout:
+   * it retained exactly our text without a trusted user edit. This is not a
+   * recovery Continue, so the upstream-only-recovery rebind cannot save it. */
+  it.each(['decision', 'user', 'changed-text', 'changed-chat', 'trusted-edit'] as const)(
+    'retains one pre-Send lease after a safe native editor remount (%s)', async kind => {
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail
+        ? { ok: true } : { input: claimed({ purpose: kind === 'decision' ? 'decision' : 'user' }) } })
+    }, () => undefined, false, true);
+    const api = (live.window as any).CLF_DOM;
+    const original = api.captureComposerDraft;
+    let captured = false;
+    api.captureComposerDraft = (...args: unknown[]) => {
+      const lease = original(...args);
+      if (!captured) {
+        captured = true;
+        const old = live!.document.querySelector<HTMLElement>('#prompt-textarea')!;
+        const replacement = old.cloneNode(true) as HTMLElement;
+        if (kind === 'changed-text') replacement.textContent = 'This is my own draft';
+        old.replaceWith(replacement);
+        if (kind === 'changed-chat') live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatB}` });
+        if (kind === 'trusted-edit') {
+          const event = new live!.window.Event('input', { bubbles: true });
+          Object.defineProperty(event, 'isTrusted', { value: true });
+          replacement.dispatchEvent(event);
+        }
+      }
+      return lease;
+    };
+    const sends = watchSend(live.document);
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      userTurn(live!.document, 'remounted-helper', text, { sent: false });
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+    });
+    const result = await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA });
+    await settle();
+    const safe = kind === 'decision' || kind === 'user';
+    expect(result).toEqual({ ok: safe });
+    expect(sends()).toBe(safe ? 1 : 0);
+    expect(live.sent.filter(message => message.type === 'desktop_input' && message.authorize)).toHaveLength(safe ? 1 : 0);
+    if (!safe) {
+      expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe(kind === 'changed-text' ? 'This is my own draft' : text);
+      const fail = live.sent.find(message => message.type === 'desktop_input' && message.fail);
+      if (kind === 'changed-text') expect(fail?.detail).toBe('attachment-draft-changed-editor-replaced');
+      if (kind === 'changed-chat') expect(fail?.detail).toBe('draft-target-revoked');
+      if (kind === 'trusted-edit') expect(live.sent.filter(message => message.authorize)).toHaveLength(0);
+    }
   });
   it.each(['accepted', 'second-route', 'return-new-chat'])('scopes desktop New Chat send from a reused conversation document (%s)', async change => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {

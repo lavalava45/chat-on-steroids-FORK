@@ -1,5 +1,12 @@
 # COS FORK — актуальные патчи
 
+## 19.12.2026 — Helper prompt / safe composer remount (FORK)
+
+- Upstream 2.1.61 restricts the existing one-time draft lease rebind to recovery Continue. A decision helper or ordinary text delivery can retain the exact prompt across an asynchronous editor remount yet be refused before Send.
+- Local patch: `extension/content.js`, `test/content-script.test.ts`. Permit the existing bounded rebind for text-only delivery before authorization or Send; preserve target identity, trusted-edit and exact-draft fences, attachment custody and single authorization. Distinguish target revocation, draft ownership and text mismatch in refusal details.
+- Regression coverage: decision/user remount, changed text/chat, trusted edit, existing recovery and attachment boundaries. Remove only when equivalent upstream behavior passes these regressions. Compare with native-active-project-composer; do not replay overlapping fixes blindly.
+- Staged 2.1.61 package: `releases/testing/2.1.61-helper-prompt-20261219`, stamp `88716c4ce8d3`. Package smoke and 316 file hashes passed; full verify 14754 passed, 217 skipped, one unrelated shell pipeline test failed. Live acceptance not established. Separate input.ts recovery cooldown changes are not part of this patch.
+
 ## 14.12.2026 — исходники FORK 2.1.60
 
 Единственное рабочее дерево — `source/COS-FORK`, ветка `main`. Канонический интегрированный upstream `585729543e6f5efe936bc7ccebd8040108507369` включает принятые #2536 и #2438. Релизная база `v2.1.60` — `c6602bf934`; прежний portable построен на `72ffcc420`. Для текущих локальных отличий используй `git diff 585729543..HEAD -- src extension test`. Предыдущая база FORK сохранена в `backup/cos-before-2.1.60`.
