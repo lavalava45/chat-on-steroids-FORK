@@ -15195,13 +15195,16 @@
       draft = CLF_DOM.captureComposerDraft(input.text, () => sendAttempted ? sendingTarget() : onTarget());
       if (input.purpose === 'rotation' && !input.images?.length && !input.attachments?.length)
         rotationDraftText = CLF_DOM.composerLines();
-      // #744: a recovery's own text survives a composer remount before Send is authorized. The
-      // lease may follow it once; after authorization a lost editor stays a failure.
+      // #744: ChatGPT may remount any text-only delivery's editor while retaining the
+      // app's exact prompt, including a Goal decision helper. Follow that one safe
+      // replacement before authorization, never an altered draft, attached file or
+      // editor replaced once native Send might have been dispatched.
       let authorizing = false;
       // The app's answer to this page's one authorization request, once asked.
       let authorization = null;
       const draftCurrent = () => draft.current() ||
-        (withdrawableRecoveryDraft && !authorizing && !sendAttempted && draft.rebind() && draft.current());
+        (!input.images?.length && !input.attachments?.length && !authorizing && !sendAttempted &&
+          draft.rebind() && draft.current());
       const files = [];
       for (const attachment of input.attachments || []) {
         const parts = [];
@@ -15228,10 +15231,15 @@
         'Attachment upload was not confirmed. Check the unsent draft and any file error in ChatGPT before trying again.'
       ), uploadFailure || 'attachment-upload-unconfirmed');
       await Promise.resolve();
-      if (!onTarget() || !draftCurrent() || sendText(CLF_DOM.composerText()) !== sendText(input.text)) return fail(t(
+      // Three independent refusals used to share an unqualified "composer changed"
+      // error. The durable outbox logs the bounded `detail` code without prompt text.
+      const draftRefusal = !onTarget() ? 'draft-target-revoked'
+        : !draftCurrent() ? (draft.untouchedFailure?.() || 'draft-attachment-ownership-changed')
+        : sendText(CLF_DOM.composerText()) !== sendText(input.text) ? 'draft-text-mismatch' : null;
+      if (draftRefusal) return fail(t(
         'content_delivery_draft_preserved',
         'The composer changed; your draft was preserved'
-      ));
+      ), draftRefusal);
       const previousUserId = CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id;
       rememberUserSend();
       const submittedText = sendText(CLF_DOM.composerText());
