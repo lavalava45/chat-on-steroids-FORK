@@ -1,5 +1,12 @@
 # COS FORK — Changelog
 
+## 2026-12-19 — HP-DRAFT-01: pre-Send helper editor remount (source and staged package)
+
+- `47a1baba0`: isolated browser delivery patch on FORK `main`, registered as HP-DRAFT-01 in `FORK-PATCHES.md`. Clean upstream 2.1.61 `0aa3569bb` and local `pr/native-active-project-composer` limit the existing one-time editor rebind to recovery Continue; a Goal decision helper or ordinary text send rejected an unchanged React-remounted editor before authorizing Send. The historical ten `draft preserved` logs do not identify which subcheck failed, so attribution of each historical occurrence is unproven.
+- Fail-first regression: decision and ordinary text remount cases initially failed, changed text/chat cases remained protected. After correction 5/5 remount scenarios pass, 257/257 focused browser delivery and 1534/1534 complete `content-script` + DOM editor tests pass. Adjacent Queue/Continue/helper tests with concurrently owned, unchanged local `input.ts` edits: 9/9 pass. The existing 2.1.61 staged package's full verify returned 14,754 PASS, 217 SKIP, 1 FAIL (shell cut-pipeline integration, subsequently 1/1 PASS in isolation); do not claim full qualification green.
+- Package `releases/testing/2.1.61-helper-prompt-20261219`, extension stamp `88716c4ce8d3`, native packaged smoke and 316/316 hashes PASS. This is a narrow 2.1.61 integration based on `19859c5f7` with the HP-DRAFT-01 content script delta, not a rebuild of all later `main` changes. Running COS and its selected package remain unchanged; companion installation and real ChatGPT helper delivery are not accepted. Preserved the other owner's dirty recovery cooldown work and documents.
+
+
 ## 2026-12-14 — Integrate upstream #2536 and #2438
 
 - Integrated `585729543e6f5efe936bc7ccebd8040108507369` with upstream's accepted queue clock and Project navigation. Three conflicts resolved: DOM, session input and content-script test; both suites retained. Project selection counts the union of upstream named uniform controls and the known FORK compose glyph, not a preferred competing match. Keep active editor and draft guards, exact Project ID and sidebar reveal. Prior A/B: 51/59 upstream, 56/59 FORK (including one timeout); merged 61/61 with two new mixed-proof cases and content 9/9.
