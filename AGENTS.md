@@ -7581,6 +7581,22 @@ the package preserves userData. Synchronize package/main/extension versions deli
 a bundler. `electron-builder.yml` puts executable tunnel/rg, extension and required native
 payloads outside asar. `extension-path.ts` transactionally mirrors the packaged extension to
 stable `userData/extension`, never an ephemeral AppImage mount.
+**Local Windows FORK acceptance (separate from upstream publishing):** the owner of
+`releases/selected.json`, `candidate.json`, `rollback.json` and Git's two `build/*` refs is
+`scripts/register-local-cos.ps1`. Package creation only produces a candidate, not a selected
+release. After a package has a complete `BUILD-RECEIPT.json`, call
+`scripts/finish-local-cos.ps1 -Package releases/testing/<name>` to stage it, and only after
+approval repeat with `-Promote` to select it. Both paths verify package hashes and finish with
+the registration consistency gate; `-Promote` saves the former selection as rollback, preserves
+the offline profile-backup gate and does not launch/replace running COS or install its companion.
+The root `FINISH-COS-RELEASE.ps1` is the supported entry point for local release handoff.
+`REGISTER-COS.ps1 -Check` and the normal `LAUNCH-COS.ps1` fail closed on invalid receipts,
+Git/ref mismatch or an incomplete registration journal. After interruption,
+`REGISTER-COS.ps1 -Recover` restores the previous consistent state from a journal and
+on-disk backup, refusing an unknown third-party ref change. Do not publish a 'completed' FORK
+release from the packaging command alone. Test with
+`scripts/test-register-local-cos.ps1` (isolated synthetic Git repository and packages).
+This is not a substitute for upstream's `release.yml` / `publish.yml` checks or live acceptance.
 Interrupted in-place recovery of an unmarked legacy extension uses the durable sibling
 `userData/extension.recovery-incomplete` to refuse mixed bytes across lookups/restarts;
 clear it only after completed recovery or proof that the original legacy tree was unchanged.

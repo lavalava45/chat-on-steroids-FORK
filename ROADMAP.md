@@ -243,6 +243,8 @@ PR #2347 (A) по последней проверке OPEN/CLEAN, head 603f6b73;
 
 ## 6. Следующие P1–P3 работы (после P0; без вымышленных сроков)
 
+- CONT-REC-01 (P1, R-04): преждевременное завершение после восстанавливаемой ошибки, включая annotation-only final (#2461). На 18.12.2026 upstream `456ae6622` и FORK HEAD `81690dc22` имеют одинаковые annotation-marker и owed-continue; детектор только журналирует канонический финал провайдера, не доказывает failed turn. Проверить точную принадлежность незавершённой работы и возможность штатного Continue без переклассификации произвольного финала, отдельного retry-loop или скрытия маркера. Приёмка: controlled error/repeat/quota/Stop/finish/model switch/concurrency, сохранение контекста, отсутствие replay и ограниченный счётчик Send. Открыто; живое поведение и исправление не подтверждены. Не пересекаться с текущими правками cooldown в session/input.ts.
+
 - REV-01 (P1, R-05): устойчивое принятие worker-результата и ревью по конкретной ревизии; queued, active, completed и verified должны различаться. Подтверждать re-review только реально полученным заключением, а не отправленной задачей. Связать с AUD-01/02.
 - GOAL-01 (P1, R-04): проверить end-to-end durable Goal/Loop, After Goal, Off/resume, exact ownership при ротации, WAIT_FOR_USER и recovery на действующих сценариях. Сначала исправить AUD-01.
 - CORE-01 (P1, R-01/R-03): регрессии восстановления browser/session, retained exec output, ownership/custody, permission-denied и Stop без replay; независимая проверка самых рискованных переходов.

@@ -1,5 +1,11 @@
 # COS FORK — Changelog
 
+## 2026-12-19 — Local release registration gate (FORK only)
+
+- New `scripts/register-local-cos.ps1`, `scripts/finish-local-cos.ps1`, regression `scripts/test-register-local-cos.ps1`, plus root `REGISTER-COS.ps1` and `FINISH-COS-RELEASE.ps1`. Distinguishes staged candidate from selected package; promotion advances two Git refs transactionally, with a durable pending journal, previous manifest snapshots and fail-closed recovery. Launcher now checks registry consistency before deciding which EXE to run. Offline backup/profile/rollback flow remains unchanged.
+- Real isolated writes: 300 checksum entries per synthetic package; stage/promotion/repeat, corrupted package, ref mismatch, candidate-status mismatch, three injected catchable faults, abrupt child-process exit 87 after Git mutation followed by journal rejection and explicit recovery. All scripted checks passed after correcting Windows PowerShell `git update-ref --stdin` line endings and Windows PowerShell 5.1 file replacement.
+- Production selected 2.1.61 `19859c5f7`, rollback 2.1.60 `2bc6d416f`; registered companion in Chrome Profile 1 matched 33/33 package files, stamp `867e997a1474`, extension worker version 2.1.61. Running Electron `migration/integration-261-0aa3569` has identical ASAR checksum to selected 2.1.61. No live process, user profile, Chrome installation, selected manifest, or Git build ref changed by this regression work. Full verify and live acceptance remain separate.
+
 ## 2026-12-19 — HP-DRAFT-01: pre-Send helper editor remount (source and staged package)
 
 - `47a1baba0`: isolated browser delivery patch on FORK `main`, registered as HP-DRAFT-01 in `FORK-PATCHES.md`. Clean upstream 2.1.61 `0aa3569bb` and local `pr/native-active-project-composer` limit the existing one-time editor rebind to recovery Continue; a Goal decision helper or ordinary text send rejected an unchanged React-remounted editor before authorizing Send. The historical ten `draft preserved` logs do not identify which subcheck failed, so attribution of each historical occurrence is unproven.
