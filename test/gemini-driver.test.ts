@@ -884,6 +884,44 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(flat.some(e => e.kind === 'turn_end' && e.outcome === 'completed')).toBe(true);
   });
 
+  it('dispatches an exact native tagged code block despite visual token breaks, once', async () => {
+    const dispatched: Record<string, unknown>[] = [];
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: '<!doctype html><body>' + BASE_COMPOSER + '</body>',
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage(type, payload) {
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: { nextInputId: INPUT_ID } };
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, conversationId: CID_A, purpose: 'user', text: 'inspect fixture only' } } };
+        if (type === 'gemini_tool_step' && payload.action === 'dispatch') {
+          dispatched.push(payload);
+          return { ok: true, status: 200, data: { ok: true, tool: payload.tool, surface: 'core', result: { content: [{ type: 'text', text: 'ok' }] } } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(20);
+    expect(drv.clickedSends).toHaveLength(1);
+    const command = "Get-Item 'resources\\app.asar'";
+    const args = { cmds: [command], workdir: '/fixture' };
+    const envelope = 'COS-TOOL-CALL ' + TAG + '\n' + JSON.stringify({ calls: [{ callId: 'test_read2', surface: 'core', tool: 'exec_command', args }] }, null, 2);
+    appendModel(drv.doc, 'r_native_code', '');
+    const body = drv.doc.querySelector<HTMLElement>('[data-model-response-turn-id="r_native_code"]')!;
+    const pre = drv.doc.createElement('pre');
+    const code = drv.doc.createElement('code');
+    code.setAttribute('data-testid', 'code-content');
+    code.textContent = envelope;
+    pre.append(code);
+    body.append(pre);
+    Object.defineProperty(body, 'innerText', {value:'JSON\nCopy code\n' + envelope.replace('resources\\\\app','resources\\\n\\app')});
+    await drv.runNextTick(20);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]?.args).toEqual(args);
+    expect(drv.clickedSends).toHaveLength(2);
+    await drv.runNextTick(20);
+    expect(dispatched).toHaveLength(1);
+  });
+
   it('reads the fresh helper JSON Code view instead of sending visual Tree chrome', async () => {
     const answered: string[] = [];
     const decision = '{"action":"continue","reply":"Продолжи аудит."}';

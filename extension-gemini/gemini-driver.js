@@ -755,7 +755,7 @@
 
       if (!state.settled || handledTurns.has(state.lastTurnId)) return;
 
-      const env = dom.parseToolEnvelope(state.lastText, active.tag, state.lastTurnId);
+      const env = dom.parseToolEnvelope(state.lastText, active.tag, state.lastTurnId, state.codeTexts);
       if (env.kind === 'invalid') {
         active.lastError = env.reason || 'invalid_tool_envelope';
         saveState();

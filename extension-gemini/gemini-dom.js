@@ -154,6 +154,12 @@
       lastRole,
       lastTurnId: turnId,
       lastText: last ? sectionBodyText(last) : '',
+      // Native syntax spans can add whitespace to innerText. Preserve the
+      // actual code text from this exact model response instead of repairing it.
+      codeTexts: lastRole === 'model-response'
+        ? [...last.querySelectorAll('pre code,code[data-testid="code-content"]')]
+          .filter(isVisible).map(node => node.textContent ?? '')
+        : [],
       prevRole: prev ? prev.getAttribute('data-test-id') : null,
       prevUserText: prev && prev.getAttribute('data-test-id') === 'user-query' ? sectionBodyText(prev) : '',
       lastUserText: userQueries.length ? sectionBodyText(userQueries.at(-1)) : '',
@@ -367,14 +373,15 @@
    * Parses a Gemini model response into structured COS tool call(s), explicit finish,
    * plain text, or invalid mixed envelope. Supports single or batched multi-tool JSON.
    */
-  function parseToolEnvelope(rawText, expectedTag, turnId = 't') {
+  function parseToolEnvelope(rawText, expectedTag, turnId = 't', codeTexts = []) {
     const text = norm(rawText);
-    if (!text) return { kind: 'plain', text: '' };
     const tagEscaped = expectedTag ? expectedTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : null;
     const callPrefix = expectedTag ? `COS-TOOL-CALL ${expectedTag} ` : 'COS-TOOL-CALL ';
     const finishPrefix = expectedTag ? `COS-FINISH ${expectedTag}` : 'COS-FINISH';
+    const callHead = new RegExp(tagEscaped ? '^COS-TOOL-CALL\\s+' + tagEscaped + '\\s+' : '^COS-TOOL-CALL\\s+');
+    const rawCodes = codeTexts.map(value => String(value ?? '').trim()).filter(value => callHead.test(value));
 
-    const hasCall = text.includes(callPrefix) || (tagEscaped ? new RegExp(`COS-TOOL-CALL\\s+${tagEscaped}\\b`).test(text) : false);
+    const hasCall = rawCodes.length > 0 || text.includes(callPrefix) || (tagEscaped ? new RegExp(`COS-TOOL-CALL\\s+${tagEscaped}\\b`).test(text) : false);
     const hasFinish = text.startsWith(finishPrefix) || (tagEscaped ? new RegExp(`(^|\\n)COS-FINISH\\s+${tagEscaped}\\b`).test(text) : false);
 
     if (hasCall && hasFinish) {
@@ -391,20 +398,25 @@
       return { kind: 'plain', text };
     }
 
-    // Extract single fenced block if present, else parse line starting with callPrefix.
+    // Prefer one exact native code block to its rendered projection.
+    // Fallback text may contain multiline JSON after the marker. JSON.parse
+    // still rejects malformed strings, multiple payloads and trailing prose.
     const fenceRe = /```(?:json|text)?\s*\n([\s\S]*?)```/gi;
-    const fences = [...text.matchAll(fenceRe)].map(m => m[1].trim()).filter(b => b.includes(callPrefix));
+    const raw = String(rawText ?? '').trim();
+    const fences = [...raw.matchAll(fenceRe)].map(m => m[1].trim()).filter(b => callHead.test(b));
     let payload = null;
-    if (fences.length === 1) {
-      const line = fences[0];
-      const pos = line.indexOf(callPrefix);
-      payload = line.slice(pos + callPrefix.length).trim();
+    if (rawCodes.length > 1) {
+      return { kind: 'invalid', reason: 'multiple_call_blocks' };
+    } else if (rawCodes.length === 1) {
+      payload = rawCodes[0].replace(callHead, '').trim();
+    } else if (fences.length === 1) {
+      payload = fences[0].replace(callHead, '').trim();
     } else if (fences.length > 1) {
       return { kind: 'invalid', reason: 'multiple_call_fences' };
     } else {
-      const line = text.split('\n').map(l => l.trim()).find(l => l.startsWith(callPrefix));
+      const line = new RegExp('^[\\t ]*' + callHead.source.slice(1), 'm').exec(raw);
       if (!line) return { kind: 'invalid', reason: 'malformed_call_line' };
-      payload = line.slice(callPrefix.length).trim();
+      payload = raw.slice(line.index + line[0].length).trim();
     }
 
     let parsed;
