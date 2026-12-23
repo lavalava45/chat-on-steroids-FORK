@@ -227,7 +227,11 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
       const current=await chrome.tabs.query({url:GEMINI});
       let idle=true;
       for(const tab of current) {
-        if(tab.pendingUrl||tab.discarded||tab.status!=='complete'||tab.incognito){idle=false;break;}
+        // Like the stock Companion, skip discarded pages: Chrome has no live
+        // content script there. Pending input and tool work is already fenced
+        // by the desktop. A loading, frozen or uncertain live page still holds.
+        if(tab.incognito||tab.discarded===true)continue;
+        if(tab.pendingUrl||tab.frozen||tab.status!=='complete'){idle=false;break;}
         const source=await ownedSource(tab);
         const proof=source&&await tabReply(tab.id,{type:'clf-gemini-driver-ping'},{documentId:source.documentId});
         if(!proof?.ok||proof.busy!==false||proof.deliveryUnsafe!==false||!ownsDocument(source)){idle=false;break;}

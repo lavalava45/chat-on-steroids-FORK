@@ -17,10 +17,11 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
-  it.each(['idle','busy','sending','missing','already-offered'])('reloads independently only with idle proof (%s)',async scenario=>{
+  it.each(['idle','discarded-other','busy','sending','missing','already-offered'])('reloads independently only with idle proof (%s)',async scenario=>{
     const f=fixture();
     if(scenario==='already-offered')f.local.cosGeminiAddon.lastReloadOffer='aaaaaaaaaaaa';
     f.tabs.set(1,{id:1,url:gem,status:'complete'});
+    if(scenario==='discarded-other')f.tabs.set(2,{id:2,url:'https://gemini.google.com/app/another12345',status:'unloaded',discarded:true});
     await f.reg(1);
     await f.addon.pump();
     f.payload.extensionUpdate={build:'aaaaaaaaaaaa',busy:false};
@@ -28,7 +29,7 @@ describe('independent Gemini addon',()=>{
     f.chrome.tabs.sendMessage.mockImplementation(async()=>scenario==='missing'?null:{ok:true,busy:scenario==='busy',deliveryUnsafe:scenario==='busy'});
     f.fetcher.mockImplementation(async(url:string)=>url.startsWith('chrome-extension')?{text:async()=> '123456789abc'} as any:{ok:true,status:200,json:async()=>url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:url.endsWith('/gemini/update')?{ready:true,build:'aaaaaaaaaaaa'}:f.payload} as any);
     await f.addon.pump();
-    expect(f.chrome.runtime.reload).toHaveBeenCalledTimes(scenario==='idle'?1:0);
+    expect(f.chrome.runtime.reload).toHaveBeenCalledTimes(['idle','discarded-other'].includes(scenario)?1:0);
   });
   it('accepts only exact Gemini origins and never opens another provider input, including fresh openings',async()=>{
     const f=fixture(); await f.addon.pump();
