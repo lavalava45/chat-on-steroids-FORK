@@ -1,3 +1,28 @@
+## 19.12.2026 — local release registration and launcher gate
+
+Local Windows FORK release completion now uses `FINISH-COS-RELEASE.ps1` (source owners
+`scripts/finish-local-cos.ps1` and `scripts/register-local-cos.ps1`): a package is first
+verified and staged as a separate candidate; `-Promote` is required to select it for the
+next launch. All package receipts and required extension bytes are checked, both Git refs
+and all three manifests must agree, and the launcher's normal/rollback `-Describe` run
+before successful completion. Pending registration journal blocks launch until explicit
+recovery; previous selection and rollback are preserved, profile backup gate unchanged.
+Synthetic isolated regression `scripts/test-register-local-cos.ps1` covers 300-file
+receipts, stage, promote, repeat, corruption, mismatched refs/status, three injected
+partial failures and abrupt process termination/recovery. This is a local acceptance
+gate, not a substitute for full verify or a live ChatGPT acceptance.
+
+Chrome Profile 1 unpacked extension is registered at
+`releases/testing/2.1.61-upstream-19859c5f7/resources/extension`. On 19 December,
+its 33 extension files matched the package byte-for-byte; manifest/service-worker
+version 2.1.61 and stamp `867e997a1474`. The separately running Electron process
+is in `migration/integration-261-0aa3569/release/win-unpacked` and its app.asar
+has the same SHA-256 as selected 2.1.61; the process was not restarted.
+
+## 18.12.2026 - registered selected 2.1.61
+
+Selected/candidate and build/current: 19859c5f7, upstream 0aa3569bb, extension 867e997a1474. Rollback and build/rollback: 2bc6d416f (2.1.60), extension f5ee06e76f07. Both packages: 316 receipt hashes PASS and launcher Describe PASS. 2138 tests recorded for 2.1.61; full verify and formal live acceptance open. Older entries below are historical.
+
 # COS — current source and retained packages (2026-12-06 local)
 
 **14.12.2026 — source integration only:** current `main` incorporates upstream `585729543` (#2536, #2438), preserving independent FORK guards; 828 targeted cases and typecheck PASS. The package built from `2bc6d416f` below does not contain this integration. No new package, build ref, manifest, extension or process changes made by this integration. The active executable was observed in `releases/testing/2.1.60-upstream-2bc6d416f`; selected/rollback manifests remain separate. A new build requires exact current source export and separate acceptance.
