@@ -581,8 +581,11 @@ export function initChatModels(onPaint?: () => void): void {
   });
   modelMenu?.addEventListener('toggle', () => {
     if (!modelMenu.open) closeModelChoices();
-    // The same menu also chooses Gemini. Opening it is not permission to open
-    // a ChatGPT catalog tab; explicit Refresh or a ChatGPT send can request it.
+    // Preserve native ChatGPT catalog discovery, but never start it for Gemini.
+    else if (!catalog.models.length &&
+      (document.getElementById('composerProvider') as HTMLSelectElement | null)?.value !== 'gemini') {
+      $('refreshComposerModels').click();
+    }
   });
   for (const [modelId, effortId, allowEmpty] of pairs) {
     document.getElementById(modelId)?.addEventListener('change', () => {

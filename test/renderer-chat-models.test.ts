@@ -5,6 +5,21 @@ import { readFile } from 'node:fs/promises';
 
 let dom: JSDOM;
 afterEach(() => { dom?.window.close(); vi.unstubAllGlobals(); vi.resetModules(); });
+it.each(['chatgpt', 'gemini'])('only discovers the ChatGPT catalog on opening its own model menu (%s)', async provider => {
+  dom = new JSDOM(await readFile('src/renderer/index.html', 'utf8'));
+  vi.stubGlobal('window', dom.window); vi.stubGlobal('document', dom.window.document);
+  const catalog = { state: 'unknown', models: [] };
+  const requestChatModels = vi.fn(async () => ({ ok: true, data: catalog }));
+  Object.assign(dom.window, { api: { getChatModels: async () => ({ ok: true, data: catalog }), requestChatModels } });
+  const { initChatModels, applyChatModels } = await import('../src/renderer/chat-models.js');
+  initChatModels(); applyChatModels({ multiAgent: {}, goal: {} } as Config); await Promise.resolve();
+  const doc = dom.window.document;
+  (doc.getElementById('composerProvider') as HTMLSelectElement).value = provider;
+  const menu = doc.getElementById('modelMenu') as HTMLDetailsElement;
+  menu.open = true;
+  menu.dispatchEvent(new dom.window.Event('toggle'));
+  expect(requestChatModels).toHaveBeenCalledTimes(provider === 'chatgpt' ? 1 : 0);
+});
 it('opens the model list as presentation only and returns focus through both Escape boundaries', async () => {
   dom = new JSDOM(await readFile('src/renderer/index.html', 'utf8'));
   vi.stubGlobal('window', dom.window); vi.stubGlobal('document', dom.window.document);
