@@ -2,6 +2,8 @@
 
 ## 23.12.2026 — Gemini Web: independent add-on architecture
 
+- Main-browser live acceptance for Gemini transport and Goal succeeded on separate 3115 dev runtime with stock 8765 Companion present. Exact same-document proof fix, cancelled input receipt restored with zero tools and no replay, then fresh native read/patch/test and Goal helper/retirement verified. See FORK-CHANGELOG for receipts and remaining acceptance gates. Production selection unchanged.
+
 - Keep all earlier integrated FORK deltas. Change only provider-specific browser behavior and the minimal shared desktop provider routing. Stock Companion manifest/background restored to the selected predecessor; upstream Active Tabs plus existing FORK changes preserved. Document/queue custody and exact provider IDs remain mandatory; no parallel Goal planner, new tool surface or weakened permissions.
 - Independent addon directory, version/stamp, allowed Gemini host, stable publication; reuse author atomic extension materialization. Test qualification: 154 targeted + 984 adjacent/original tests, typecheck and build. Live two-extension acceptance still pending. Prior combined candidate is preserved as historical evidence, not the chosen architecture.
 

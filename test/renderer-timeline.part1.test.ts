@@ -893,12 +893,13 @@ it.each([
 
 // #2437: a cancelled message whose delivery was confirmed late (a receipt after the timeout) is delivered, not undelivered.
 it.each([
-  { scenario: 'cancelled with a late receipt', deliveredAt: 5, undelivered: false },
-  { scenario: 'cancelled without a receipt', deliveredAt: undefined, undelivered: true }
-])('classifies a cancelled message by its receipt ($scenario)', async ({ deliveredAt, undelivered }) => {
+  { scenario: 'cancelled with a late receipt', deliveredAt: 5, undelivered: false, provider: 'chatgpt' as const },
+  { scenario: 'cancelled without a receipt', deliveredAt: undefined, undelivered: true, provider: 'chatgpt' as const },
+  { scenario: 'Gemini cancelled with a late receipt', deliveredAt: 5, undelivered: false, provider: 'gemini' as const }
+])('classifies a cancelled message by its receipt ($scenario)', async ({ deliveredAt, undelivered, provider }) => {
   const { w, live, append } = await boot([]);
   live.inputs.push({ id: 'late-receipt', sessionId: summary([]).id, text: 'Delivered after the timeout', mode: 'auto', dueAt: 0, model: null,
-    reasoningEffort: null, state: 'cancelled', owner: null, createdAt: 0, conversationId: 'chat-b',
+    reasoningEffort: null, state: 'cancelled', owner: null, createdAt: 0, conversationId: 'chat-b', provider,
     error: 'Cancelled locally; delivery was later confirmed in ChatGPT.', ...(deliveredAt === undefined ? {} : { deliveredAt, messageId: 'late-message' }) });
   await append([]);
   const node = w.document.querySelector('#timelineContent [data-input-id="late-receipt"]');
@@ -906,6 +907,7 @@ it.each([
   expect(node!.classList.contains('is-undelivered')).toBe(undelivered);
   expect(node!.classList.contains('is-not-taken')).toBe(undelivered);
   expect(node!.querySelector('.pending-message-badge')?.textContent ?? null).toBe(undelivered ? 'Failed' : null);
+  expect(node!.querySelector('.pending-message-status')?.textContent).toContain(provider === 'gemini' ? 'Gemini' : 'ChatGPT');
 });
 
 // #2437: the look also covers attachments, and a row that has attachments and no text.
@@ -1266,12 +1268,14 @@ describe("a new chat's first message held for its project's ChatGPT Project", ()
     await waitFor(() => expect(w.document.querySelector('#inputQueue .pending-message')?.textContent ?? '').toContain('Hi'), { timeout: 5000 });
     expect(w.document.querySelector('#inputQueue .pending-message')?.textContent).not.toContain('ChatGPT Project');
     expect(w.document.getElementById('modelMenu')?.dataset.provider).toBe('gemini');
+    expect(w.document.querySelector('label[for="chatInput"]')?.textContent).toBe('Message Gemini');
     expect(w.document.getElementById('geminiComposerModels')?.hidden).toBe(false);
     expect(w.document.getElementById('geminiObservedModel')?.textContent).toContain('not yet observed');
     w.document.getElementById('newChat')!.click(); await settle();
     const provider = w.document.getElementById('composerProvider') as HTMLSelectElement;
     provider.value = 'chatgpt'; provider.dispatchEvent(new w.Event('change', { bubbles: true }));
     expect(w.document.getElementById('modelMenu')?.dataset.provider).toBe('chatgpt');
+    expect(w.document.querySelector('label[for="chatInput"]')?.textContent).toBe('Message ChatGPT');
     expect(w.document.getElementById('geminiComposerModels')?.hidden).toBe(true);
   });
 });
