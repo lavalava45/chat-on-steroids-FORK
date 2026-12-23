@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
-const source = fs.readFileSync('extension/gemini-upload.js', 'utf8').replace('export async function', 'async function');
+const source = fs.readFileSync('extension-gemini/gemini-upload.js', 'utf8').replace('export async function', 'async function');
 type Listener = (source: { tabId: number }, method: string, params: { backendNodeId: number }) => void;
 function setup(eventTab: number | null) {
   let listener: Listener | undefined;
@@ -50,7 +50,7 @@ describe('native Gemini exact result upload', () => {
 });
 
 describe('Gemini upload rendering custody', () => {
-  const renderer = fs.readFileSync('extension/active-tabs.js', 'utf8').replace('export function', 'function');
+  const renderer = fs.readFileSync('extension-gemini/active-tabs.js', 'utf8').replace('export function', 'function');
   function fixture() {
     const tab = { id: 7, url: 'https://gemini.google.com/app/abcd1234ef56' };
     const chrome = { tabs: { get: vi.fn(async () => ({ ...tab })) }, storage: { session: {

@@ -1,0 +1,73 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createGeminiAddon, geminiConversationFromUrl, isGeminiUrl } from '../extension-gemini/background.js';
+const G='gemini-aabbccddeeff0011', INPUT='12345678-1234-1234-1234-123456789012';
+const other='https://chatgpt.com/c/12345678-1234-1234-1234-123456789012';
+const gem='https://gemini.google.com/app/aabbccddeeff0011';
+function fixture() {
+  const tabs=new Map<number,any>(), local:any={cosGeminiAddon:{id:'testgeminiaddon123',port:8765,token:'fixture-token'}}, session:any={};
+  const storage=(obj:any)=>({get:vi.fn(async (keys:any)=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,obj[k]]))),set:vi.fn(async v=>{Object.assign(obj,structuredClone(v));})});
+  const listener=()=>({addListener:vi.fn()});
+  const chrome:any={runtime:{id:'addon',getManifest:()=>({version:'0.1.0'}),getURL:(p:string)=>'chrome-extension://addon/'+p,onMessage:listener(),reload:vi.fn()},storage:{local:storage(local),session:storage(session)},
+    tabs:{query:vi.fn(async (q:any)=>[...tabs.values()].filter(t=>!q.url||t.url.startsWith('https://gemini.google.com/'))),get:vi.fn(async(id:number)=>tabs.get(id)),create:vi.fn(async ({url}:any)=>{const tab={id:tabs.size+10,url,status:'complete'};tabs.set(tab.id,tab);return tab;}),update:vi.fn(async(id:number,{url}:any)=>{const t={...tabs.get(id),url};tabs.set(id,t);return t;}),remove:vi.fn(async(id:number)=>{tabs.delete(id);}),reload:vi.fn(async()=>{}),sendMessage:vi.fn(async()=>null),onRemoved:listener()},
+    debugger:{attach:vi.fn(async()=>{}),detach:vi.fn(async()=>{}),getTargets:vi.fn(async()=>[]),sendCommand:vi.fn(async()=>({})),onDetach:listener()},scripting:{executeScript:vi.fn(async()=>{})},alarms:{create:vi.fn(),onAlarm:listener()}};
+  const payload:any={inputs:[],repairs:[],inputOpeningIds:[],conversations:[]};
+  const fetcher=vi.fn(async(url:string,_init:any)=>{if(url.startsWith('chrome-extension'))return {text:async()=> '123456789abc'};const body=url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:url.includes('/repairs/claim')?{allowed:true}:url.includes('/status')?payload:{};return {ok:true,status:200,json:async()=>body};});
+  const addon=createGeminiAddon(chrome,fetcher as any, null as any);
+  const reg=(id:number,doc='doc-1',url=tabs.get(id)?.url)=>new Promise<any>(resolve=>addon.message({type:'register_document',navigationEpoch:1},{id:'addon',tab:{id},documentId:doc,frameId:0,url},resolve));
+  return {addon,chrome,tabs,local,session,fetcher,payload,reg};
+}
+describe('independent Gemini addon',()=>{
+  it.each(['idle','busy','sending','missing','already-offered'])('reloads independently only with idle proof (%s)',async scenario=>{
+    const f=fixture();
+    if(scenario==='already-offered')f.local.cosGeminiAddon.lastReloadOffer='aaaaaaaaaaaa';
+    f.tabs.set(1,{id:1,url:gem,status:'complete'});
+    await f.reg(1);
+    await f.addon.pump();
+    f.payload.extensionUpdate={build:'aaaaaaaaaaaa',busy:false};
+    if(scenario==='sending')f.payload.inputSendingIds=[INPUT];
+    f.chrome.tabs.sendMessage.mockImplementation(async()=>scenario==='missing'?null:{ok:true,busy:scenario==='busy',deliveryUnsafe:scenario==='busy'});
+    f.fetcher.mockImplementation(async(url:string)=>url.startsWith('chrome-extension')?{text:async()=> '123456789abc'} as any:{ok:true,status:200,json:async()=>url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:url.endsWith('/gemini/update')?{ready:true,build:'aaaaaaaaaaaa'}:f.payload} as any);
+    await f.addon.pump();
+    expect(f.chrome.runtime.reload).toHaveBeenCalledTimes(scenario==='idle'?1:0);
+  });
+  it('accepts only exact Gemini origins and never opens another provider input, including fresh openings',async()=>{
+    const f=fixture(); await f.addon.pump();
+    expect(isGeminiUrl(other)).toBe(false);expect(geminiConversationFromUrl(gem)).toBe(G);
+    expect(geminiConversationFromUrl('https://gemini.google.com.evil.example/app/aabbccddeeff0011')).toBeNull();
+    await f.addon.deliver({id:INPUT,provider:'chatgpt',conversationId:null},[],false);
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect((await f.addon.call('/project-create')).status).toBe(403);
+    await f.addon.deliver({id:INPUT,provider:'gemini',conversationId:null},[],false);
+    expect(f.chrome.tabs.create).toHaveBeenCalledTimes(1);
+    expect(f.chrome.tabs.create.mock.calls[0][0].url).toContain('https://gemini.google.com/app?cos-input=');
+    await f.addon.deliver({id:INPUT,provider:'gemini',conversationId:null},[...f.tabs.values()],false);
+    expect(f.chrome.tabs.create).toHaveBeenCalledTimes(1);
+    const req=f.fetcher.mock.calls.find(([url])=>url.endsWith('/status'));
+    expect(req?.[1].headers['x-extension-provider']).toBe('gemini');
+    expect(JSON.parse(req?.[1].body).openConversations).toEqual([]);
+  });
+  it.each(['safe','draft','pinned','navigated','duplicate','wrong-document','wrong-chat'])('retires only a proven Gemini helper (%s)',async scenario=>{
+    const f=fixture(); const tab={id:33,url:gem,status:'complete',pinned:scenario==='pinned'};f.tabs.set(33,tab);
+    expect(await f.reg(33)).toMatchObject({ok:true});
+    const row={id:INPUT,provider:'gemini',conversationId:G,lifetime:'temporary-planner',owner:'owner',close:true};
+    const candidate=[tab];if(scenario==='duplicate')candidate.push({...tab,id:34});
+    f.chrome.tabs.sendMessage.mockImplementation(async(_id:number,msg:any)=>{if(msg.type==='clf-gemini-driver-ping')return {ok:true};if(scenario==='navigated')f.tabs.set(33,{...tab,url:other});if(scenario==='wrong-document')await f.reg(33,'doc-2');return {safe:scenario!=='draft',conversationId:scenario==='wrong-chat'?'gemini-other1234':G};});
+    await f.addon.closeTerminal(row,candidate);
+    expect(f.chrome.tabs.remove).toHaveBeenCalledTimes(scenario==='safe'?1:0);
+  });
+  it.each(['healthy','loading','discarded','navigated','missing'])('injects an already-open Gemini driver only when safe (%s)',async scenario=>{
+    const f=fixture(),tab={id:71,url:gem,status:scenario==='loading'?'loading':'complete',discarded:scenario==='discarded'};f.tabs.set(71,tab);
+    f.chrome.tabs.sendMessage.mockImplementation(async()=>{if(scenario==='navigated')f.tabs.set(71,{...tab,url:other});return scenario==='healthy'?{ok:true}:null;});
+    await f.addon.ensureDriver(tab);
+    expect(f.chrome.scripting.executeScript).toHaveBeenCalledTimes(scenario==='missing'?1:0);
+  });
+  it('keeps a new document lease and rejects a late document from the same tab or a foreign page',async()=>{
+    const f=fixture();f.tabs.set(4,{id:4,url:gem,status:'complete'});expect(await f.reg(4,'old')).toMatchObject({ok:true});expect(await f.reg(4,'new')).toMatchObject({ok:true});expect(await f.reg(4,'old')).toMatchObject({ok:false});
+    f.tabs.set(5,{id:5,url:other,status:'complete'});expect(await f.reg(5,'foreign')).toMatchObject({ok:false});
+  });
+  it('does not ask an unrelated installed COS to pair',async()=>{
+    const f=fixture();f.fetcher.mockImplementation(async(url:string)=>url.startsWith('chrome-extension')?{text:async()=>''} as any:{ok:true,json:async()=>({app:'chat-on-steroids',bridge:15})} as any);
+    expect(await f.addon.pair()).toMatchObject({ok:false,error:'app_not_found'});
+    expect(f.fetcher.mock.calls.some(([url])=>url.endsWith('/pair'))).toBe(false);
+  });
+});

@@ -6,7 +6,7 @@ import { logInfo } from './logger.js';
 
 const subscribers = new Set<(topic: string) => void>();
 /** The CoS browser's own copy of the extension, or the one in the person's browser. */
-export type WakeHost = 'cos' | 'browser';
+export type WakeHost = 'cos' | 'browser' | 'gemini';
 export type ChatResyncDetail = { tabId: number; conversationId: string; reason: string };
 export type ChatResyncResult = { browsers: number; responded: number; tabs: number; confirmed: number; details?: ChatResyncDetail[] };
 export function wakeBrowserWork(topic: 'wake' | 'browser-control' = 'wake'): void {
@@ -128,7 +128,7 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
     if (url.pathname !== '/wake' || !allowed(request) || sockets.clients.size >= 8) { socket.destroy(); return; }
     const host = url.searchParams.get('host');
     sockets.handleUpgrade(request, socket, head, (client) => {
-      if (host === 'cos' || host === 'browser') hosts.set(client, host);
+      if (host === 'cos' || host === 'browser' || host === 'gemini') hosts.set(client, host);
       const generation = epoch;
       let authenticating = false;
       const deadline = setTimeout(() => client.terminate(), 5000);

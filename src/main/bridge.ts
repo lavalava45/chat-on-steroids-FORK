@@ -1,4 +1,4 @@
-import { CHAT_PROVIDERS, isGeminiConversationId, isProviderConversationId, providerChatUrl, providerNewChatUrl } from '../shared/provider.js';
+import { CHAT_PROVIDERS, isGeminiConversationId, isProviderConversationId, providerChatUrl, providerNewChatUrl, type ChatProvider } from '../shared/provider.js';
 import { dispatchProviderTool, recoverProviderToolResult } from './mcp/provider-dispatch.js';
 import { stageGeminiResultFile } from './mcp/gemini-result-file.js';
 import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
@@ -284,7 +284,7 @@ import { sessionWorkingAt } from '../shared/session-activity.js';
 import { requestCorrelation } from './session/correlation.js';
 import { completeImageExport, IMAGE_EXPORT_BODY_BYTES, pendingImageExports } from './image-export.js';
 import { bindAgentWorkspace } from './workspace.js';
-import { extensionUpdateOffer, prepareExtensionUpdate, shippedExtensionBuild } from './extension-path.js';
+import { extensionUpdateOffer, prepareExtensionUpdate, shippedExtensionBuild, geminiAddonUpdateOffer, prepareGeminiAddonUpdate, shippedGeminiAddonBuild } from './extension-path.js';
 
 /** Fixed candidates so the extension can find the app without being told a port. */
 export const DEFAULT_PORTS = BROWSER_BRIDGE_AUTO_PORTS;
@@ -767,11 +767,23 @@ const announcedExtensions = new Map<string, number>();
 const EXTENSION_ANNOUNCE_MS = 30 * 60_000;
 /** When each extension build last made a request, to tell a stale companion from a lone one. */
 const extensionBuildSeenAt = new Map<string, number>();
+const geminiAddonBuildSeenAt = new Map<string, number>();
 const STALE_COMPANION_WINDOW_MS = 60_000;
 
 function extensionBuildOf(req: http.IncomingMessage): string | null {
   const build = req.headers['x-extension-build'];
   return typeof build === 'string' && /^[0-9a-f]{12}$/.test(build) ? build : null;
+}
+
+/** An unmodified author Companion sends no provider header and owns ChatGPT only. */
+function companionProvider(req: http.IncomingMessage): ChatProvider {
+  return req.headers['x-extension-provider'] === 'gemini' ? 'gemini' : 'chatgpt';
+}
+function providerOwnsChat(provider: ChatProvider, id: unknown): boolean {
+  return provider === 'gemini' ? isGeminiConversationId(id) : !isGeminiConversationId(id);
+}
+function providerOwnsInput(provider: ChatProvider, row: { provider?: ChatProvider; conversationId?: string | null }): boolean {
+  return (row.provider ?? (isGeminiConversationId(row.conversationId) ? 'gemini' : 'chatgpt')) === provider;
 }
 
 /**
@@ -786,6 +798,12 @@ function extensionBuildOf(req: http.IncomingMessage): string | null {
  * exactly as before.
  */
 function staleCompanion(req: http.IncomingMessage): boolean {
+  if (companionProvider(req) === 'gemini') {
+    const stamp = extensionBuildOf(req), shipped = shippedGeminiAddonBuild();
+    const seen = shipped ? geminiAddonBuildSeenAt.get(shipped) : undefined;
+    return Boolean(stamp && shipped && stamp !== shipped && seen !== undefined &&
+      Date.now() - seen < STALE_COMPANION_WINDOW_MS);
+  }
   // Firefox updates its signed add-on itself, up to a day after the app, while a Chromium copy
   // updates within minutes. Where ChatGPT runs in Firefox, refusing its add-on meanwhile would
   // leave every new chat unclaimed (measured 2026-10-14), so the chosen Firefox keeps working.
@@ -802,6 +820,7 @@ function staleCompanion(req: http.IncomingMessage): boolean {
  * recording and stopping what the person opens in it. Without the built-in browser it works on.
  */
 function notChosenBrowser(req: http.IncomingMessage): boolean {
+  if (companionProvider(req) === 'gemini') return false;
   return getConfig().ui.chatBrowser === 'cos' && req.headers['x-extension-host'] !== 'cos' && cosExtensionPresent();
 }
 /**
@@ -2032,6 +2051,15 @@ function reportedExtension(): { version: string; engine?: 'gecko' } | null {
 }
 
 function noteExtensionVersion(req: http.IncomingMessage): void {
+  if (companionProvider(req) === 'gemini') {
+    const stamp = extensionBuildOf(req);
+    if (stamp) {
+      geminiAddonBuildSeenAt.delete(stamp);
+      geminiAddonBuildSeenAt.set(stamp, Date.now());
+      if (geminiAddonBuildSeenAt.size > 16) geminiAddonBuildSeenAt.delete(geminiAddonBuildSeenAt.keys().next().value!);
+    }
+    return;
+  }
   const version = req.headers['x-extension-version'];
   const protocol = extensionProtocol(req);
   const stamp = extensionBuildOf(req);
@@ -3692,7 +3720,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
     res.writeHead(204, {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-instance, x-extension-engine',
+      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-instance, x-extension-engine, x-extension-provider',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       // Chrome asks for this before letting an extension reach a loopback address.
       'access-control-allow-private-network': 'true',
@@ -3720,7 +3748,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         compatible: extensionProtocol(req) === null ? null : protocolCompatible(req),
         paired: stored !== null && stored !== BROWSER_DISCONNECTED,
         disconnected: stored === BROWSER_DISCONNECTED,
-        providers: CHAT_PROVIDERS
+        providers: CHAT_PROVIDERS,
+        geminiAddonProtocol: 1
       },
       origin
     );
@@ -3783,7 +3812,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!provisioned) return json(res, 409, { error: 'browser_disconnected' }, origin);
     // Accepted and holding its token: the extension is connected (an announced version alone could still be refused).
     markStartup('extension');
-    const appeared = noteBrowserSeen(req);
+    const appeared = companionProvider(req) === 'gemini' ? false : noteBrowserSeen(req);
     if (!provisioned.reused) {
       logInfo('bridge: browser extension connected and provisioned');
     }
@@ -3811,7 +3840,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // Charge only an authenticated extension. A random local process must not be able to
   // consume the browser's shared budget before failing origin/authentication.
   if (rateLimited()) return json(res, 429, { error: 'rate_limited' }, origin);
-  if (noteBrowserSeen(req)) changed();
+  if (companionProvider(req) !== 'gemini' && noteBrowserSeen(req)) changed();
+
+  if (companionProvider(req) === 'gemini' && !['/status', '/input/claim', '/input/ack', '/input/fail', '/input/answer', '/input/opening-unavailable', '/events', '/activity', '/goal/draft', '/goal/ack', '/provider-tool/step', '/repairs/claim', '/gemini/update'].includes(route))
+    return json(res, 403, { error: 'provider_route_not_available' }, origin);
 
   // Only an explicit login operation accepts a session. Never put cookies in diagnostics,
   // command journals, status snapshots, recorder events or HTTP error descriptions.
@@ -3986,11 +4018,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // an agent or an active Goal" (almost always true on a busy install), is what a reload could
   // cut short; the pages report their own in-flight turns to the extension directly.
   const extensionUpdateReply = (running: string | null) => {
-    const offer = extensionUpdateOffer(running);
+    const offer = companionProvider(req) === 'gemini' ? geminiAddonUpdateOffer(running) : extensionUpdateOffer(running);
     return offer ? { ...offer, busy: runningToolCalls() > 0 } : null;
   };
   // The extension is idle and about to reload into the build this app ships: bring the folder
   // Chrome loads from up to date first, and say whether it now holds that build.
+  if (route === '/gemini/update' && req.method === 'POST') {
+    if (companionProvider(req) !== 'gemini') return json(res, 403, { error: 'provider_route_not_available' }, origin);
+    if (claimsInProgress > 0 || (await listInputs()).some(row => providerOwnsInput('gemini', row) && inBrowserDelivery(row)))
+      return json(res, 200, { ready: false, hold: 'sending' }, origin);
+    if (runningToolCalls() > 0) return json(res, 200, { ready: false, hold: 'app-busy' }, origin);
+    const prepared = prepareGeminiAddonUpdate(extensionBuildOf(req));
+    if (prepared?.ready) extensionReloads.set(browserOf(req) ?? '', Date.now() + EXTENSION_RELOAD_PAUSE_MS);
+    return json(res, 200, prepared ?? { ready: false }, origin);
+  }
   if (route === '/extension/update' && req.method === 'POST') {
     // Read first, so the holds below are checked at the moment the folder is replaced (CodeRabbit on #1961).
     const updateBody = await readBody(req).catch(() => null) as { pastBusyChatsMs?: unknown } | null;
@@ -4020,7 +4061,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
 
   if (route === '/status') {
-    const live = liveConversations();
+    const provider = companionProvider(req);
+    const addon = provider === 'gemini';
+    const live = liveConversations().filter(row => providerOwnsChat(provider, row.conversationId));
     let openConversations: string[] = [];
     let stalledConversations: string[] = [];
     let geminiOpenConversations: string[] = [];
@@ -4041,10 +4084,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 400, { error: 'invalid_gemini_open_conversations' }, origin);
       }
       geminiOpenConversations = (body.geminiOpenConversations ?? []) as string[];
-      noteExtensionUpdateHold(body.updateHold, browserOf(req));
-      revealRequested = body.canReveal === true;
-      imageExportRequested = body.canExportImages === true;
-      if (req.headers['x-extension-host'] === 'browser' && externalExtension?.browserId !== undefined &&
+      if (!addon) noteExtensionUpdateHold(body.updateHold, browserOf(req));
+      if (addon) { openConversations = []; stalledConversations = []; }
+      else geminiOpenConversations = [];
+      revealRequested = !addon && body.canReveal === true;
+      imageExportRequested = !addon && body.canExportImages === true;
+      if (!addon && req.headers['x-extension-host'] === 'browser' && externalExtension?.browserId !== undefined &&
           externalExtension.browserId === browserOf(req)) {
         // Whether this browser may open chatgpt.com at all; older extensions say nothing (unknown).
         const access = typeof body.chatgptAccess === 'boolean' ? body.chatgptAccess : undefined;
@@ -4052,7 +4097,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         noteExternalLogin(externalExtension.browserId, typeof body.chatGptSignedIn === 'boolean' ? body.chatGptSignedIn : null);
       }
     }
-    const openSet = new Set(openConversations);
+    const openSet = new Set(addon ? geminiOpenConversations : openConversations);
     const tabPolicy = await browserTabPolicy(openSet);
     // A discarded or frozen tab still answers the extension's tab query, so neither the close
     // path nor the silence sweep ever fires for it — while its page can neither record nor
@@ -4068,6 +4113,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // mean the last repair did not happen. Empty, which is almost always, costs one request.
     const repaired = url.searchParams.get('repaired');
     const repairFailed = url.searchParams.get('repairFailed');
+    const repairToken = repaired || repairFailed || url.searchParams.get('repairHeld') || url.searchParams.get('repairCleared');
+    const repairOwner = repairToken ? [...repairsInFlight].find(([, repair])=>repair.token===repairToken)?.[0] : null;
+    if (repairOwner && !providerOwnsChat(provider, repairOwner)) return json(res, 409, { error: 'wrong_provider' }, origin);
     const repairAction = url.searchParams.get('repairAction');
     const action = repairAction === 'reloaded' || repairAction === 'reopened' || repairAction === 'resumed' ||
       repairAction === 'preserved' || repairAction === 'present' ? repairAction : null;
@@ -4081,9 +4129,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (repairHeld) await noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
-    const revivals = pendingBrowserRevivals();
+    const revivals = pendingBrowserRevivals().filter(row => providerOwnsChat(provider, row.conversationId));
     const revival = revivals[0] ?? null;
-    const inputRows = await listInputs();
+    const inputRows = (await listInputs()).filter(row => providerOwnsInput(provider, row));
     const browser = browserOf(req);
     if (browser) browserSeenAt.set(browser, Date.now());
     if (browser && req.method === 'POST') {
@@ -4102,10 +4150,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // then refused their pages (VM, 2026-10-19).
     const refusedAsStale = staleCompanion(req);
     const takesWork = !otherBrowser && !refusedAsStale;
-    const pendingInputs = otherBrowser ? [] : await pendingBrowserInputs();
+    const pendingInputs = otherBrowser ? [] : (await pendingBrowserInputs()).filter(row => providerOwnsInput(provider, row));
     const pendingIds = new Set((await pendingBrowserInputs()).map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
-    const titleBrowser = req.method === 'POST' ? webTitleBrowser(req) : null;
+    const titleBrowser = !addon && req.method === 'POST' ? webTitleBrowser(req) : null;
     const webChatTitleCheck = titleBrowser ? offerWebChatTitleCheck(titleBrowser) : undefined;
     return json(
       res,
@@ -4113,17 +4161,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       {
         ok: true,
         conversations: live,
-        stopTurns: await pendingStopCommands(),
-        modelCatalogRequest: otherBrowser ? null : pendingChatModelRequest(),
+        stopTurns: (await pendingStopCommands()).filter(row => providerOwnsChat(provider, row.conversationId)),
+        modelCatalogRequest: addon || otherBrowser ? null : pendingChatModelRequest(),
         // This install's connector names, so the extension recognizes exactly its own traffic.
         connectorNames: connectorNames(getConfig().connectorSuffix),
         // Apps proven to be this install's connectors, so a renamed connector is still recognized.
         connectorApps: Object.fromEntries(Object.entries(connectorApps()).map(([surface, apps]) =>
           [surface, apps.map(({ appId, linkId, name }) => ({ appId, linkId, name }))])),
-        pluginRefreshRequests: otherBrowser ? [] : (await authorizedPluginRefreshPublications(getConfig().ui.autoRefreshPlugins === true)).map(({ surface, schemaId, connectorName }) => ({ surface, schemaId, connectorName })),
-        browserPreferenceRequest: pendingBrowserPreferenceRequest(),
+        pluginRefreshRequests: addon || otherBrowser ? [] : (await authorizedPluginRefreshPublications(getConfig().ui.autoRefreshPlugins === true)).map(({ surface, schemaId, connectorName }) => ({ surface, schemaId, connectorName })),
+        browserPreferenceRequest: addon ? null : pendingBrowserPreferenceRequest(),
         ...(webChatTitleCheck ? { webChatTitleCheck } : {}),
-        projectCreateRequests: otherBrowser ? [] : await pendingProjectCreates(),
+        projectCreateRequests: addon || otherBrowser ? [] : await pendingProjectCreates(),
         inputOpeningIds: inputRows.filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).map(row => row.id),
         retainedOpeningIds: inputRows.filter(row => row.provider === 'gemini' && row.opening && row.state === 'failed' &&
           !row.conversationId && !row.lifetime).map(row => row.id),
@@ -4154,21 +4202,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         browserOnly: getConfig().ui.browserOnly === true,
         browserWorkArea: currentBrowserWorkArea(),
         browserWindowBounds: browserWindowBounds(),
-        commands: commands.length,
+        commands: addon ? 0 : commands.length,
         // Rendering custody follows the actual command ledger, including its retirement.
-        commandIds: commands.map(command => command.id),
+        commandIds: addon ? [] : commands.map(command => command.id),
         revival: takesWork ? revival : null,
         revivals: takesWork ? revivals : [],
         // A repair report is answered with no work: its reply is not read, and a placement handed
         // here would be consumed and never placed (CodeRabbit on #2079).
-        placement: takesWork && !repairFailed && !repairHeld && !repairCleared ? pendingBrowserPlacement(null, browser) : null,
+        placement: !addon && takesWork && !repairFailed && !repairHeld && !repairCleared ? pendingBrowserPlacement(null, browser) : null,
         ...(canReveal ? { reveals: takeReveals(browser) } : {}),
         ...(follow ? { follow } : {}),
         ...(req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
         // replace the visible failure with "Trying" before a renderer could ever observe it.
-        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn),
+        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn, provider),
         ...tabPolicy,
+        conversationActivityAt: Object.fromEntries(Object.entries(tabPolicy.conversationActivityAt).filter(([id])=>providerOwnsChat(provider,id))),
+        nonDiscardableConversations: tabPolicy.nonDiscardableConversations.filter(id=>providerOwnsChat(provider,id)),
         recoveryMonitoring: browserRecoveryMonitoring(),
         // A newer extension build ships with this app. The extension reloads into it on its own
         // when nothing is running; see `/extension/update`.
@@ -4357,6 +4407,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) || typeof body.owner !== 'string' || body.owner.length > 160) {
       return json(res, 400, { error: 'invalid_input_claim' }, origin);
     }
+    if (companionProvider(req) === 'gemini') {
+      const row = (await listInputs()).find(entry => entry.id === body.id);
+      if (row && !providerOwnsInput('gemini', row)) return json(res, 409, { error: 'wrong_provider' }, origin);
+    }
     if (route === '/input/attachment') {
       const rows = await listInputs();
       const entry = rows.find(row => row.id === body.id && row.owner === body.owner && row.state === 'browser' && row.sendAuthorizedAt === undefined);
@@ -4528,6 +4582,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const found = [...repairsInFlight].find(([, repair]) => repairNeedsClaim(repair) && repair.token === token && repair.state === 'handed');
     if (!found) return json(res, 200, { allowed: false }, origin);
     const [conversationId, repair] = found;
+    if (!providerOwnsChat(companionProvider(req), conversationId)) return json(res, 200, { allowed: false }, origin);
     // A browser that is not the chosen one takes no new work (#1516), except thawing its own frozen
     // tab: only the browser holding that tab can, and it opens nothing new (CodeRabbit on #1963).
     if (unchosen && !holdsStalledTab(repair, conversationId, browserOf(req))) {
@@ -4649,6 +4704,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'bad_request' }, origin);
     }
     const id = providerConversationId(body['conversationId']);
+    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return json(res, 403, { error: 'wrong_provider' }, origin);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
     // Normal worker binding happens on the exact command ACK. `/events` is the lost-ACK
     // recovery path, but the friendly id (`worker-1`) is reused by every later swarm and is
@@ -4967,6 +5023,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // argument/result previews exposed by the explicit one-call disclosure route above.
   if (route === '/activity') {
     const id = providerConversationId(url.searchParams.get('conversationId'));
+    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return json(res, 403, { error: 'wrong_provider' }, origin);
     const since = Number(url.searchParams.get('since') ?? 0);
     const goalClient = (url.searchParams.get('goalClient') ?? '').slice(0, 100);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
@@ -5947,6 +6004,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return goalJson(res, 400, { error: 'bad_request' }, origin);
     }
     const id = providerConversationId(body['conversationId']);
+    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return goalJson(res, 403, { error: 'wrong_provider' }, origin);
     const turnId = typeof body['turnId'] === 'string' ? body['turnId'].slice(0, 200) : '';
     const terminalRequired = body['terminalRequired'] === true || (id !== null && isGeminiConversationId(id));
     // The page asking is the pickup the owed-reply watchdog is waiting for, whatever the
@@ -6117,6 +6175,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return goalJson(res, 400, { error: 'bad_request' }, origin);
     }
     const id = providerConversationId(body['conversationId']);
+    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return goalJson(res, 403, { error: 'wrong_provider' }, origin);
     if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
     const token = typeof body['token'] === 'string' ? body['token'] : '';
     const clientId = typeof body['clientId'] === 'string' ? body['clientId'].slice(0, 100) : '';
@@ -12980,7 +13039,8 @@ async function takePendingRepairs(
   /** Whether this browser may claim what it is offered; only its offers count toward the no-page budget. */
   canClaim = true,
   /** The chosen built-in browser, which takes a repair over from a browser that is not chosen (#1960). */
-  chosen = false
+  chosen = false,
+  provider: ChatProvider = 'chatgpt'
 ): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean }>> {
   retireSpentRepairs();
   const pickupFloor = pickupWatchFloor;
@@ -13035,6 +13095,7 @@ async function takePendingRepairs(
   // in place let the first entry win every pass, so one repair the browser could not carry out
   // starved every other chat behind it — precisely when several chats break at once.
   for (const [conversationId, repair] of [...repairsInFlight]) {
+    if (!providerOwnsChat(provider, conversationId)) continue;
     if (repair.state !== 'handed' || repair.reason === 'goal' || repairNeedsClaim(repair)) continue;
     repair.state = 'queued';
     repairsInFlight.delete(conversationId);
@@ -13055,6 +13116,7 @@ async function takePendingRepairs(
     continueFollows?: boolean;
   }> = [];
   for (const [conversationId, repair] of repairsInFlight) {
+    if (!providerOwnsChat(provider, conversationId)) continue;
     // Another browser holds this chat. Offered here, a reload finds no tab and opens a copy. Not for
     // the chosen built-in browser: the holder may not claim it, and the chat would sit (#1960, as
     // inputs do since #1516).
@@ -14801,6 +14863,7 @@ export function resetBridgeForTests(): void {
   pendingBrowserPairing = null;
   announcedExtensions.clear();
   extensionBuildSeenAt.clear();
+  geminiAddonBuildSeenAt.clear();
   versionWarned = false;
   requestWindow = { start: Date.now(), count: 0 };
 }

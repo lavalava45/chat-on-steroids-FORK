@@ -39,7 +39,7 @@ let projectDir = '';
 let port = 0;
 let token = '';
 
-function request(method: string, route: string, opts: { body?: unknown; origin?: string; auth?: string | null } = {}) {
+function request(method: string, route: string, opts: { body?: unknown; origin?: string; auth?: string | null; addon?: boolean; browserId?: string } = {}) {
   const payload = opts.body === undefined ? undefined : JSON.stringify(opts.body);
   return new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
     const req = http.request(
@@ -53,7 +53,8 @@ function request(method: string, route: string, opts: { body?: unknown; origin?:
           ...(opts.auth === null ? {} : { Authorization: `Bearer ${opts.auth ?? token}` }),
           'x-extension-version': APP_VERSION,
           'x-extension-protocol': String(BRIDGE_PROTOCOL),
-          'x-extension-browser': 'test-browser',
+          'x-extension-browser': opts.browserId ?? 'test-browser',
+          ...(opts.addon ? { 'x-extension-provider': 'gemini', 'x-extension-host': 'gemini' } : {}),
           ...(payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
         }
       },
@@ -156,6 +157,24 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
 }
 
 describe('bridge provider-tool transport', () => {
+  it('partitions simultaneous fresh openings before either extension can take custody', async () => {
+    const chatgpt = randomUUID(), gemini = randomUUID();
+    await enqueueInput({ id: chatgpt, sessionId: null, projectId: null, mode: 'auto', text: 'ChatGPT only', dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'chatgpt' });
+    await enqueueInput({ id: gemini, sessionId: null, projectId: null, mode: 'auto', text: 'Gemini only', dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'gemini' });
+    const poll = (addon: boolean) => request('POST', '/status', { origin: EXT_ORIGIN, addon, browserId: addon ? 'geminiaddonbrowser01' : 'chatgptnativebrowser01', body: {openConversations: [], ...(addon ? {geminiOpenConversations: []} : {})} });
+    const [g,c] = await Promise.all([poll(true),poll(false)]);
+    expect(g.status).toBe(200); expect(c.status).toBe(200);
+    expect(g.body.inputs).toEqual([expect.objectContaining({id:gemini,provider:'gemini'})]);
+    expect(c.body.inputs).toEqual([expect.objectContaining({id:chatgpt,provider:'chatgpt'})]);
+    expect(g.body.modelCatalogRequest).toBeNull(); expect(g.body.extensionUpdate).toBeNull();
+    expect(g.body.pluginRefreshRequests).toEqual([]); expect(g.body.projectCreateRequests).toEqual([]);
+    expect((await request('POST','/extension/update',{origin:EXT_ORIGIN,addon:true,body:{}})).status).toBe(403);
+    expect((await request('POST','/input/claim',{origin:EXT_ORIGIN,addon:true,browserId:'geminiaddonbrowser01',body:{id:chatgpt,owner:'gemini-tab',conversationId:null,provider:'chatgpt'}})).status).toBe(409);
+    // Polling in reverse order cannot steal either opening election.
+    const [c2,g2]=await Promise.all([poll(false),poll(true)]);
+    expect(c2.body.inputs).toEqual([expect.objectContaining({id:chatgpt})]);
+    expect(g2.body.inputs).toEqual([expect.objectContaining({id:gemini})]);
+  });
   it('advertises both providers in /hello and builds provider-specific chat URLs', async () => {
     const hello = await request('GET', '/hello', { origin: EXT_ORIGIN, auth: null });
     expect(hello.status).toBe(200);

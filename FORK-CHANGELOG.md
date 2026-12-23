@@ -1,5 +1,11 @@
 # COS FORK — Changelog
 
+## 2026-12-23 — Independent Gemini Companion (source candidate)
+
+- User-selected architecture supersedes the earlier unified extension candidate. Keep the author's/FORK ChatGPT extension in `extension/`, Gemini-only scripts in `extension-gemini/`, and shared COS queue, Goal, tools, permissions and history in the desktop. The addon has a separate installation identity, host scope, pairing and update stamp. Its status poll and authenticated routes receive only Gemini work; the stock Companion receives only ChatGPT work. No changes to the live profile, production process, selected build or rollback refs.
+- Native Windows: 154 targeted tests (including simultaneous new openings, recovery and independently safe updates) and 984 original/adjacent regression tests pass; typecheck and build pass. The isolated dev addon uses a stable folder and port 3115; production addon publishes independently to the stable userData `extension-gemini` directory, with the author's materialization primitive and idle-only update handshake. The earlier unified candidate remains preserved on its own branch.
+- This is not a promotion. Validate the separate addon in real Chrome beside the original Companion and repeat a real Gemini Goal read/edit/test, ChatGPT send/model selection, Stop/recovery and plugin/skill compatibility before final qualification and registration.
+
 ## 2026-12-23 — Combined Gemini Web candidate, packaged and live-isolated
 
 - Runtime source `3ffff6560060921e973b1871123d7f91c6a72dfe`, upstream `f613c75326609b5a125849d43784aead5259a548`: `npm run dist:dir:x64` passed, including packaged native MCP, sharp, PTY and tree-sitter smoke. Original `release/win-unpacked` (extension stamp `a035d2ea2e8b`) has a 319-file SHA-256 build receipt; no registration/promotion. The live copy `release/live-3115` uses identical EXE and ASAR with only the Companion port list pinned to 3115 (stamp `3b15e2408b5b`). The test profile is separate; production remains PID 17440/8765 and both build refs/manifests unchanged. Reopen the isolated stand with `gemini-antigravity-20261222/dev-gemini-3115/LAUNCH-UNIFIED-3115.ps1`.

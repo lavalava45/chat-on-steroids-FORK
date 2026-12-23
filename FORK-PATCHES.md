@@ -1,5 +1,10 @@
 # COS FORK — актуальные патчи
 
+## 23.12.2026 — Gemini Web: independent add-on architecture
+
+- Keep all earlier integrated FORK deltas. Change only provider-specific browser behavior and the minimal shared desktop provider routing. Stock Companion manifest/background restored to the selected predecessor; upstream Active Tabs plus existing FORK changes preserved. Document/queue custody and exact provider IDs remain mandatory; no parallel Goal planner, new tool surface or weakened permissions.
+- Independent addon directory, version/stamp, allowed Gemini host, stable publication; reuse author atomic extension materialization. Test qualification: 154 targeted + 984 adjacent/original tests, typecheck and build. Live two-extension acceptance still pending. Prior combined candidate is preserved as historical evidence, not the chosen architecture.
+
 ## 23.12.2026 — Gemini Web integration candidate (not activated)
 
 - Isolated branch `integration/gemini-web-f613c753-20261223`; exact selected FORK base `19859c5f79d75bd07824b8afd5eb0bf9f0d0b039`, original dev snapshot `3ca974fdcb1d0f67614cbad2022d6542b05ed113`, author main `f613c75326609b5a125849d43784aead5259a548`. Both selected FORK and author main are ancestors of the candidate. The local `main` changes missing from the selected base are HP-DRAFT-01 and its registry; carried once as `0b460aa6f` and `be7760031`. Remote `origin/main` still points to the older independent history `7777e5176` and was not merged over the selected local source.

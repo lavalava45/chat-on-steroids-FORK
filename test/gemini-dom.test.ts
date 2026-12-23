@@ -21,7 +21,7 @@ interface GeminiDomApi {
 }
 
 function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
-  const src = fs.readFileSync(path.resolve(__dirname, '../extension/gemini-dom.js'), 'utf8');
+  const src = fs.readFileSync(path.resolve(__dirname, '../extension-gemini/gemini-dom.js'), 'utf8');
   const ctx = vm.createContext({
     globalThis: window,
     window,
@@ -38,7 +38,7 @@ function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
   return (window as unknown as { COSGeminiDom: GeminiDomApi }).COSGeminiDom;
 }
 
-describe('extension/gemini-dom.js', () => {
+describe('extension-gemini/gemini-dom.js', () => {
   it('finds attachment scope on the empty composer even when Gemini unmounts Send', () => {
     const dom = new JSDOM('<!doctype html><body><main><section data-test-id="model-response">History</section><div id="composer"><div data-test-id="prompt-input" contenteditable="true"></div><button aria-label="Open input menu to select tools and upload types">+</button><button data-test-id="bard-mode-menu-button" aria-label="Selected model: Auto"></button></div></main></body>');
     const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
@@ -188,14 +188,18 @@ describe('extension/gemini-dom.js', () => {
     expect(large.inline).toContain('do not append follow-up or suggested questions (Q1/Q2/Q3)');
   });
 
-  it('keeps single Companion manifest free of MAIN-world scripts on gemini.google.com', () => {
+  it('keeps the Gemini-only Companion manifest free of MAIN-world scripts on gemini.google.com', () => {
     const manifest = JSON.parse(
-      fs.readFileSync(path.resolve(__dirname, '../extension/manifest.json'), 'utf8')
+      fs.readFileSync(path.resolve(__dirname, '../extension-gemini/manifest.json'), 'utf8')
     ) as {
       host_permissions: string[];
       content_scripts: Array<{ matches: string[]; js: string[]; world?: string }>;
     };
     expect(manifest.host_permissions).toContain('https://gemini.google.com/*');
+    expect(manifest.host_permissions).toEqual(['https://gemini.google.com/*', 'http://127.0.0.1/*']);
+    const author = JSON.parse(fs.readFileSync(path.resolve(__dirname,'../extension/manifest.json'),'utf8'));
+    expect(author.content_scripts.every((entry: {matches: string[]}) => entry.matches.every(m=>!m.includes('gemini.google.com')))).toBe(true);
+    expect(manifest.content_scripts.every(entry=>entry.matches.every(m=>m==='https://gemini.google.com/*'))).toBe(true);
     const geminiScripts = manifest.content_scripts.filter(entry =>
       entry.matches.some(m => m.includes('gemini.google.com'))
     );

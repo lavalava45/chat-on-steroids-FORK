@@ -15,8 +15,35 @@ function mockPackagedExtension(resources: string, userData: string): void {
   } }));
 }
 
+it('publishes and updates Gemini independently, without replacing the original Companion', async () => {
+  base = await makeTempDir('clf-gemini-addon-');
+  const resources = path.join(base, 'resources'), userData = path.join(base, 'user');
+  const stock = path.join(resources, 'extension'), addon = path.join(resources, 'extension-gemini');
+  for (const dir of [stock, addon]) {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify({ version: '1.0.0' }));
+  }
+  await fs.writeFile(path.join(stock, 'background.js'), 'author');
+  await fs.writeFile(path.join(stock, 'build-stamp.txt'), 'aaaaaaaaaaaa');
+  await fs.writeFile(path.join(addon, 'background.js'), 'gemini-old');
+  await fs.writeFile(path.join(addon, 'build-stamp.txt'), 'bbbbbbbbbbbb');
+  mockPackagedExtension(resources, userData);
+  const { extensionDir, geminiAddonDir, geminiAddonUpdateOffer, prepareGeminiAddonUpdate } = await import('../src/main/extension-path.js');
+  const main = extensionDir()!, separate = geminiAddonDir()!;
+  expect(main).toBe(path.join(userData, 'extension'));
+  expect(separate).toBe(path.join(userData, 'extension-gemini'));
+  await fs.writeFile(path.join(addon, 'background.js'), 'gemini-new');
+  await fs.writeFile(path.join(addon, 'build-stamp.txt'), 'cccccccccccc');
+  expect(geminiAddonDir()).toBe(separate);
+  expect(await fs.readFile(path.join(separate, 'background.js'), 'utf8')).toBe('gemini-old');
+  expect(geminiAddonUpdateOffer('bbbbbbbbbbbb')).toEqual({ build: 'cccccccccccc' });
+  expect(prepareGeminiAddonUpdate('bbbbbbbbbbbb')).toEqual({ build: 'cccccccccccc', ready: true });
+  expect(await fs.readFile(path.join(separate, 'background.js'), 'utf8')).toBe('gemini-new');
+  expect(await fs.readFile(path.join(main, 'background.js'), 'utf8')).toBe('author');
+  expect(await fs.readFile(path.join(main, 'build-stamp.txt'), 'utf8')).toBe('aaaaaaaaaaaa');
+});
+
 afterEach(async () => {
-  vi.unstubAllEnvs();
   vi.resetModules();
   vi.doUnmock('electron');
   vi.doUnmock('node:fs');
@@ -27,43 +54,6 @@ afterEach(async () => {
     writable: true,
     value: originalResourcesPath
   });
-});
-
-it('offers and transactionally publishes only a stamped isolated Gemini dev candidate, without changing the live folder before the handshake', async () => {
-  base = await makeTempDir('clf-gemini-dev-update-');
-  const root = path.join(base, 'dev-gemini-3115');
-  const userData = path.join(root, 'user-data');
-  const stable = path.join(root, 'extension');
-  const candidate = (stamp: string) => path.join(root, 'extension-candidates', stamp);
-  const stage = async (stamp: string, content: string) => {
-    await fs.mkdir(candidate(stamp), { recursive: true });
-    await fs.writeFile(path.join(candidate(stamp), 'manifest.json'), JSON.stringify({name:'Chat On Steroids browser extension (Gemini Addon)'}));
-    await fs.writeFile(path.join(candidate(stamp), 'background.js'), 'const PORTS = [3115];\n' + content);
-    await fs.writeFile(path.join(candidate(stamp), 'build-stamp.txt'), stamp);
-    await fs.writeFile(path.join(root, 'extension-candidate.json'), JSON.stringify({build:stamp}));
-  };
-  await fs.mkdir(stable, {recursive:true});
-  await fs.writeFile(path.join(stable, 'manifest.json'), '{}');
-  await fs.writeFile(path.join(stable, 'background.js'), 'old');
-  await fs.writeFile(path.join(stable, 'build-stamp.txt'), 'aaaaaaaaaaaa');
-  vi.stubEnv('CLF_GEMINI_DEV_AUTO_UPDATE', '1');
-  vi.stubEnv('CLF_BRIDGE_PORTS', '3115');
-  vi.doMock('electron', () => ({app:{isPackaged:false,getPath:()=>userData,getAppPath:()=>base!}}));
-  const { extensionDir, extensionUpdateOffer, prepareExtensionUpdate, materializedExtensionBuild } = await import('../src/main/extension-path.js');
-  await stage('bbbbbbbbbbbb', 'next');
-  expect(extensionDir()).toBe(stable);
-  expect(extensionUpdateOffer(null)).toBeNull();
-  expect(extensionUpdateOffer('aaaaaaaaaaaa')).toEqual({build:'bbbbbbbbbbbb'});
-  expect(await fs.readFile(path.join(stable,'background.js'),'utf8')).toBe('old');
-  expect(prepareExtensionUpdate('aaaaaaaaaaaa')).toEqual({build:'bbbbbbbbbbbb',ready:true});
-  expect(materializedExtensionBuild()).toBe('bbbbbbbbbbbb');
-  expect(await fs.readFile(path.join(stable,'background.js'),'utf8')).toContain('next');
-  await stage('cccccccccccc','later');
-  expect(extensionUpdateOffer('bbbbbbbbbbbb')).toEqual({build:'cccccccccccc'});
-  expect(materializedExtensionBuild()).toBe('bbbbbbbbbbbb');
-  vi.stubEnv('CLF_BRIDGE_PORTS','8765');
-  expect(extensionUpdateOffer('bbbbbbbbbbbb')).toBeNull();
-  expect(prepareExtensionUpdate('bbbbbbbbbbbb')).toBeNull();
 });
 
 it('materializes a packaged extension into a stable per-user folder', async () => {

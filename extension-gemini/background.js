@@ -1,0 +1,259 @@
+// Gemini-only Companion. The desktop remains the sole durable input/receipt owner.
+import { createActiveTabs } from './active-tabs.js';
+import { uploadGeminiResult } from './gemini-upload.js';
+import { createGeminiHandlers } from './handlers.js';
+
+const PORTS = [8765, 8766, 8767, 8768, 8769, 18765, 18766, 18767, 18768, 18769, 38765, 38766, 38767, 38768, 38769];
+const REQUEST_TIMEOUT_MS = 10000, EVENTS_REQUEST_TIMEOUT_MS = 60000;
+const GEMINI = 'https://gemini.google.com/*';
+const uuid = value => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+export function isGeminiUrl(value) {
+  try { return new URL(value).origin === 'https://gemini.google.com'; } catch { return false; }
+}
+export function geminiConversationFromUrl(value) {
+  try { const u = new URL(value); return isGeminiUrl(value) ?
+    (u.pathname.match(/^\/(?:u\/\d+\/)?app\/([0-9a-z_-]{8,128})\/?$/i)?.[1] || '').toLowerCase().replace(/^(.+)$/, 'gemini-$1') || null : null;
+  } catch { return null; }
+}
+const geminiId = value => typeof value === 'string' && /^gemini-[0-9a-z_-]{8,128}$/i.test(value);
+const marker = value => { try { const url = new URL(value), q = url.searchParams.get('cos-input'), h = new URLSearchParams(url.hash.slice(1)).get('cos-input'); return isGeminiUrl(value) && (!q || !h || q === h) && uuid(q || h) ? q || h : null; } catch { return null; } };
+const urlFor = row => row.conversationId ? `https://gemini.google.com/app/${encodeURIComponent(row.conversationId.slice(7))}` : `https://gemini.google.com/app?cos-input=${encodeURIComponent(row.id)}#cos-input=${encodeURIComponent(row.id)}`;
+const matches = (row, tab) => isGeminiUrl(tab.pendingUrl || tab.url) && (row.conversationId ? geminiConversationFromUrl(tab.pendingUrl || tab.url) === row.conversationId : marker(tab.pendingUrl || tab.url) === row.id);
+const providerRow = row => uuid(row?.id) && row.provider === 'gemini' && (!row.conversationId || geminiId(row.conversationId));
+
+// Exported for isolated transport/ownership regression tests. No native API runs until start().
+export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.WebSocket) {
+  const activeTabs = createActiveTabs(chrome);
+  let options, loading, port, socket, socketPort, pumpFlight, pumpAgain = false, pairing, discovery, connectionEpoch = 0;
+  const docs = new Map(), retired = new Map(), queues = new Map();
+  let elections = {}, stateSaved = Promise.resolve(), electionSaved = Promise.resolve();
+  const KEY = 'cosGeminiAddon';
+  const stamp = fetcher(chrome.runtime.getURL('build-stamp.txt')).then(r => r.text()).then(s => s.trim()).catch(() => '');
+  async function load() {
+    loading ??= (async () => {
+      const stored = await chrome.storage.local.get([KEY, 'geminiOpeningElections']);
+      options = stored[KEY] || {};
+      if (!/^[a-z0-9]{16,64}$/.test(options.id || '')) options.id = crypto.randomUUID().replace(/-/g, '');
+      elections = stored.geminiOpeningElections && typeof stored.geminiOpeningElections === 'object' ? stored.geminiOpeningElections : {};
+      const live = (await chrome.storage.session.get('geminiDocuments')).geminiDocuments || {};
+      for (const [id, doc] of Object.entries(live)) if (Number.isInteger(Number(id)) && typeof doc.documentId === 'string') docs.set(Number(id), doc);
+      const old = (await chrome.storage.session.get('geminiRetiredDocuments')).geminiRetiredDocuments || {};
+      for (const [id, rows] of Object.entries(old)) if (Number.isInteger(Number(id)) && Array.isArray(rows)) retired.set(Number(id), new Set(rows.filter(x=>typeof x==='string').slice(-8)));
+      await persist();
+    })();
+    return loading;
+  }
+  async function persist() { await chrome.storage.local.set({ [KEY]: options }); }
+  function saveDocs() { stateSaved = stateSaved.catch(() => {}).then(() => chrome.storage.session.set({geminiDocuments: Object.fromEntries(docs),geminiRetiredDocuments:Object.fromEntries([...retired].map(([id,v])=>[id,[...v]]))})); return stateSaved; }
+  function saveElections() { electionSaved = electionSaved.catch(() => {}).then(() => chrome.storage.local.set({geminiOpeningElections: structuredClone(elections)})); return electionSaved; }
+  async function headers(auth = false) {
+    return {'content-type': 'application/json', 'x-extension-version': chrome.runtime.getManifest().version, 'x-extension-protocol': '15',
+      'x-extension-provider': 'gemini', 'x-extension-host': 'gemini', 'x-extension-browser': options.id,
+      ...(await stamp ? {'x-extension-build': await stamp} : {}), ...(auth ? {authorization: `Bearer ${options.token}`} : {})};
+  }
+  async function bounded(url, init, ms) {
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), ms);
+    try { return await fetcher(url, {...init, signal: controller.signal, cache: 'no-store'}); }
+    finally { clearTimeout(timer); }
+  }
+  async function hello(candidate) {
+    try { const res = await bounded(`http://127.0.0.1:${candidate}/hello`, {headers: await headers()}, 1200);
+      const body = await res.json(); return res.ok && body.app === 'chat-on-steroids' && body.geminiAddonProtocol === 1 && body.bridge === 15 && body.compatible !== false ? body : null;
+    } catch { return null; }
+  }
+  async function discover() {
+    await load();
+    if (port) return port;
+    discovery ??= (async () => {
+      for (const candidate of [...new Set([options.port, ...PORTS])]) {
+        if (!Number.isInteger(candidate) || !PORTS.includes(candidate)) continue;
+        if (await hello(candidate)) { port = candidate; options.port = candidate; await persist(); return port; }
+      }
+      return null;
+    })().finally(() => { discovery = null; });
+    return discovery;
+  }
+  function closeSocket() { const old = socket; socket = null; socketPort = null; try { old?.close(); } catch {} }
+  function connectWake() {
+    if (!Socket || !port || !options.token || options.disconnected) return;
+    if (socketPort === port && socket && socket.readyState <= 1) return;
+    closeSocket(); const current = new Socket(`ws://127.0.0.1:${port}/wake?host=gemini`); socket = current; socketPort = port;
+    current.onopen = () => { if (socket === current && options.token && !options.disconnected) current.send(options.token); else current.close(); };
+    current.onmessage = e => { if (socket !== current) return; if (e.data === 'ping') current.send('pong'); else if (e.data === 'wake' || e.data === 'activity' || String(e.data).startsWith('activity:gemini-')) void pump().catch(() => {}); };
+    current.onerror = () => { if (socket === current) closeSocket(); };
+  }
+  const allowedRoute = /^\/(?:status|input\/(?:claim|ack|answer|fail|opening-unavailable)|events|activity|goal\/(?:draft|ack)|provider-tool\/step|repairs\/claim|gemini\/update)(?:\?|$)/;
+  async function call(route, init = {}) {
+    if (!allowedRoute.test(route)) return {ok:false,status:403,error:'wrong_provider_route'};
+    const candidate = await discover();
+    if (!candidate || !options.token || options.disconnected) return {ok:false,status:0,error:'gemini_addon_not_paired'};
+    const {timeoutMs = REQUEST_TIMEOUT_MS, isCurrent, ...rest} = init;
+    if (isCurrent && !isCurrent()) return {ok:false,status:0,error:'stale_document'};
+    try {
+      const r = await bounded(`http://127.0.0.1:${candidate}${route}`, {...rest, headers: await headers(true)}, timeoutMs);
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 401) { delete options.token; options.disconnected = true; await persist(); closeSocket(); }
+      if (r.ok) connectWake();
+      return {ok:r.ok,status:r.status,data};
+    } catch { closeSocket(); port = null; return {ok:false,status:0,error:'bridge_unconfirmed'}; }
+  }
+  // Pair explicitly in the app; never silently rotate a shared browser token.
+  async function pair() {
+    if (pairing) return pairing;
+    pairing = (async () => {
+      const epoch = connectionEpoch, candidate = await discover();
+      if (!candidate) return {ok:false,error:'app_not_found'};
+      try {
+        const res = await bounded(`http://127.0.0.1:${candidate}/pair`, {method:'POST',headers:await headers(),body:JSON.stringify({reuse:true})}, 120000);
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok || !body.token || connectionEpoch !== epoch) return {ok:false,error:body.error || 'pairing_failed'};
+        options.token = body.token; options.disconnected = false; await persist(); connectWake(); void pump().catch(() => {}); return {ok:true};
+      } catch { return {ok:false,error:'pairing_unconfirmed'}; }
+    })().finally(() => { pairing = null; });
+    return pairing;
+  }
+  function ownsDocument(source) { const d = docs.get(source?.tab); return !!d && d.documentId === source.documentId && d.navigationEpoch === source.navigationEpoch; }
+  async function authorizeDocument(sender, message) {
+    await load(); const id = sender?.tab?.id, doc = sender?.documentId;
+    if (!Number.isInteger(id) || sender.frameId !== 0 || !doc || !isGeminiUrl(sender.url) || sender.documentLifecycle && sender.documentLifecycle !== 'active') return {ok:false,error:'document_identity_missing'};
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (!tab || tab.incognito || tab.pendingUrl || !isGeminiUrl(tab.url) || new URL(tab.url).href !== new URL(sender.url).href) return {ok:false,error:'wrong_provider'};
+    const previous = docs.get(id), epoch = Number(message.navigationEpoch);
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || retired.get(id)?.has(doc) || previous?.documentId === doc && epoch < previous.navigationEpoch) return {ok:false,error:'stale_document'};
+    // Only explicit registration may replace a document. Late handlers never replace a newer registration.
+    if (message.type !== 'register_document' && previous?.documentId !== doc) return {ok:false,error:'document_unregistered'};
+    if (previous && previous.documentId !== doc) { const old = retired.get(id) || new Set(); old.add(previous.documentId); retired.set(id,new Set([...old].slice(-8))); }
+    const source = {ok:true,tab:id,documentId:doc,navigationEpoch:epoch}; docs.set(id,source); await saveDocs(); return source;
+  }
+  async function tabReply(id, message, opts, ms = 3500) {
+    let timer; try { return await Promise.race([chrome.tabs.sendMessage(id,message,opts), new Promise(resolve => {timer = setTimeout(() => resolve(null),ms);})]); }
+    catch {return null;} finally {clearTimeout(timer);}
+  }
+  const handlers = createGeminiHandlers({ownsDocument,geminiConversationFromUrl,isGeminiUrl,call,activeTabs,tabReply,uploadGeminiResult,EVENTS_REQUEST_TIMEOUT_MS,REQUEST_TIMEOUT_MS});
+  async function ownedSource(tab) { const source = docs.get(tab.id); return source && ownsDocument(source) ? source : null; }
+  async function ensureDriver(tab) {
+    if (!isGeminiUrl(tab.url) || tab.pendingUrl || tab.incognito || tab.discarded || tab.status !== 'complete' || !Number.isInteger(tab.id)) return;
+    if ((await tabReply(tab.id,{type:'clf-gemini-driver-ping'}))?.ok === true) return;
+    const current = await chrome.tabs.get(tab.id).catch(()=>null);
+    if (!current || current.url !== tab.url || current.pendingUrl || current.discarded || current.status !== 'complete' || !isGeminiUrl(current.url)) return;
+    await chrome.scripting.executeScript({target:{tabId:tab.id},files:['gemini-dom.js','gemini-driver.js']}).catch(()=>{});
+  }
+  async function closeTerminal(row, tabs) {
+    if (tabs.length !== 1) return; const tab = tabs[0], source = await ownedSource(tab);
+    if (!source || tab.pinned || tab.pendingUrl || tab.incognito || tab.discarded) return;
+    const message = row.lifetime === 'temporary-planner' && row.conversationId && row.owner ? {type:'clf-close-temporary-planner',id:row.id,owner:row.owner} :
+      row.opening && !row.conversationId ? {type:'clf-close-cancelled-opening',id:row.id} : null;
+    if (!message) return;
+    const proof = await tabReply(tab.id,message,{documentId:source.documentId});
+    const current = await chrome.tabs.get(tab.id).catch(() => null);
+    if (proof?.safe === true && (message.type !== 'clf-close-temporary-planner' || proof.conversationId === row.conversationId) && ownsDocument(source) && current && current.url === tab.url && !current.pendingUrl && !current.pinned && !current.incognito && matches(row,current)) await chrome.tabs.remove(tab.id);
+  }
+  async function deliver(row, list, background) {
+    if (!providerRow(row)) return;
+    const candidates = list.filter(tab => matches(row,tab) && !tab.incognito);
+    if (row.close) { await closeTerminal(row,candidates); return; }
+    if (candidates.length > 1) return; // Never choose among duplicated exact chats/drafts.
+    let tab = candidates[0], elected = elections[row.id];
+    if (tab && elected?.tab !== undefined && elected.tab !== tab.id) return;
+    if (!tab && elected) {
+      if (!row.conversationId && !row.lifetime && Number.isInteger(elected.tab) && elected.stage === 'ready') {
+        const all = await chrome.tabs.query({}).catch(() => null);
+        if (all && !all.some(t=>t.id===elected.tab || matches(row,t))) {
+          const receipt = await call('/input/opening-unavailable',{method:'POST',body:JSON.stringify({id:row.id,tab:elected.tab,stage:'ready'})});
+          if (receipt.ok && receipt.data?.reopen) { delete elections[row.id]; await saveElections(); }
+        }
+      }
+      return; // No tab recreation after uncertain creation/Send.
+    }
+    if (!tab) {
+      if (Object.keys(elections).length >= 1000) return;
+      const url = urlFor(row);
+      if (!row.conversationId && row.lifetime !== 'temporary-planner') {
+        for (const home of list.filter(t=>!t.pinned&&!t.incognito&&!t.pendingUrl&&isGeminiUrl(t.url)&&!marker(t.url)&&!geminiConversationFromUrl(t.url)&&/^\/(?:u\/\d+\/)?app\/?$/.test(new URL(t.url).pathname))) {
+          const source = await ownedSource(home); if (!source) continue;
+          const probe = ()=>tabReply(home.id,{type:'clf-gemini-reuse-home'},{documentId:source.documentId});
+          if ((await probe())?.safe !== true || !ownsDocument(source)) continue;
+          elections[row.id]={tab:home.id,stage:'ready'}; await saveElections();
+          const current=await chrome.tabs.get(home.id).catch(()=>null);
+          if (!current || current.url!==home.url || current.pinned || current.pendingUrl || !ownsDocument(source) || (await probe())?.safe!==true) return;
+          tab=await chrome.tabs.update(home.id,{url}); break;
+        }
+      }
+      if (!tab && !elections[row.id]) {
+        elections[row.id]={stage:'creating'}; await saveElections(); // A crash cannot buy another opening.
+        tab=await chrome.tabs.create({url,active:!background});
+      }
+      if (!tab) return;
+      elections[row.id]={tab:tab.id,stage:'ready'};await saveElections();
+    } else if (!elected || elected.stage === 'creating') { elections[row.id]={tab:tab.id,stage:'ready'};await saveElections(); }
+    // The driver authorizes Send from the exact document; this message is only a wake hint.
+    const source=await ownedSource(tab);
+    if (source && !tab.pendingUrl) await tabReply(tab.id,{type:'clf-desktop-input',id:row.id,conversationId:row.conversationId??null},{documentId:source.documentId});
+  }
+  async function repair(row, list) {
+    if (!geminiId(row.conversationId)||row.reason!=='silence'||!row.requiresClaim) return;
+    const candidates=list.filter(t=>geminiConversationFromUrl(t.url)===row.conversationId);
+    if(candidates.length!==1)return;const tab=candidates[0],source=await ownedSource(tab);
+    if(!source||tab.pendingUrl||tab.incognito||tab.discarded||tab.frozen)return;
+    const token=encodeURIComponent(row.token), probe=expected=>tabReply(tab.id,{type:'clf-repair-check',conversationId:row.conversationId,...(expected?{expected}:{})},{documentId:source.documentId});
+    const check=await probe();if(check?.safe!==true||check.conversationId!==row.conversationId){if(check?.safe===false)await call(`/status?repairHeld=${token}&why=${encodeURIComponent(check.why||'page-busy')}`);return;}
+    const claim=await call('/repairs/claim',{method:'POST',body:JSON.stringify({token:row.token})});if(!claim.ok||claim.data?.allowed!==true)return;
+    const latest=await probe({revision:check.revision}),current=await chrome.tabs.get(tab.id).catch(()=>null);
+    if(!current||current.pendingUrl||current.url!==tab.url||!ownsDocument(source)||latest?.safe!==true||latest.conversationId!==row.conversationId||latest.revision!==check.revision){await call(`/status?repairFailed=${token}&repairAction=reloaded&why=changed`);return;}
+    try{await chrome.tabs.reload(tab.id);await call(`/status?repaired=${token}&repairAction=reloaded`);}catch{await call(`/status?repairFailed=${token}&repairAction=reloaded&why=error`);}
+  }
+  async function pumpOnce() {
+    await load(); if (!options.token || options.disconnected) return;
+    const list=await chrome.tabs.query({url:GEMINI});
+    for (const tab of list) await ensureDriver(tab);
+    const open=[...new Set(list.filter(t=>!t.incognito).map(t=>geminiConversationFromUrl(t.pendingUrl||t.url)).filter(Boolean))];
+    const status=await call('/status',{method:'POST',body:JSON.stringify({openConversations:[],geminiOpenConversations:open})});
+    if(!status.ok)return;const data=status.data||{};
+    const offer=data.extensionUpdate;
+    if(offer?.build && !offer.busy && options.lastReloadOffer!==offer.build &&
+      !data.inputSendingIds?.length && !data.inputOpeningIds?.length && !queues.size) {
+      // Missing, loading, or uncertain pages are not evidence of an idle add-on.
+      const current=await chrome.tabs.query({url:GEMINI});
+      let idle=true;
+      for(const tab of current) {
+        if(tab.pendingUrl||tab.discarded||tab.status!=='complete'||tab.incognito){idle=false;break;}
+        const source=await ownedSource(tab);
+        const proof=source&&await tabReply(tab.id,{type:'clf-gemini-driver-ping'},{documentId:source.documentId});
+        if(!proof?.ok||proof.busy!==false||proof.deliveryUnsafe!==false||!ownsDocument(source)){idle=false;break;}
+      }
+      if(idle) {
+        const prepared=await call('/gemini/update',{method:'POST',body:'{}'});
+        if(prepared.ok&&prepared.data?.ready===true&&prepared.data.build===offer.build) {
+          options.lastReloadOffer=offer.build;await persist();chrome.runtime.reload();return;
+        }
+      }
+    }
+    if(Array.isArray(data.inputOpeningIds)){const active=new Set(data.inputOpeningIds);for(const id of Object.keys(elections))if(!active.has(id))delete elections[id];await saveElections();}
+    for(const row of (data.inputs||[]).slice(0,50))await deliver(row,await chrome.tabs.query({url:GEMINI}),data.background===true).catch(()=>{});
+    for(const row of (data.repairs||[]).slice(0,40))await repair(row,await chrome.tabs.query({url:GEMINI})).catch(()=>{});
+    // A Gemini-only rendering policy cannot hold any other provider's native debugger.
+    const busy=new Set((data.conversations||[]).filter(row=>geminiId(row.conversationId)&&(row.generating||row.activeTurnId)).map(row=>row.conversationId));
+    await activeTabs.set('gemini-policy',(await chrome.tabs.query({url:GEMINI})).filter(t=>busy.has(geminiConversationFromUrl(t.url)))).catch(()=>{});
+  }
+  function pump(){if(pumpFlight){pumpAgain=true;return pumpFlight;}pumpFlight=(async()=>{do{pumpAgain=false;await pumpOnce();}while(pumpAgain);})().finally(()=>{pumpFlight=null;});return pumpFlight;}
+  function message(input,sender,reply){
+    if(sender?.id!==chrome.runtime.id)return false;
+    const run=async()=>{
+      await load();
+      if(!sender.tab){if(input.type==='pair')return pair();if(input.type==='disconnect'){connectionEpoch++;delete options.token;options.disconnected=true;await persist();closeSocket();return {ok:true};}if(input.type==='status')return {ok:true,paired:!!options.token&&!options.disconnected,port:await discover()};return {ok:false,error:'wrong_provider'};}
+      if(input.type!=='register_document'&&!Object.hasOwn(handlers,input.type))return {ok:false,error:'wrong_provider'};
+      const prior=docs.get(sender.tab.id);
+      const source=await authorizeDocument(sender,input);if(!source.ok)return source;
+      if(input.type==='register_document'){if(prior?.documentId!==source.documentId)void pump().catch(()=>{});return source;}
+      return handlers[input.type](input,sender,source);
+    };
+    const id=sender.tab?.id;
+    const operation=Number.isInteger(id)?(queues.get(id)||Promise.resolve()).catch(()=>{}).then(run):run();
+    if(Number.isInteger(id)){queues.set(id,operation);void operation.finally(()=>{if(queues.get(id)===operation)queues.delete(id);}).catch(()=>{});}
+    operation.then(reply,()=>reply({ok:false,error:'gemini_addon_operation_failed'}));return true;
+  }
+  function start(){chrome.runtime.onMessage.addListener(message);chrome.tabs.onRemoved.addListener(id=>{docs.delete(id);retired.delete(id);void saveDocs();});chrome.debugger.onDetach.addListener(source=>void activeTabs.detached(source).catch(()=>{}));chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name==='gemini-cos-poll')void pump().catch(()=>{});});chrome.alarms.create('gemini-cos-poll',{periodInMinutes:0.5});void pump().catch(()=>{});}
+  return {start,pump,call, message, deliver, pair, ensureDriver, closeTerminal, repair};
+}
+
+if (globalThis.chrome?.runtime?.onMessage && !globalThis.__COS_GEMINI_ADDON_TEST__) createGeminiAddon(chrome).start();

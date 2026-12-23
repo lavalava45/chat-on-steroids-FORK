@@ -52,9 +52,11 @@ export function extensionStamp(dir) {
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const extensionDir = path.join(here, '..', 'extension');
+const folder = process.argv[2] ?? 'extension';
+const extensionDir = path.join(here, '..', folder);
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  if (!['extension','extension-gemini'].includes(folder)) throw new Error('Unknown Companion source folder');
   const stamp = extensionStamp(extensionDir);
   writeFileSync(path.join(extensionDir, STAMP_FILE), `${stamp}\n`, { encoding: 'utf8' });
   console.log(`extension build stamp: ${stamp} over ${extensionFiles(extensionDir).length} file(s)`);

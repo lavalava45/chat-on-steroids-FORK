@@ -31,64 +31,6 @@ const conversationFromUrl = (value: string): string | null => {
   return (vm.runInNewContext(`${source}\nconversationFromUrl`, { URL }) as (v: string) => string | null)(value);
 };
 
-it('allows a Gemini tool dispatch to outlast the ordinary read deadline without extending recovery reads', async () => {
-  const start = backgroundSource.indexOf('  async gemini_tool_step(');
-  const end = backgroundSource.indexOf('\n  },', start) + 5;
-  const cid = 'gemini-aabbccddeeff0011';
-  const call = vi.fn(async (_path: string, _init: unknown) => ({ ok: true }));
-  const invoke = vm.runInNewContext(`({${backgroundSource.slice(start, end)}}).gemini_tool_step`, {
-    ownsDocument: () => true,
-    chrome: { tabs: { get: async () => ({ url: 'https://gemini.google.com/app/aabbccddeeff0011' }) } },
-    isGeminiUrl: () => true, geminiConversationFromUrl: () => cid,
-    call, EVENTS_REQUEST_TIMEOUT_MS: 60_000, REQUEST_TIMEOUT_MS: 10_000
-  });
-  const source = { tab: 33 };
-  await invoke({ action: 'dispatch', conversationId: cid, callId: 'call_timeout' }, null, source);
-  await invoke({ action: 'recover', conversationId: cid, callId: 'call_timeout' }, null, source);
-  expect(call.mock.calls[0]?.[1]).toMatchObject({ timeoutMs: 60_000, isCurrent: expect.any(Function) });
-  expect(call.mock.calls[1]?.[1]).toMatchObject({ timeoutMs: 10_000 });
-});
-
-it.each(['safe', 'draft', 'pinned', 'navigated', 'duplicate', 'wrong-document', 'wrong-chat'])('retires only the exact completed Gemini planner (%s)', async scenario => {
-  const start = backgroundSource.indexOf('async function closeGeminiPlanner(');
-  const end = backgroundSource.indexOf('\nasync function deliverDesktopInputs(', start);
-  const cid = 'gemini-aabbccddeeff0011';
-  const tab = { id: 33, url: 'https://gemini.google.com/app/aabbccddeeff0011', pinned: false };
-  const remove = vi.fn(async () => {});
-  const proof = vi.fn(async () => ({ safe: scenario !== 'draft', conversationId: scenario === 'wrong-chat' ? 'gemini-otherchat' : cid }));
-  const invoke = vm.runInNewContext(backgroundSource.slice(start, end) + '\ncloseGeminiPlanner', {
-    tabDocuments: { '33': 'doc' }, tabEpochs: { '33': 1 },
-    ownsDocument: () => scenario !== 'wrong-document',
-    geminiConversationFromUrl: (url: string) => url === tab.url ? cid : null,
-    journalCountForConversation: () => 0, tabReply: proof,
-    chrome: { tabs: { get: async () => ({ ...tab, pinned: scenario === 'pinned', url: scenario === 'navigated' ? 'https://gemini.google.com/app/otherchat' : tab.url }), remove } }
-  });
-  await invoke({ id: 'helper-input', owner: 'helper-owner' }, scenario === 'duplicate' ? [tab, { ...tab, id: 34 }] : [tab], cid);
-  expect(remove.mock.calls).toHaveLength(scenario === 'safe' ? 1 : 0);
-});
-
-it.each(['safe', 'draft', 'busy', 'denied', 'changed', 'duplicate', 'new-document'])('recovers only the exact idle Gemini silence document (%s)', async scenario => {
-  const start = backgroundSource.indexOf('async function performGeminiSilenceRepair(');
-  const end = backgroundSource.indexOf('\nasync function performBrowserRepairs(', start);
-  const cid = 'gemini-aabbccddeeff0011';
-  const tab = { id: 33, url: 'https://gemini.google.com/app/aabbccddeeff0011' };
-  const reload = vi.fn(async () => {});
-  let probes = 0;
-  const probe = vi.fn(async () => ({ safe: !['draft', 'busy'].includes(scenario), conversationId: cid,
-    why: scenario === 'draft' ? 'draft' : 'page-busy', revision: ++probes === 2 && scenario === 'changed' ? 'changed' : 'same' }));
-  const call = vi.fn(async (_url: string) => ({ ok: true, data: { allowed: scenario !== 'denied' } }));
-  const invoke = vm.runInNewContext(backgroundSource.slice(start, end) + '\nperformGeminiSilenceRepair', {
-    tabDocuments: { '33': 'doc' }, tabEpochs: { '33': 1 },
-    ownsDocument: () => scenario !== 'new-document',
-    geminiConversationFromUrl: (url: string) => url === tab.url ? cid : null,
-    tabReply: probe, call, encodeURIComponent,
-    chrome: { tabs: { query: async () => scenario === 'duplicate' ? [tab, { ...tab, id: 34 }] : [tab], get: async () => tab, reload } }
-  });
-  await invoke({ conversationId: cid, token: 'repair-one', reason: 'silence', requiresClaim: true });
-  expect(reload.mock.calls).toHaveLength(scenario === 'safe' ? 1 : 0);
-  expect(call.mock.calls.some(([url]) => url.includes('repaired='))).toBe(scenario === 'safe');
-});
-
 it.each([
   { state: 'active', replies: true, reason: null },
   { state: 'background', replies: true, reason: null },
@@ -2445,7 +2387,7 @@ describe('active agent tab discard protection', () => {
   it('reports discarded and frozen shells separately from genuinely open conversations', async () => {
     const DISCARDED = 'bbbbbbbb-cccc-4ddd-8eee-111111111111';
     const FROZEN = 'cccccccc-dddd-4eee-8fff-222222222222';
-    const posted: Array<{ openConversations?: string[]; stalledConversations?: string[]; geminiOpenConversations?: string[] }> = [];
+    const posted: Array<{ openConversations?: string[]; stalledConversations?: string[] }> = [];
     const worker = loadWorker({
       local: new FakeStorageArea(paired),
       session: new FakeStorageArea(),
@@ -2461,8 +2403,7 @@ describe('active agent tab discard protection', () => {
       tabsQuery: async () => [
         { id: 1, windowId: 7, url: `https://chatgpt.com/c/${DISCARDED}`, discarded: true },
         { id: 2, windowId: 7, url: `https://chatgpt.com/c/${FROZEN}`, frozen: true },
-        { id: 3, windowId: 7, url: `https://chatgpt.com/c/${CHAT}`, status: 'complete' },
-        { id: 4, windowId: 7, url: 'https://gemini.google.com/app/aaaa1111bbbb2222', status: 'complete' }
+        { id: 3, windowId: 7, url: `https://chatgpt.com/c/${CHAT}`, status: 'complete' }
       ]
     });
 
@@ -2472,7 +2413,6 @@ describe('active agent tab discard protection', () => {
     // dead page means — while stalledConversations names the ones that cannot record or receive.
     expect(posted.at(-1)?.openConversations).toEqual([DISCARDED, FROZEN, CHAT]);
     expect(posted.at(-1)?.stalledConversations).toEqual([DISCARDED, FROZEN]);
-    expect(posted.at(-1)?.geminiOpenConversations).toEqual(['gemini-aaaa1111bbbb2222']);
   });
 
   it.each([
@@ -4166,43 +4106,6 @@ describe('extension command delivery', () => {
       [{ target: { tabId: 41 }, files: ['overlay.css'] }],
       [{ target: { tabId: 42 }, files: ['overlay.css'] }]
     ]);
-  });
-
-  it.each(['update', 'maintenance'] as const)('restores an already-open Gemini driver after extension reload (%s)', async mode => {
-    const tab = { id: 71, url: 'https://gemini.google.com/app/aaaa1111bbbb2222', status: 'complete' };
-    const fetch = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-      if (url.pathname === '/status') return response(200, { ok: true, repairs: [], commandIds: [] });
-      return response(404, {});
-    });
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
-      tabsQuery: async () => [tab], tabsGet: async () => tab });
-    worker.tabsSendMessage.mockRejectedValue(new Error('Receiving end does not exist'));
-    await worker.installed('update');
-    if (mode === 'maintenance') {
-      worker.scriptingExecuteScript.mockClear();
-      await worker.fireAlarm();
-    }
-    await vi.waitFor(() => expect(worker.scriptingExecuteScript).toHaveBeenCalledWith({
-      target: { tabId: 71 }, files: ['gemini-dom.js', 'gemini-driver.js']
-    }));
-    expect(worker.scriptingExecuteScript.mock.calls.some(([args]) => args.world === 'MAIN')).toBe(false);
-    expect(worker.tabsCreate).not.toHaveBeenCalled();
-    expect(worker.tabsReload).not.toHaveBeenCalled();
-  });
-
-  it.each(['healthy', 'loading', 'discarded', 'navigated'] as const)('does not disrupt an existing Gemini page (%s)', async scenario => {
-    const tab = { id: 71, url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
-      status: scenario === 'loading' ? 'loading' : 'complete', discarded: scenario === 'discarded' };
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
-      tabsQuery: async () => [tab], tabsGet: async () => scenario === 'navigated' ? { ...tab, url: 'https://gemini.google.com/app/bbbb2222cccc3333' } : tab });
-    if (scenario === 'healthy') worker.tabsSendMessage.mockResolvedValue({ ok: true, geminiDriverVersion: 1 });
-    else worker.tabsSendMessage.mockRejectedValue(new Error('Receiving end does not exist'));
-    await worker.installed('update');
-    expect(worker.scriptingExecuteScript.mock.calls.some(([args]) => args.files?.includes('gemini-driver.js'))).toBe(false);
-    expect(worker.tabsCreate).not.toHaveBeenCalled();
-    expect(worker.tabsReload).not.toHaveBeenCalled();
   });
 
   it.each(['healthy', 'missing', 'loading', 'discarded', 'frozen', 'navigated'] as const)(
@@ -6105,30 +6008,6 @@ describe('extension observation journal', () => {
     expect(calls).toContain('/activity');
   });
 
-  it('reopens the same settled Gemini document after its first-message navigation', async () => {
-    const url = 'https://gemini.google.com/app/aabbccddeeff0011';
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const session = new FakeStorageArea();
-    const calls: string[] = [];
-    const fetch = vi.fn(async (input: string) => {
-      const route = new URL(input).pathname;
-      calls.push(route);
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-      return response(200, { ok: true });
-    });
-    let status = 'loading';
-    const worker = loadWorker({ local, session, fetch,
-      tabsGet: vi.fn(async (tabId) => ({ id: tabId, url, status, ...(status === 'loading' ? { pendingUrl: url } : {}) })) });
-    const doc = 'document-33-0';
-    expect(await worker.registerTab(33, doc)).toMatchObject({ ok: true });
-    await worker.startTabNavigation(33, url);
-    expect(await worker.registerTab(33, doc)).toMatchObject({ ok: false, error: 'tab_closed' });
-    status = 'complete';
-    expect(await worker.registerTab(33, doc)).toMatchObject({ ok: true });
-    expect(await worker.send({ type: 'gemini_activity', conversationId: 'gemini-aabbccddeeff0011' }, 33, doc)).toMatchObject({ ok: true });
-    expect(calls).toContain('/activity');
-  });
-
   it('blocks the dying reload document without closing the same conversation', async () => {
     const conversationId = '11111111-2222-3333-4444-555555555555';
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
@@ -7218,7 +7097,7 @@ describe('a ChatGPT page that moves to a new address', () => {
 // `renderingLeases`, so another tab's stuck lease can neither hold nor fail an unrelated caller.
 it('waits for rendering leases only through renderingLeases', () => {
   const source = readFileSync('extension/background.js', 'utf8');
-  const raw = source.split('\n').filter(line => /await\s+activeTabs(?:\?\.|\.)(?:set|revoke|navigation|detached)\b/.test(line) && !line.includes('renderingLeases'));
+  const raw = source.split('\n').filter(line => /await\s+activeTabs/.test(line) && !line.includes('renderingLeases'));
   expect(raw).toEqual([]);
 });
 

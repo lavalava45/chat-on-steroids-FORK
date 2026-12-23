@@ -30,6 +30,7 @@ import { setSystemProxyResolver } from './tunnel/index.js';
 import { configureAppProxy, refreshAppProxy } from './app-proxy.js';
 import { openSessionChat, registerIpc } from './ipc.js';
 import { getChatModels, restoreChatModels, startChatModelDiscovery } from './chat-models.js';
+import { geminiAddonDir } from './extension-path.js';
 import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, snapshotLogOnCrash } from './logger.js';
 import { noteRuntimeEvent, tallyLogEntry } from './diagnostics-facts.js';
 import { unifiedExecManager } from './codex/manager.js';
@@ -227,8 +228,10 @@ function createWindow(): void {
   // First use discovers the account once. A restored catalog is immediately usable;
   // showing the window again may observe an existing page, never open another browser attempt.
   window.on('show', () => {
-    if (!quitting && getChatModels().state === 'unknown' &&
-        !(process.env.CLF_GEMINI_DEV_AUTO_UPDATE === '1' && process.env.CLF_BRIDGE_PORTS === '3115')) void startChatModelDiscovery(false)
+    // The explicitly isolated Gemini-only dev stand must not launch a ChatGPT discovery tab
+    // in the user's main browser. Ordinary packaged/startup model discovery is untouched.
+    if (!app.isPackaged && process.env.CLF_BRIDGE_PORTS === '3115' && process.env.CLF_GEMINI_DEV_ADDON_ROOT) return;
+    if (!quitting && getChatModels().state === 'unknown') void startChatModelDiscovery(false)
       .catch(error => logWarn(`model discovery on window open: ${error.message}`));
   });
   window.once('ready-to-show', () => {
@@ -536,6 +539,8 @@ void app.whenReady().then(async () => {
   app.on('child-process-gone', (_event, details) => noteRuntimeEvent(`${details.type} process gone: ${details.reason}`));
   const userData = app.getPath('userData');
   initLogFile(path.join(userData, 'app.log'));
+  // Bootstrap only the separate add-on folder; subsequent publication requires an idle add-on.
+  geminiAddonDir();
   process.on('uncaughtExceptionMonitor', (error, origin) => {
     snapshotLogOnCrash(`${origin}: ${error.stack ?? error.message}`);
   });

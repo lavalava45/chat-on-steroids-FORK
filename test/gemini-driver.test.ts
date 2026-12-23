@@ -5,8 +5,8 @@ import { webcrypto } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 
-const DOM_SRC = fs.readFileSync(path.resolve(__dirname, '../extension/gemini-dom.js'), 'utf8');
-const DRIVER_SRC = fs.readFileSync(path.resolve(__dirname, '../extension/gemini-driver.js'), 'utf8');
+const DOM_SRC = fs.readFileSync(path.resolve(__dirname, '../extension-gemini/gemini-dom.js'), 'utf8');
+const DRIVER_SRC = fs.readFileSync(path.resolve(__dirname, '../extension-gemini/gemini-driver.js'), 'utf8');
 const STATE_KEY = 'cos-gemini-driver-state-v1';
 const CID_A = 'gemini-aaaa1111bbbb2222';
 const INPUT_ID = '11111111-1111-4111-8111-111111111111';
@@ -183,7 +183,7 @@ const BASE_COMPOSER = `
   <button data-test-id="send-button">Send</button>
 `;
 
-describe('extension/gemini-driver.js (fail-first regressions)', () => {
+describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
   it('reports the exact native Gemini picker for an owned chat without invoking the ChatGPT catalog', async () => {
     const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
       html: `<!doctype html><body>${BASE_COMPOSER}<button data-test-id="bard-mode-menu-button">Gemini Pro</button></body>`,

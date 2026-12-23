@@ -2,8 +2,8 @@
  * Prepares an isolated Gemini Web dev COS workspace on bridge port 3115.
  *
  * - Never reads, modifies, or connects to production COS (port 8765) or its %APPDATA%.
- * - Creates ONE persistent dev Companion folder (`dev-gemini-3115/extension`) derived
- *   from `checkout/extension` with ONLY `PORTS = [3115]` and a distinct display name so
+ * - Creates ONE persistent dev add-on folder (`dev-gemini-3115/extension-gemini`) derived
+ *   from `checkout/extension-gemini` with ONLY `PORTS = [3115]` and a distinct display name so
  *   it cannot collide with the production Companion.
  * - Creates a clean synthetic fixture repository with one real reproducible bug (`node --test`).
  * - Writes an isolated PowerShell launcher (`LAUNCH-DEV-3115.ps1`).
@@ -21,8 +21,8 @@ const checkoutDir = path.resolve(__dirname, '..');
 const extensionOnly = process.argv.includes('--extension-only');
 const positionalTarget = process.argv.slice(2).find(arg => !arg.startsWith('--'));
 const targetDir = path.resolve(positionalTarget ?? path.join(checkoutDir, '..', 'dev-gemini-3115'));
-const extSrc = path.join(checkoutDir, 'extension');
-const extDest = path.join(targetDir, 'extension');
+const extSrc = path.join(checkoutDir, 'extension-gemini');
+const extDest = path.join(targetDir, 'extension-gemini');
 const fixtureDir = path.join(targetDir, 'fixture-repo');
 const userDataDir = path.join(targetDir, 'user-data');
 const chromeProfileDir = path.join(targetDir, 'chrome-profile');
@@ -41,7 +41,7 @@ async function copyDir(src, dest) {
 async function prepareExtension() {
   // Stage a complete immutable candidate. The already-loaded Chrome directory
   // does not change until COS's native idle/update handshake publishes it.
-  const candidateRoot = path.join(targetDir, 'extension-candidates');
+  const candidateRoot = path.join(targetDir, 'gemini-addon-candidates');
   await fs.mkdir(candidateRoot, { recursive: true });
   const stage = await fs.mkdtemp(path.join(candidateRoot, '.stage-'));
   await copyDir(extSrc, stage);
@@ -49,7 +49,7 @@ async function prepareExtension() {
 
   const manifestPath = path.join(stage, 'manifest.json');
   const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-  manifest.name = 'Chat On Steroids browser extension (Gemini Addon)';
+  manifest.name = 'Chat On Steroids (Gemini Addon)';
   manifest.description = 'Isolated dev build for Gemini Web integration testing on bridge port 3115.';
   const hostPerms = new Set(manifest.host_permissions ?? []);
   hostPerms.add(`http://127.0.0.1:${DEV_PORT}/*`);
@@ -88,7 +88,7 @@ async function prepareExtension() {
     throw new Error('Invalid installed stamp; refusing dev extension update');
   }
   // Publish only a pointer once the candidate and any first bootstrap are complete.
-  const pointer = path.join(targetDir,'extension-candidate.json');
+  const pointer = path.join(targetDir,'gemini-addon-candidate.json');
   const temp = pointer + '.' + process.pid + '.tmp';
   await fs.writeFile(temp,JSON.stringify({build})+'\n','utf8');
   await fs.rename(temp,pointer);
@@ -198,7 +198,7 @@ async function writeLauncher() {
   const launcher = `# Isolated dev COS launcher (port ${DEV_PORT}) — does NOT touch production COS (8765).
 $ErrorActionPreference = 'Stop'
 $env:CLF_BRIDGE_PORTS = '${DEV_PORT}'
-$env:CLF_GEMINI_DEV_AUTO_UPDATE = '1'
+$env:CLF_GEMINI_DEV_ADDON_ROOT = '${targetDir.replaceAll("'", "''")}'
 $checkout = '${checkoutDir.replaceAll("'", "''")}'
 $electron = Join-Path $checkout 'node_modules\\.bin\\electron.cmd'
 $userData = '${userDataDir.replaceAll("'", "''")}'
@@ -206,7 +206,7 @@ Write-Host "Starting isolated COS dev on bridge port ${DEV_PORT}..."
 Write-Host "UserData: $userData"
 Write-Host "Single dev Companion dir: ${extDest}"
 Write-Host "Fixture repo: ${fixtureDir}"
-Write-Host "Dedicated Chrome profile (NEVER load alongside prod 8765 Companion): ${chromeProfileDir}"
+Write-Host "Optional isolated Chrome profile: ${chromeProfileDir}; the Gemini-only add-on can coexist with the original Companion."
 & $electron $checkout --user-data-dir="$userData"
 `;
   await fs.writeFile(path.join(targetDir, 'LAUNCH-DEV-3115.ps1'), launcher, 'utf8');
