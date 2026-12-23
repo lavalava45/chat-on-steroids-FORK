@@ -708,13 +708,13 @@ async function installedPackageRevision(directory: string, hash: 'sha1' | 'sha25
       if (++cacheFiles > MAX_GITHUB_SKILL_FILES) throw new Error('The local skill exceeds GitHub update limits');
       children++;
       const match = /^(.+)\.cpython-\d+(?:\.opt-\d+)?\.pyc$/.exec(entry.name);
-      if (!match) throw new Error('The skill has local edits: non-bytecode file in a Python cache directory');
+      if (!match) throw new Error('The skill has local edits to its files or resources; preserve them before updating from GitHub');
       const filename = path.join(folder, entry.name);
       const stat = await fs.lstat(filename);
       const source = path.join(parent, `${match[1]}.py`);
       const sourceStat = await fs.lstat(source).catch(() => null);
       if (!stat.isFile() || stat.isSymbolicLink() || !sourceStat?.isFile() || sourceStat.isSymbolicLink() || stat.size < 16)
-        throw new Error('The skill has local edits: unverified Python cache resource');
+        throw new Error('The skill has local edits to its files or resources; preserve them before updating from GitHub');
       if ((bytes += stat.size) > 32 * 1024 * 1024) throw new Error('The local skill exceeds GitHub update limits');
       const handle = await fs.open(filename, 'r');
       try {
@@ -722,7 +722,7 @@ async function installedPackageRevision(directory: string, hash: 'sha1' | 'sha25
         const header = Buffer.alloc(4);
         const read = await handle.read(header, 0, 4, 0);
         if (read.bytesRead !== 4 || header[2] !== 0x0d || header[3] !== 0x0a)
-          throw new Error('The skill has local edits: invalid Python bytecode header');
+          throw new Error('The skill has local edits to its files or resources; preserve them before updating from GitHub');
         if (!sameIdentity(identityOf(stat), identityOf(await handle.stat()))) throw new Error('The local skill changed during update');
       } finally { await handle.close(); }
       if (!sameIdentity(identityOf(stat), identityOf(await fs.lstat(filename))) ||
