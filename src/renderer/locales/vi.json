@@ -4195,5 +4195,11 @@
   "Waiting messages say why": "Tin nhắn đang chờ nêu lý do",
   "A queued message now says what it is waiting for.": "Tin nhắn trong hàng đợi giờ cho biết nó đang chờ gì.",
   "Usage limits in the composer": "Giới hạn sử dụng cạnh khung nhắn",
-  "An optional chip beside the message box shows your ChatGPT usage limits.": "Một chip tùy chọn cạnh khung nhắn hiển thị giới hạn sử dụng ChatGPT của bạn."
+  "An optional chip beside the message box shows your ChatGPT usage limits.": "Một chip tùy chọn cạnh khung nhắn hiển thị giới hạn sử dụng ChatGPT của bạn.",
+  "Where Goal's next message comes from: a separate ChatGPT chat, a separate Gemini Web chat, your API key (most reliable), or Offline (prepared messages, no API cost).": "Nguồn tin nhắn tiếp theo của Goal: một cuộc trò chuyện ChatGPT riêng, một cuộc trò chuyện Gemini Web riêng, khóa API của bạn (đáng tin cậy nhất) hoặc ngoại tuyến (tin nhắn chuẩn bị sẵn, không tốn phí API).",
+  "Separate Gemini Web chat": "Cuộc trò chuyện Gemini Web riêng",
+  "Where Loop's next message comes from: your API key (most reliable), a separate ChatGPT chat, or a separate Gemini Web chat. Loop keeps going until you turn it off.": "Nguồn tin nhắn tiếp theo của Loop: khóa API của bạn (đáng tin cậy nhất), một cuộc trò chuyện ChatGPT riêng hoặc một cuộc trò chuyện Gemini Web riêng. Loop tiếp tục cho đến khi bạn tắt.",
+  "Gemini Web": "Gemini Web",
+  "Choose a Gemini model in its browser tab. ChatGPT's model catalog does not apply here.": "Chọn mô hình Gemini trong thẻ trình duyệt. Danh mục mô hình ChatGPT không áp dụng ở đây.",
+  "Chat provider": "Nhà cung cấp trò chuyện"
 }

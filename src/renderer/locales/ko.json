@@ -4195,5 +4195,11 @@
   "Waiting messages say why": "대기 중인 메시지가 이유를 알려 줌",
   "A queued message now says what it is waiting for.": "대기열의 메시지가 무엇을 기다리는지 이제 표시합니다.",
   "Usage limits in the composer": "입력창 옆의 사용 한도",
-  "An optional chip beside the message box shows your ChatGPT usage limits.": "선택 사항인 칩이 메시지 입력창 옆에 ChatGPT 사용 한도를 보여 줍니다."
+  "An optional chip beside the message box shows your ChatGPT usage limits.": "선택 사항인 칩이 메시지 입력창 옆에 ChatGPT 사용 한도를 보여 줍니다.",
+  "Where Goal's next message comes from: a separate ChatGPT chat, a separate Gemini Web chat, your API key (most reliable), or Offline (prepared messages, no API cost).": "Goal의 다음 메시지 출처: 별도의 ChatGPT 채팅, 별도의 Gemini Web 채팅, API 키(가장 안정적), 또는 오프라인(준비된 메시지, API 비용 없음).",
+  "Separate Gemini Web chat": "별도의 Gemini Web 채팅",
+  "Where Loop's next message comes from: your API key (most reliable), a separate ChatGPT chat, or a separate Gemini Web chat. Loop keeps going until you turn it off.": "Loop의 다음 메시지 출처: API 키(가장 안정적), 별도의 ChatGPT 채팅 또는 별도의 Gemini Web 채팅. Loop는 끌 때까지 계속됩니다.",
+  "Gemini Web": "Gemini Web",
+  "Choose a Gemini model in its browser tab. ChatGPT's model catalog does not apply here.": "브라우저 탭에서 Gemini 모델을 선택하세요. ChatGPT 모델 목록은 여기에는 적용되지 않습니다.",
+  "Chat provider": "채팅 제공업체"
 }

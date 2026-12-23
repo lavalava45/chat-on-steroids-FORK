@@ -4195,5 +4195,11 @@
   "Waiting messages say why": "待機中の理由を表示",
   "A queued message now says what it is waiting for.": "キュー内のメッセージが、何を待っているかを表示します。",
   "Usage limits in the composer": "入力欄の横に使用上限を表示",
-  "An optional chip beside the message box shows your ChatGPT usage limits.": "メッセージ欄の横に表示できる任意のチップで、ChatGPT の使用上限を確認できます。"
+  "An optional chip beside the message box shows your ChatGPT usage limits.": "メッセージ欄の横に表示できる任意のチップで、ChatGPT の使用上限を確認できます。",
+  "Where Goal's next message comes from: a separate ChatGPT chat, a separate Gemini Web chat, your API key (most reliable), or Offline (prepared messages, no API cost).": "ゴール の次のメッセージの生成元：別の ChatGPT チャット、別の Gemini Web チャット、API キー（最も信頼性が高い）、またはオフライン（用意されたメッセージ、API 費用なし）。",
+  "Separate Gemini Web chat": "別の Gemini Web チャット",
+  "Where Loop's next message comes from: your API key (most reliable), a separate ChatGPT chat, or a separate Gemini Web chat. Loop keeps going until you turn it off.": "ループ の次のメッセージの生成元：API キー（最も信頼性が高い）、別の ChatGPT チャット、または別の Gemini Web チャット。ループ はオフにするまで続きます。",
+  "Gemini Web": "Gemini Web",
+  "Choose a Gemini model in its browser tab. ChatGPT's model catalog does not apply here.": "ブラウザーの Gemini タブでモデルを選択します。ChatGPT のモデルカタログはここでは適用されません。",
+  "Chat provider": "チャットのプロバイダー"
 }

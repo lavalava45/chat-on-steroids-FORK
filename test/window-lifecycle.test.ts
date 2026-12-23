@@ -96,7 +96,7 @@ describe('native window activation', () => {
     const start = vi.fn(async () => { state = 'pending'; return {}; });
     const context = vm.createContext({ window: { on: (event: string, callback: () => void) => {
       expect(event).toBe('show'); show = callback;
-    } }, quitting: false, getChatModels: () => ({ state }), startChatModelDiscovery: start, logWarn: vi.fn() });
+    } }, app: { isPackaged: true }, process: { env: {} }, quitting: false, getChatModels: () => ({ state }), startChatModelDiscovery: start, logWarn: vi.fn() });
     vm.runInContext(listener, context);
     show(); await Promise.resolve(); expect(start).not.toHaveBeenCalled();
     state = 'unknown';
@@ -111,6 +111,14 @@ describe('native window activation', () => {
     context.quitting = true;
     show();
     expect(start).toHaveBeenCalledTimes(1);
+    context.quitting = false;
+    context.app.isPackaged = false;
+    context.process.env = { CLF_BRIDGE_PORTS: '3115', CLF_GEMINI_DEV_ADDON_ROOT: 'isolated' };
+    show(); await Promise.resolve();
+    expect(start).toHaveBeenCalledTimes(1);
+    context.app.isPackaged = true;
+    show(); await Promise.resolve();
+    expect(start).toHaveBeenCalledTimes(2);
   });
   it('never bootstraps shared state from a secondary or already-quitting process', () => {
     expect(ownsAppRuntime(true)).toBe(true);

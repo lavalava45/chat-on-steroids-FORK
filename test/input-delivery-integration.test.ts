@@ -26,8 +26,11 @@ vi.mock('electron', () => ({
   }
 }));
 const extensionPath = vi.hoisted(() => ({ prepare: (() => null) as (running: string | null) => { build: string; ready: boolean } | null }));
-vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => process.cwd(), shippedExtensionBuild: () => null, extensionUpdateOffer: () => null,
-  prepareExtensionUpdate: (running: string | null) => extensionPath.prepare(running) }));
+vi.mock('../src/main/extension-path.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/main/extension-path.js')>(),
+  extensionDir: () => process.cwd(), shippedExtensionBuild: () => null, extensionUpdateOffer: () => null,
+  prepareExtensionUpdate: (running: string | null) => extensionPath.prepare(running)
+}));
 vi.mock('../src/main/connection.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/connection.js')>();
   return { ...actual, connect: async () => {}, getStatus: () => ({ ...actual.getStatus(), state: 'connected' }) };
@@ -46,10 +49,10 @@ const { makeTempDir, removeTempDir, faultGate } = await import('./helpers.js');
 let directory: string;
 let bearer: string;
 const pushed = vi.fn();
-async function post(route: string, body: unknown) {
+async function post(route: string, body: unknown, addon = false) {
   const response = await fetch(`http://127.0.0.1:${bridgePort()}${route}`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-extension-version': APP_VERSION,
-      'x-extension-protocol': String(BRIDGE_PROTOCOL), ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body)
+      'x-extension-protocol': String(BRIDGE_PROTOCOL), ...(addon ? { 'x-extension-provider': 'gemini', 'x-extension-host': 'gemini', 'x-extension-browser': 'gemini-test-browser' } : {}), ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body)
   });
   return { status: response.status, body: await response.json() as any };
 }
@@ -616,9 +619,13 @@ it('retains a failed ordinary Gemini opening for inspection without offering or 
   const request = { ...message(null, 'off'), provider: 'gemini' as const, mode: 'auto' as const };
   const row = await input.enqueueInput(request);
   const owner = `gemini-document-${row.id}`;
-  expect((await post('/input/claim', { id: row.id, owner, conversationId: null, provider: 'gemini', requiresAuthorization: true })).body.input).toMatchObject({ id: row.id });
-  expect((await post('/input/fail', { id: row.id, owner, error: 'gemini_send_draft_changed' })).body.ok).toBe(true);
-  const status = (await post('/status', { openConversations: [] })).body;
+  const claim = await post('/input/claim', { id: row.id, owner, conversationId: null, provider: 'gemini', requiresAuthorization: true }, true);
+  expect(claim.status, JSON.stringify(claim.body)).toBe(200);
+  expect(claim.body.input, JSON.stringify(claim.body)).toMatchObject({ id: row.id });
+  expect((await post('/input/fail', { id: row.id, owner, error: 'gemini_send_draft_changed' }, true)).body.ok).toBe(true);
+  const stock = (await post('/status', { openConversations: [] })).body;
+  expect(stock.retainedOpeningIds).not.toContain(row.id);
+  const status = (await post('/status', { openConversations: [], geminiOpenConversations: [] }, true)).body;
   expect(status.inputOpeningIds).not.toContain(row.id);
   expect(status.retainedOpeningIds).toContain(row.id);
   expect(status.inputSendingIds).not.toContain(row.id);

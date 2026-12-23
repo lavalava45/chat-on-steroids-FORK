@@ -4450,5 +4450,11 @@
   "Waiting messages say why": "Ожидающие сообщения называют причину",
   "A queued message now says what it is waiting for.": "Сообщение в очереди теперь показывает, чего оно ждёт.",
   "Usage limits in the composer": "Лимиты использования у поля ввода",
-  "An optional chip beside the message box shows your ChatGPT usage limits.": "Необязательный чип рядом с полем сообщения показывает лимиты использования ChatGPT."
+  "An optional chip beside the message box shows your ChatGPT usage limits.": "Необязательный чип рядом с полем сообщения показывает лимиты использования ChatGPT.",
+  "Where Goal's next message comes from: a separate ChatGPT chat, a separate Gemini Web chat, your API key (most reliable), or Offline (prepared messages, no API cost).": "Откуда берётся следующее сообщение цели: отдельный чат ChatGPT, отдельный чат Gemini Web, ваш API-ключ (самый надёжный вариант) или офлайн (готовые сообщения без расходов на API).",
+  "Separate Gemini Web chat": "Отдельный чат Gemini Web",
+  "Where Loop's next message comes from: your API key (most reliable), a separate ChatGPT chat, or a separate Gemini Web chat. Loop keeps going until you turn it off.": "Откуда берётся следующее сообщение цикла: ваш API-ключ (самый надёжный вариант), отдельный чат ChatGPT или отдельный чат Gemini Web. Цикл продолжается, пока вы его не выключите.",
+  "Gemini Web": "Gemini Web",
+  "Choose a Gemini model in its browser tab. ChatGPT's model catalog does not apply here.": "Выберите модель Gemini в её вкладке браузера. Каталог моделей ChatGPT здесь не используется.",
+  "Chat provider": "Провайдер чата"
 }

@@ -176,9 +176,13 @@ describe('bridge provider-tool transport', () => {
     expect(g2.body.inputs).toEqual([expect.objectContaining({id:gemini})]);
   });
   it('advertises both providers in /hello and builds provider-specific chat URLs', async () => {
-    const hello = await request('GET', '/hello', { origin: EXT_ORIGIN, auth: null });
+    const hello = await request('GET', '/hello', { origin: EXT_ORIGIN, auth: null, addon: true });
     expect(hello.status).toBe(200);
     expect(hello.body.providers).toEqual(['chatgpt', 'gemini']);
+    expect(hello.body.geminiAddonProtocol).toBe(1);
+    const stockHello = await request('GET', '/hello', { origin: EXT_ORIGIN, auth: null });
+    expect(stockHello.body).not.toHaveProperty('geminiAddonProtocol');
+    expect(stockHello.body).not.toHaveProperty('providers');
 
     expect(chatUrl(CHATGPT_CID)).toBe(`https://chatgpt.com/c/${CHATGPT_CID}`);
     expect(chatUrl(GEMINI_CID)).toBe('https://gemini.google.com/app/aabbccddeeff0011');

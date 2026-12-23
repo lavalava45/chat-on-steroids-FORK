@@ -920,7 +920,7 @@ it('keeps two planner owners independent and ignores a cancelled result after re
 });
 
 it.each(['chatgpt', 'gemini'] as const)('renders existing-chat Goal draft stages for %s from main controls without starting another request', async (provider) => {
-  const { w, append } = await boot([], true, [], [], { summary: { provider } });
+  const { w, append } = await boot([], true, [], [], { summary: { provider, ...(provider === 'gemini' ? { conversationId: 'gemini-aaaa1111bbbb2222', chatIds: ['gemini-aaaa1111bbbb2222'] } : {}) } });
   const api = (w as any).api;
   const original = api.getSessionControls;
   let draft = { stage: 'answering', model: 'fixture', text: 'Actual continuation text', error: null as string | null };

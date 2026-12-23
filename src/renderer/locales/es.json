@@ -4365,5 +4365,11 @@
   "Waiting messages say why": "Los mensajes en espera dicen por qué",
   "A queued message now says what it is waiting for.": "Un mensaje en cola ahora indica qué está esperando.",
   "Usage limits in the composer": "Límites de uso junto al mensaje",
-  "An optional chip beside the message box shows your ChatGPT usage limits.": "Un chip opcional junto al cuadro de mensaje muestra tus límites de uso de ChatGPT."
+  "An optional chip beside the message box shows your ChatGPT usage limits.": "Un chip opcional junto al cuadro de mensaje muestra tus límites de uso de ChatGPT.",
+  "Where Goal's next message comes from: a separate ChatGPT chat, a separate Gemini Web chat, your API key (most reliable), or Offline (prepared messages, no API cost).": "De dónde procede el siguiente mensaje de Objetivo: un chat de ChatGPT separado, un chat de Gemini Web separado, tu clave de API (la opción más fiable) o el modo sin conexión (mensajes preparados, sin coste de API).",
+  "Separate Gemini Web chat": "Chat de Gemini Web separado",
+  "Where Loop's next message comes from: your API key (most reliable), a separate ChatGPT chat, or a separate Gemini Web chat. Loop keeps going until you turn it off.": "De dónde procede el siguiente mensaje de Bucle: tu clave de API (la opción más fiable), un chat de ChatGPT separado o un chat de Gemini Web separado. Bucle continúa hasta que lo desactivas.",
+  "Gemini Web": "Gemini Web",
+  "Choose a Gemini model in its browser tab. ChatGPT's model catalog does not apply here.": "Elige un modelo de Gemini en su pestaña del navegador. El catálogo de modelos de ChatGPT no se aplica aquí.",
+  "Chat provider": "Proveedor de chat"
 }

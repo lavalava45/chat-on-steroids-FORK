@@ -311,7 +311,7 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; instance?: string; engine?: string; userAgent?: string; deadlineMs?: number } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; instance?: string; engine?: string; userAgent?: string; deadlineMs?: number; addon?: boolean } = {}
 ): Promise<Reply> {
   const url = new URL(path, base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
@@ -324,6 +324,7 @@ function request(
   if (options.extensionBuild) headers['x-extension-build'] = options.extensionBuild;
   if (options.browser) headers['x-extension-browser'] = options.browser;
   if (options.host) headers['x-extension-host'] = options.host;
+  if (options.addon) headers['x-extension-provider'] = 'gemini';
   if (options.instance) headers['x-extension-instance'] = options.instance;
   if (options.engine) headers['x-extension-engine'] = options.engine;
   if (options.userAgent) headers['user-agent'] = options.userAgent;
@@ -1584,6 +1585,9 @@ describe('who is allowed to talk to it', () => {
     const browser = 'f6'.repeat(16), chat = randomUUID(), gemini = 'gemini-aaaa1111bbbb2222';
     const report = await request('POST', '/status', { host: 'browser', browser, extensionVersion: APP_VERSION, body: { openConversations: [chat], geminiOpenConversations: [gemini] } });
     expect(report.status).toBe(200);
+    expect((await bridgeStatus()).openChats).toEqual([chat]);
+    const addonReport = await request('POST', '/status', { addon: true, host: 'gemini', browser: 'f7'.repeat(16), extensionVersion: APP_VERSION, body: { openConversations: [], geminiOpenConversations: [gemini] } });
+    expect(addonReport.status).toBe(200);
     expect((await bridgeStatus()).openChats).toEqual([chat, gemini].sort());
     expect((await request('POST', '/status', { host: 'browser', browser, extensionVersion: APP_VERSION, body: { openConversations: [gemini] } })).status).toBe(400);
     expect((await request('POST', '/status', { host: 'browser', browser, extensionVersion: APP_VERSION, body: { openConversations: [chat], geminiOpenConversations: [chat] } })).status).toBe(400);
@@ -23334,11 +23338,12 @@ describe('native ChatGPT Project for a new CoS project', () => {
     await request('POST', '/project-create', { body: { id, action: 'claim', client: 'doc' } });
     await request('POST', '/project-create', { body: { id, action: 'fail', client: 'doc', error: 'no native control' } });
     const row = await input.enqueueInput({ id: randomUUID(), projectId: project.id, sessionId: null, text: 'Read the project', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'gemini' });
-    const offered = ((await request('POST', '/status', { body: { openConversations: [] } })).body.inputs as Array<{ id: string; project?: string }>)
+    expect((await request('POST', '/status', { body: { openConversations: [] } })).body.inputs).not.toContainEqual(expect.objectContaining({ id: row.id }));
+    const offered = ((await request('POST', '/status', { addon: true, host: 'gemini', browser: 'f7'.repeat(16), body: { openConversations: [], geminiOpenConversations: [] } })).body.inputs as Array<{ id: string; project?: string }>)
       .find(entry => entry.id === row.id);
     expect(offered).toMatchObject({ provider: 'gemini', conversationId: null });
     expect(offered).not.toHaveProperty('project');
-    const claim = (provider: string) => request('POST', '/input/claim', { body: { id: row.id, owner: '9:page:0', conversationId: null, provider } });
+    const claim = (provider: string) => request('POST', '/input/claim', { ...(provider === 'gemini' ? { addon: true, host: 'gemini', browser: 'f7'.repeat(16) } : {}), body: { id: row.id, owner: '9:page:0', conversationId: null, provider } });
     expect((await claim('chatgpt')).body.input).toBeNull();
     expect((await claim('gemini')).body.input).toMatchObject({ id: row.id, provider: 'gemini' });
   });

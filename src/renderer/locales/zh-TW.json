@@ -4195,5 +4195,11 @@
   "Waiting messages say why": "等待中的訊息會說明原因",
   "A queued message now says what it is waiting for.": "排隊的訊息現在會顯示它在等待什麼。",
   "Usage limits in the composer": "輸入框旁顯示用量上限",
-  "An optional chip beside the message box shows your ChatGPT usage limits.": "輸入框旁的選用小標籤會顯示 ChatGPT 的用量上限。"
+  "An optional chip beside the message box shows your ChatGPT usage limits.": "輸入框旁的選用小標籤會顯示 ChatGPT 的用量上限。",
+  "Where Goal's next message comes from: a separate ChatGPT chat, a separate Gemini Web chat, your API key (most reliable), or Offline (prepared messages, no API cost).": "目標 下一則訊息的來源：獨立的 ChatGPT 對話、獨立的 Gemini Web 對話、API 金鑰（最可靠），或離線模式（預先準備的訊息，無 API 費用）。",
+  "Separate Gemini Web chat": "獨立的 Gemini Web 對話",
+  "Where Loop's next message comes from: your API key (most reliable), a separate ChatGPT chat, or a separate Gemini Web chat. Loop keeps going until you turn it off.": "循環 下一則訊息的來源：API 金鑰（最可靠）、獨立的 ChatGPT 對話或獨立的 Gemini Web 對話。循環 會持續執行，直到你關閉它。",
+  "Gemini Web": "Gemini Web",
+  "Choose a Gemini model in its browser tab. ChatGPT's model catalog does not apply here.": "請在瀏覽器的 Gemini 分頁中選擇模型。ChatGPT 的模型目錄不適用於此處。",
+  "Chat provider": "聊天提供者"
 }

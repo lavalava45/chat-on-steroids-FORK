@@ -3748,8 +3748,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         compatible: extensionProtocol(req) === null ? null : protocolCompatible(req),
         paired: stored !== null && stored !== BROWSER_DISCONNECTED,
         disconnected: stored === BROWSER_DISCONNECTED,
-        providers: CHAT_PROVIDERS,
-        geminiAddonProtocol: 1
+        ...(companionProvider(req) === 'gemini' ? { providers: CHAT_PROVIDERS, geminiAddonProtocol: 1 } : {})
       },
       origin
     );
