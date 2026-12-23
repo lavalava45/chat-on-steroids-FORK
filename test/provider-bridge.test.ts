@@ -286,6 +286,38 @@ describe('bridge provider-tool transport', () => {
     expect(reused.status).toBe(409);
   });
 
+  it('stages a large successful read together with an unavailable tool refusal, and recovers both without replay', async () => {
+    const { session, inputId, owner, turnId } = await seedGeminiInput();
+    // The native provider's find tool is not exposed when the command capability is on.
+    const text = 'large fixture line with a deterministic payload\n'.repeat(1200);
+    await fs.writeFile(path.join(projectDir, 'readme.txt'), text, 'utf8');
+    const base = { action: 'dispatch', conversationId: GEMINI_CID, inputId, turnId, owner, surface: 'core' };
+    const good = { ...base, callId: 'mixed_read', tool: 'read', args: { paths: ['/proj/readme.txt'] } };
+    const bad = { ...base, callId: 'mixed_missing', tool: 'tool_not_exposed', args: {} };
+    const first = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: good });
+    expect(first.status).toBe(200);
+    expect(JSON.stringify(first.body.result).length).toBeGreaterThan(32_000);
+    const refusal = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: bad });
+    const staged = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: {
+      action: 'stage_result', conversationId: GEMINI_CID, inputId, turnId, owner, callIds: [good.callId, bad.callId]
+    } });
+    expect(staged.status).toBe(200);
+    expect(refusal.body.result).toMatchObject({ isError: true });
+    const file = JSON.parse(await fs.readFile(String(staged.body.file), 'utf8'));
+    expect(file.results).toEqual([
+      { callId: good.callId, surface: 'core', tool: 'read', result: first.body.result },
+      { callId: bad.callId, surface: 'core', tool: 'tool_not_exposed', result: refusal.body.result }
+    ]);
+    resetProviderToolReceiptsForTests();
+    const recovered = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: {
+      action: 'recover', conversationId: GEMINI_CID, inputId, turnId, owner, callId: bad.callId
+    } });
+    expect(recovered.body).toMatchObject({ status: 'completed', result: refusal.body.result });
+    const duplicate = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: bad });
+    expect(duplicate.body).toMatchObject({ replayed: true, result: refusal.body.result });
+    expect((await readEvents(session.id)).filter(e => e.kind === 'tool_call')).toHaveLength(1);
+  });
+
   it('refuses wrong owner, blocked chat, and Goal decision chat', async () => {
     const { inputId, owner } = await seedGeminiInput();
     const wrongOwner = await request('POST', '/provider-tool/step', {

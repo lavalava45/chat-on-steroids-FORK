@@ -630,13 +630,10 @@ export async function dispatchProviderTool(
     }
 
     // Validate tool existence BEFORE creating correlation or durable reservation.
+    // An unavailable tool is a terminal, non-executed refusal, not a missing
+    // receipt. Mixed batches need to recover and stage it alongside real results.
     const registrar = surface === 'plugins' ? null : await buildSurfaceRegistrar(surface, contextFactory);
-    if (registrar && !registrar.registered().includes(request.tool)) {
-      return {
-        kind: 'outcome',
-        outcome: { ok: false, code: 'unknown_tool', message: `Tool "${request.tool}" is not available on surface "${surface}".` }
-      };
-    }
+    const unavailable = registrar !== null && !registrar.registered().includes(request.tool);
 
     // Re-check live authority right before committing reservation & executing.
     const recheck = await verifyAuthority(authority);
@@ -660,6 +657,18 @@ export async function dispatchProviderTool(
     }
 
     const requestId = `gw_${randomUUID()}`;
+    if (unavailable) {
+      const result: ToolResult = { isError: true, content: [{ type: 'text', text: `UNKNOWN_TOOL: Tool "${request.tool}" is not available on surface "${surface}". No tool was executed.` }] };
+      next.entries[key] = {
+        status: 'completed', fingerprint, requestId, surface, tool: request.tool,
+        reservedAt: observedAt, turnKey: tKey, turnStartedAt: effectiveTurnStart,
+        inputId: authority.inputId, owner: authority.owner, completedAt: observedAt, result
+      };
+      try { await writeLedger(RECEIPTS_LEDGER, next); }
+      catch { return { kind: 'outcome', outcome: { ok: false, code: 'receipt_persist_failed', message: 'Could not persist the non-executed tool refusal.' } }; }
+      cache = next;
+      return { kind: 'outcome', outcome: { ok: true, replayed: false, requestId, surface, tool: request.tool, result, completedAt: observedAt } };
+    }
     next.entries[key] = {
       status: 'reserved',
       fingerprint,
@@ -731,20 +740,9 @@ export async function dispatchProviderTool(
   if (surface === 'plugins') {
     result = await invokePluginTool(request.tool, request.args, authority.owner, reserved.requestId, setupProfileId, authority.signal);
     if (result === null) {
-      await withLedgerLock(async () => {
-        if (!cache) return;
-        const entry = cache.entries[key];
-        if (!entry || entry.status !== 'reserved' || entry.requestId !== reserved.requestId) return;
-        const next = cloneLedger(cache);
-        delete next.entries[key];
-        try {
-          await writeLedger(RECEIPTS_LEDGER, next);
-          cache = next;
-        } catch {
-          // Leave reserved marker intact if releasing fails.
-        }
-      });
-      return { ok: false, code: 'unknown_tool', message: `Plugin tool "${request.tool}" is not available.` };
+      // null is the plugin registry's definitive unavailable result. Finish
+      // the existing reservation with an error, never erase its custody.
+      result = { isError: true, content: [{ type: 'text', text: `UNKNOWN_TOOL: Plugin tool "${request.tool}" is not available. No tool was executed.` }] };
     }
   } else {
     result = await reserved.registrar!.invoke(request.tool, request.args, authority.owner, reserved.requestId, setupProfileId, authority.signal);

@@ -256,9 +256,14 @@ describe('provider-dispatch over native kernel.ts', () => {
       { surface: 'core', tool: 'apply_patch', args: { patch }, callId: 'call_ro_fresh' },
       { contextFactory: makeToolContext }
     );
-    expect(fresh.ok).toBe(false);
-    if (!fresh.ok) expect(fresh.code).toBe('unknown_tool');
+    // A terminal refusal is delivered as an MCP error result and is recoverable;
+    // transport success must never be mistaken for permission to mutate.
+    expect(fresh.ok).toBe(true);
+    if (!fresh.ok) return;
+    expect(fresh.result.isError).toBe(true);
+    expect(fresh.result.content).toEqual([{ type: 'text', text: expect.stringContaining('No tool was executed.') }]);
     expect(await fs.readFile(path.join(projectDir, 'hello.txt'), 'utf8')).toBe('line one\nline two\n');
+    expect(await recoverProviderToolResult(authority(), 'call_ro_fresh')).toMatchObject({ status: 'completed', result: fresh.result });
 
     // Monotonic surface keeps apply_patch exposed while live guard refuses it with TOOL_DISABLED.
     exposedCaps = { ...caps, edit: true, create: true };
@@ -595,8 +600,13 @@ describe('provider-dispatch over native kernel.ts', () => {
       { surface: 'core', tool: 'does_not_exist', args: {}, callId: 'call_unk_1' },
       { contextFactory: makeToolContext }
     );
-    expect(unknown.ok).toBe(false);
-    if (!unknown.ok) expect(unknown.code).toBe('unknown_tool');
+    expect(unknown.ok).toBe(true);
+    if (!unknown.ok) return;
+    expect(unknown.result.isError).toBe(true);
+    expect(unknown.result.content).toEqual([{ type: 'text', text: expect.stringContaining('UNKNOWN_TOOL') }]);
+    expect((await readEvents(sessionId)).filter(e => e.kind === 'tool_call')).toHaveLength(0);
+    const changed = await dispatchProviderTool(authority(), { surface: 'core', tool: 'read', args: { paths: ['/proj/hello.txt'] }, callId: 'call_unk_1' }, { contextFactory: makeToolContext });
+    expect(changed).toMatchObject({ ok: false, code: 'call_id_reused_mismatch' });
 
     const escape = await dispatchProviderTool(
       authority(),
