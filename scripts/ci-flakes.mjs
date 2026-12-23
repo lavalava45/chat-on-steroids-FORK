@@ -36,7 +36,11 @@ export function flakeSection(flakes, days = 7, maxChars = 20_000) {
   const title = `### Jobs that failed and then passed on rerun (last ${days} days)`;
   if (!flakes.length) return [title, '', 'Nothing right now.', ''];
   const byJob = new Map();
-  for (const flake of flakes) byJob.set(flake.name, [...(byJob.get(flake.name) ?? []), flake]);
+  for (const flake of flakes) {
+    const list = byJob.get(flake.name) ?? [];
+    list.push(flake);
+    byJob.set(flake.name, list);
+  }
   const jobs = [...byJob].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])).map(([name, list]) => ({
     name, count: list.length, how: [...new Set(list.map(flake => flake.conclusion))].join(', '),
     runs: [...new Map(list.map(flake => [flake.run, flake])).values()].sort((a, b) => b.run - a.run)
