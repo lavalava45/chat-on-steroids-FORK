@@ -2284,7 +2284,7 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
     // Gemini opens an ordinary fresh Gemini Web chat (never ChatGPT).
     const prompt = render(reference, direction);
     const decision = normalizeGoalDecision(await requestBrowserDecision(prompt, request.signal, {
-      provider: isGemini ? 'gemini' : 'chatgpt',
+      ...(isGemini ? { provider: 'gemini' as const } : {}),
       sourceSessionId: request.sourceSessionId, conversationId: null,
       lifetime: 'temporary-planner',
       publish: request.publish,
@@ -2764,13 +2764,13 @@ export type FinishFollowup = string | { userAction: string } | null;
 /** Finish uses the selected Goal/Loop driver; its caller owns delivery and hold release. */
 export async function draftFastFollowup(sessionId: string, signal: AbortSignal = AbortSignal.timeout(180000), preparedMessages?: ChatMessage[], publish?: GoalRequest['publish'], mode: GoalMode = 'loop', onCloseout?: (closeout: PlanCloseout) => void): Promise<FinishFollowup | { awaitingUser: true }> {
   const session = await getSession(sessionId);
-  if (!session?.conversationId) throw new Error('This session has no current conversation');
-  const backend = goalBackendFor(mode, session.conversationId);
+  const backend = goalBackendFor(mode, session?.conversationId ?? undefined);
   const settings = getConfig().goal;
   const endpoint = goalEndpoint();
   const key = backend === 'api' ? await goalProviderKey(endpoint.kind) : null;
   // Custom endpoints may be keyless; only OpenRouter fails here without one.
   if (backend === 'api' && !key && endpoint.kind === 'openrouter') throw new Error('Configure the Goal API key for automatic finish follow-ups, or choose Notify me');
+  if (!session?.conversationId) throw new Error('This session has no current conversation');
   if (mode === 'loop') {
     const [start] = await readRecentEvents(sessionId, 1, { kinds: ['turn_start'] });
     const source = session.activeTurnId ?? start?.turnId;

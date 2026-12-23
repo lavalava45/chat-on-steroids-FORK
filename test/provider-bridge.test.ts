@@ -25,9 +25,10 @@ const { appendEvent, createSession, initSessionStore, readEvents, resetSessionSt
 const { resetCorrelationRegistryForTests } = await import('../src/main/session/correlation.js');
 const { resetBlockedChatsForTests, setChatBlocked } = await import('../src/main/session/blocked-chats.js');
 const { resetProviderToolReceiptsForTests } = await import('../src/main/mcp/provider-dispatch.js');
-const { acknowledgeBrowserInput, claimBrowserInput, enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
+const { acknowledgeBrowserInput, claimBrowserInput, configureInputDelivery, enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
+const { recordDeliveredInput } = await import('../src/main/session/input-history.js');
 const { registerGoalDecisionChat, resetGoalStateForTests } = await import('../src/main/goal.js');
-const { chatUrl, setBrowserPairingApprover, startBridge, stopBridge } = await import('../src/main/bridge.js');
+const { chatUrl, resetBridgeForTests, setBrowserPairingApprover, startBridge, stopBridge } = await import('../src/main/bridge.js');
 
 const GEMINI_CID = 'gemini-aabbccddeeff0011';
 const CHATGPT_CID = '6761f1a2-0c5e-4d3b-9a77-2f6c1d0e8b44';
@@ -97,7 +98,10 @@ beforeEach(async () => {
   resetProviderToolReceiptsForTests();
   resetInputForTests();
   resetGoalStateForTests();
+  resetBridgeForTests();
   initSessionStore(tmpDir);
+  // Use the same canonical history writer as IPC startup, not an invented user row.
+  configureInputDelivery({ recordDelivered: recordDeliveredInput, applyAutomation: async () => {}, changed: () => {} });
 
   setBrowserPairingApprover(async () => true);
   port = (await startBridge())!;
@@ -484,8 +488,11 @@ describe('bridge provider-tool transport', () => {
     expect(final.status).toBe(200);
     const status = await request('GET', `/activity?conversationId=${GEMINI_CID}&goalClient=tab-gemini`, { origin: EXT_ORIGIN });
     expect(status.body.goal).toMatchObject({ pending: { turnId } });
+    expect(await readEvents(session.id, { kinds: ['user_message'] })).toContainEqual(expect.objectContaining({
+      kind: 'user_message', message: expect.objectContaining({ text: 'Read /proj/readme.txt' })
+    }));
     const admitted = await draft();
-    expect(admitted.status).toBe(200);
+    expect(admitted.status, JSON.stringify(admitted.body)).toBe(200);
     expect(admitted.body).toMatchObject({ goal: { backend: 'gemini', turnId }, sessionId: session.id });
     const { listInputs } = await import('../src/main/session/input.js');
     await vi.waitFor(async () => {
