@@ -222,7 +222,10 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     if(!status.ok)return;const data=status.data||{};
     const offer=data.extensionUpdate;
     if(offer?.build && !offer.busy && options.lastReloadOffer!==offer.build &&
-      !data.inputSendingIds?.length && !data.inputOpeningIds?.length && !queues.size) {
+      !data.inputSendingIds?.length && !queues.size) {
+      // inputOpeningIds is the retention set for elections, including merely
+      // queued messages. It is not Send authority: persisted elections survive
+      // reload, whereas actual delivery and live document proofs remain fenced.
       // Missing, loading, or uncertain pages are not evidence of an idle add-on.
       const current=await chrome.tabs.query({url:GEMINI});
       let idle=true;

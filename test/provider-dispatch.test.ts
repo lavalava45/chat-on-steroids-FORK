@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { initDurableStore, readDurable, writeDurableNow } from '../src/main/durable.js';
 import { DEFAULT_CAPABILITIES, type Capabilities } from '../src/shared/types.js';
-import { appendEvent, createSession, initSessionStore, readEvents, resetSessionStoreForTests } from '../src/main/session/store.js';
+import { appendEvent, createSession, initSessionStore, readEvents, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
 import { resetCorrelationRegistryForTests } from '../src/main/session/correlation.js';
 import {
   dispatchProviderTool,
@@ -385,6 +385,34 @@ describe('provider-dispatch over native kernel.ts', () => {
     );
     expect(overflow.ok).toBe(false);
     if (!overflow.ok) expect(overflow.code).toBe('receipt_ledger_full');
+  });
+
+  it('does not start a mutation if the exact active turn ends while reserving the receipt', async () => {
+    await appendEvent(sessionId, {kind:'turn_start',source:'extension',turnId:TURN_ID,time:Date.now()});
+    const patch='*** Begin Patch\n*** Update File: /proj/hello.txt\n@@\n-line one\n+MUST NOT CHANGE\n*** End Patch\n';
+    let writes=0;
+    const result=await dispatchProviderTool(authority({requireActiveTurn:true}),{
+      surface:'core',tool:'apply_patch',args:{patch},callId:'call_terminal_during_reserve'
+    },{contextFactory:makeToolContext,persistFn:async(name,value)=>{
+      if(++writes===1)await appendEvent(sessionId,{kind:'turn_end',source:'extension',turnId:TURN_ID,outcome:'completed',time:Date.now()});
+      await writeDurableNow(name,value);
+    }});
+    expect(await fs.readFile(path.join(projectDir,'hello.txt'),'utf8')).toBe('line one\nline two\n');
+    expect(result.ok).toBe(false);
+  });
+
+  it('does not start a stale mutation if the session rebinds while saving the reservation', async () => {
+    await appendEvent(sessionId,{kind:'turn_start',source:'extension',turnId:TURN_ID,time:Date.now()});
+    const patch='*** Begin Patch\n*** Update File: /proj/hello.txt\n@@\n-line one\n+WRONG CHAT\n*** End Patch\n';
+    let writes=0;
+    const result=await dispatchProviderTool(authority({requireActiveTurn:true}),{
+      surface:'core',tool:'apply_patch',args:{patch},callId:'call_rebind_during_reserve'
+    },{contextFactory:makeToolContext,persistFn:async(name,value)=>{
+      if(++writes===1)expect(await rebindSession(sessionId,GEMINI_CID,'gemini-deadbeef12345678')).toBe(true);
+      await writeDurableNow(name,value);
+    }});
+    expect(await fs.readFile(path.join(projectDir,'hello.txt'),'utf8')).toBe('line one\nline two\n');
+    expect(result).toMatchObject({ok:false,code:'identity_mismatch'});
   });
 
   it('checks session.activeTurnId when requireActiveTurn is true', async () => {

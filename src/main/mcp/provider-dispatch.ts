@@ -705,8 +705,12 @@ export async function dispatchProviderTool(
 
   if (reserved.kind === 'outcome') return reserved.outcome;
 
-  // Check Stop/abort right before running the tool outside the ledger lock.
-  if (!authority.isCurrent() || authority.signal?.aborted) {
+  // The durable reservation involved asynchronous disk writes. The exact
+  // session/turn may have ended or rebound while those writes were pending.
+  // Revalidate the owner again before the first possible tool side effect;
+  // the synchronous Stop/abort fence still closes the final admission edge.
+  const finalAuthorityError = await verifyAuthority(authority);
+  if (finalAuthorityError || !authority.isCurrent() || authority.signal?.aborted) {
     await withLedgerLock(async () => {
       if (!cache) return;
       const entry = cache.entries[key];
@@ -720,7 +724,7 @@ export async function dispatchProviderTool(
         // Keep reserved entry intact if disk write fails.
       }
     });
-    return { ok: false, code: 'turn_stopped', message: 'Turn stopped before tool execution started.' };
+    return finalAuthorityError ?? { ok: false, code: 'turn_stopped', message: 'Turn stopped before tool execution started.' };
   }
 
   let result: ToolResult | null;

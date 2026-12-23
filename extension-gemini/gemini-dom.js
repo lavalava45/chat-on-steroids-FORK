@@ -360,6 +360,7 @@
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const tool = typeof raw.tool === 'string' ? raw.tool : typeof raw.name === 'string' ? raw.name : '';
     if (!tool.trim()) return null;
+    if (raw.surface !== undefined && !['core','desktop','plugins'].includes(raw.surface)) return null;
     const surface = raw.surface === 'desktop' || raw.surface === 'plugins' ? raw.surface : 'core';
     const args = raw.args !== undefined ? raw.args : raw.arguments !== undefined ? raw.arguments : {};
     const callId =
@@ -380,6 +381,13 @@
     const finishPrefix = expectedTag ? `COS-FINISH ${expectedTag}` : 'COS-FINISH';
     const callHead = new RegExp(tagEscaped ? '^COS-TOOL-CALL\\s+' + tagEscaped + '\\s+' : '^COS-TOOL-CALL\\s+');
     const rawCodes = codeTexts.map(value => String(value ?? '').trim()).filter(value => callHead.test(value));
+    // A tool or finish marker with a different task tag belongs to neither
+    // the current call batch nor a successful ordinary answer. Never execute
+    // it or silently finish the current objective.
+    if (expectedTag) {
+      const markers = [text, ...codeTexts].flatMap(value => [...String(value ?? '').matchAll(/(?:^|\n)[\t ]*COS-(?:TOOL-CALL|FINISH)\s+(\S+)/g)]);
+      if (markers.some(match => match[1] !== expectedTag)) return { kind: 'invalid', reason: 'wrong_task_tag' };
+    }
 
     const hasCall = rawCodes.length > 0 || text.includes(callPrefix) || (tagEscaped ? new RegExp(`COS-TOOL-CALL\\s+${tagEscaped}\\b`).test(text) : false);
     const hasFinish = text.startsWith(finishPrefix) || (tagEscaped ? new RegExp(`(^|\\n)COS-FINISH\\s+${tagEscaped}\\b`).test(text) : false);
@@ -438,6 +446,7 @@
       calls.push(normItem);
     }
     if (!calls.length) return { kind: 'invalid', reason: 'empty_calls' };
+    if (new Set(calls.map(call => call.callId)).size !== calls.length) return { kind: 'invalid', reason: 'duplicate_call_id' };
     return { kind: 'tool', calls };
   }
 

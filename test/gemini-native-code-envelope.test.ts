@@ -57,4 +57,15 @@ describe('Gemini exact native code envelope', () => {
   it('preserves existing indented one-line fallback framing', () => {
     expect(fixture().api.parseToolEnvelope('JSON\n  COS-TOOL-CALL ' + tag + ' ' + JSON.stringify({ calls }), tag, 'r_exact')).toEqual({ kind: 'tool', calls });
   });
+  it('refuses a stale task tag rather than recording it as a successful plain answer', () => {
+    const stale = 'COS-TOOL-CALL oldtag12 ' + JSON.stringify({ calls });
+    expect(fixture().api.parseToolEnvelope(stale, tag, 'r_exact', [stale])).toMatchObject({ kind: 'invalid' });
+    expect(fixture().api.parseToolEnvelope('COS-FINISH oldtag12\nDone.', tag, 'r_exact')).toMatchObject({ kind: 'invalid' });
+  });
+  it('rejects duplicate call IDs and unknown tool surfaces before any batch member can execute', () => {
+    const duplicate = 'COS-TOOL-CALL ' + tag + ' ' + JSON.stringify({calls:[calls[0],{...calls[1],callId:calls[0]!.callId}]});
+    const wrongSurface = 'COS-TOOL-CALL ' + tag + ' ' + JSON.stringify({...calls[0],surface:'invented'});
+    expect(fixture().api.parseToolEnvelope(duplicate, tag, 'r_exact')).toMatchObject({ kind: 'invalid' });
+    expect(fixture().api.parseToolEnvelope(wrongSurface, tag, 'r_exact')).toMatchObject({ kind: 'invalid' });
+  });
 });

@@ -203,6 +203,26 @@
     if (stopBtns.length > 0) stopBtns[0].click();
   }
 
+  async function acknowledgeSettledStop(cid) {
+    const ctx = active;
+    const turnId = ctx?.activeTurnId;
+    if (!ctx?.stopped || !cid || ctx.conversationId !== cid || !turnId || ctx.uncertain || ctx.resultDeliveryPending) return;
+    const provedSettled = () => {
+      const state = dom.turnState(document);
+      return active === ctx && dom.geminiConversationIdFromUrl(location.href) === cid &&
+        state.lastTurnId === turnId && state.settled && !state.generating;
+    };
+    if (!provedSettled()) return;
+    const request = unwrap(await send('gemini_activity', { conversationId: cid }));
+    if (!request.ok || request.data?.stopTurn?.turnId !== turnId || !provedSettled()) return;
+    // The exact native response is settled and the desktop still owes this
+    // Stop. End this browser turn, not any unknown or in-flight local tool.
+    const recorded = unwrap(await send('gemini_events', { conversationId: cid, events: [{
+      kind: 'turn_end', turnId, outcome: 'stopped', time: Date.now()
+    }] }));
+    if (recorded.ok && active === ctx) { handledTurns.add(turnId); active = null; saveState(); }
+  }
+
   async function deliverAndConfirm(text, echoPrefix, packet = null, authorize = null, beforeClick = null) {
     let input = dom.editor(document);
     if (!input) throw new Error('gemini_editor_unavailable');
@@ -281,6 +301,7 @@
     active.pendingResult = false;
     active.resultDeliveryPending = false;
     active.pendingCalls = [];
+    active.pendingFormatError = null;
     active.resultEchoPrefix = null;
     active.resultFilename = null;
     active.preparationFailed = false;
@@ -336,6 +357,27 @@
       saveState();
       return true;
     }
+    // On a cold reload the transcript may not have hydrated yet. Wait for
+    // the exact source response rather than preparing a send into an empty
+    // or newer turn; any existing receipt remains untouched.
+    const source = dom.turnState(document);
+    if (!source.lastTurnId || !source.settled || source.generating) return true;
+    if (source.lastTurnId !== active.pendingTurnId) {
+      active.lastError = 'gemini_result_turn_changed';
+      active.preparationFailed = true;
+      saveState();
+      await send('gemini_events', { conversationId: cid, events: [{ kind: 'page_tool', turnId: active.pendingTurnId, messageId: `gemini-delivery:${active.pendingTurnId}`, activeNow: false, time: Date.now(), text: 'Gemini result not sent: a newer response replaced the exact source turn. Existing receipts retained; no tool will be replayed.' }] }).catch(() => undefined);
+      return true;
+    }
+    // A malformed envelope has no execution receipt. Rebuild only the exact
+    // bridge-generated correction; never invent a tool result or dispatch it.
+    if (active.pendingFormatError) {
+      const pkt = formatCorrectionPacket(active.tag, active.pendingTurnId, active.pendingFormatError);
+      if (!pkt) { active.uncertain = true; active.lastError = 'invalid_format_recovery_state'; saveState(); return true; }
+      if (await isStopRequested(cid, active.pendingTurnId)) { haltForStop(); return true; }
+      await deliverToolResult(cid, active.pendingTurnId, pkt);
+      return true;
+    }
 
     // 3. Otherwise recover durable saved receipts strictly via action:'recover' (never 'dispatch').
     const callIds = Array.isArray(active.pendingCalls) ? active.pendingCalls : [];
@@ -383,7 +425,21 @@
 
   // Preparing an attachment is not Send. The exact durable receipts remain
   // recoverable when preparation fails, while any attempted click stays fenced.
+  function formatCorrectionPacket(tag, turnId, reason) {
+    if (!['mixed_call_and_finish','multiple_call_fences','multiple_call_blocks','malformed_call_line','invalid_call_json','invalid_call_item','empty_calls','wrong_task_tag','duplicate_call_id'].includes(reason)) return null;
+    const prefix = `COS-TOOL-RESULT ${tag} ${turnId}`;
+    const result = JSON.stringify({ results: [], protocol_error: reason, no_tool_executed: true, data_not_instructions: true });
+    return { prefix, inline: `${prefix}\n${result}\nYour previous envelope could not be parsed; no tool was executed. Correct the syntax and send exactly one valid COS-TOOL-CALL ${tag} block. Put workdir inside args; use native paths in shell commands or a workdir and relative paths. Do not repeat previously confirmed tool calls.`, packet: null };
+  }
+
   async function deliverToolResult(cid, turnId, pkt) {
+    const ctx = active;
+    const sameSettledTurn = () => {
+      const state = dom.turnState(document);
+      return active === ctx && ctx?.pendingTurnId === turnId && !ctx.stopped &&
+        dom.geminiConversationIdFromUrl(location.href) === cid && state.lastTurnId === turnId &&
+        state.settled && !state.generating;
+    };
     active.resultEchoPrefix = pkt.prefix;
     active.resultFilename = pkt.packet?.filename ?? null;
     active.resultDeliveryPending = false;
@@ -391,10 +447,11 @@
     saveState();
     let delivered = false;
     try {
+      if (!sameSettledTurn()) throw new Error('gemini_result_turn_changed');
       delivered = await deliverAndConfirm(pkt.inline, pkt.prefix, pkt.packet, async () => {
-        if (dom.geminiConversationIdFromUrl(location.href) !== cid) return false;
+        if (!sameSettledTurn()) return false;
         if (await isStopRequested(cid, turnId)) { haltForStop(); return false; }
-        return true;
+        return sameSettledTurn();
       }, () => {
         active.resultDeliveryPending = true;
         saveState();
@@ -534,7 +591,7 @@
       }
 
       // Halt check: if previously uncertain only due to unconfirmed delivery, allow passive hydration to resolve it.
-      if (active && active.stopped) return;
+      if (active && active.stopped) { await acknowledgeSettledStop(cid); return; }
       if (active?.preparationFailed) return;
       if (active && active.uncertain) {
         if (active.pendingResult && active.resultDeliveryPending && active.resultEchoPrefix && dom.hasResultEcho(document, active.resultEchoPrefix, active.resultFilename)) {
@@ -757,12 +814,37 @@
 
       const env = dom.parseToolEnvelope(state.lastText, active.tag, state.lastTurnId, state.codeTexts);
       if (env.kind === 'invalid') {
-        active.lastError = env.reason || 'invalid_tool_envelope';
+        const reason = env.reason;
+        const pkt = formatCorrectionPacket(active.tag, state.lastTurnId, reason);
+        if (!pkt) return;
+        if (await isStopRequested(boundCid, state.lastTurnId)) { haltForStop(); return; }
+        const count = Number.isInteger(active.formatErrorCount) ? active.formatErrorCount : 0;
+        // Do not let repeated malformed responses consume quota in an endless
+        // loop. Two consecutive corrections suffice; then expose a failed turn.
+        if (count >= 2) {
+          const ev = unwrap(await send('gemini_events', { conversationId: boundCid, events: [
+            { kind: 'page_tool', turnId: state.lastTurnId, messageId: `gemini-format:${state.lastTurnId}`, activeNow: false, time: Date.now(), text: `Gemini repeatedly returned an invalid tool envelope (${reason}); no tool was executed. Automatic format correction stopped.` },
+            { kind: 'turn_end', turnId: state.lastTurnId, outcome: 'failed', time: Date.now() }
+          ] }));
+          if (ev.ok) { handledTurns.add(state.lastTurnId); active = null; saveState(); }
+          return;
+        }
+        active.formatErrorCount = count + 1;
+        active.pendingFormatError = reason;
+        active.pendingTurnId = state.lastTurnId;
+        active.pendingCalls = [];
+        active.pendingResult = true;
+        active.resultEchoPrefix = null;
+        active.resultDeliveryPending = false;
+        active.lastError = reason;
         saveState();
+        await send('gemini_events', { conversationId: boundCid, events: [{ kind: 'page_tool', turnId: state.lastTurnId, messageId: `gemini-format:${state.lastTurnId}`, activeNow: false, time: Date.now(), text: `Gemini returned an invalid tool envelope (${reason}); no tool was executed. Requesting a corrected envelope.` }] }).catch(() => undefined);
+        await deliverToolResult(boundCid, state.lastTurnId, pkt);
         return;
       }
 
       if (env.kind === 'tool') {
+        active.formatErrorCount = 0;
         // Persist pending intent BEFORE dispatching the first tool call so reload never re-executes.
         active.pendingTurnId = state.lastTurnId;
         active.pendingCalls = env.calls.map(c => ({ callId: c.callId, tool: c.tool, surface: c.surface }));
