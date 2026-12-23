@@ -147,6 +147,7 @@ async function startOnce(): Promise<void> {
   if (shutdownRequested || server) return;
   if (!directory) throw new Error('The control API path was not initialised.');
   const token = randomBytes(32).toString('base64url');
+  const listenerStartedAt = new Date().toISOString();
   const sockets = new Map<Socket, Set<http.ServerResponse>>();
   const retiring = new WeakSet<Socket>();
   let stopping = false;
@@ -163,7 +164,7 @@ async function startOnce(): Promise<void> {
     };
     res.once('finish', release);
     res.once('close', release);
-    handle(req, res, token, instance, stopping).catch((error: Error) => {
+    handle(req, res, token, instance, stopping, listenerStartedAt).catch((error: Error) => {
       logWarn(`control API request failed: ${redact(error.message)}`);
       if (!res.headersSent) reply(res, 500, { error: 'internal_error' });
       else res.destroy();
@@ -219,7 +220,7 @@ async function startOnce(): Promise<void> {
     port,
     pid: process.pid,
     appVersion: APP_VERSION,
-    startedAt: new Date().toISOString()
+    startedAt: listenerStartedAt
   };
   try {
     // Token before endpoint: a caller that finds the endpoint can always read a matching token.
@@ -445,7 +446,7 @@ async function handleAction(req: http.IncomingMessage, res: http.ServerResponse,
   }
 }
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse, token: string, instance: http.Server, stopping: boolean): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, token: string, instance: http.Server, stopping: boolean, listenerStartedAt: string): Promise<void> {
   // Never answer a browser, not even with an error body it could learn from.
   if (req.headers.origin !== undefined) return reply(res, 403, { error: 'origin_forbidden' });
   const port = (instance.address() as AddressInfo | null)?.port;
@@ -508,6 +509,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
       pid: process.pid,
       appVersion: APP_VERSION,
       startedAt: new Date(Date.now() - uptime * 1000).toISOString(),
+      listenerStartedAt,
       uptimeSeconds: Math.round(uptime)
     };
     return reply(res, 200, body);

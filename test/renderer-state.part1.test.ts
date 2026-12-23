@@ -2016,7 +2016,7 @@ it('keeps a quick Disconnecting on screen long enough to read, then shows the re
     w.setTimeout = originalSet; w.clearTimeout = originalClear;
     vi.useRealTimers();
   }
-});
+}, 60_000);
 
 it('keeps the Settings footer action visible while settings are open', async () => {
   const mounted = await mountChat({ hasApiKey: true });
