@@ -689,9 +689,49 @@ export function skillPackageRevision(files: Array<{ relative: string; sha: strin
 
 /** Compare the entire installed package with its recorded baseline, including resources.
  * A linked local package's origin revision was captured from its actual local files. */
-async function installedPackageRevision(directory: string, hash: 'sha1' | 'sha256' = 'sha1'): Promise<string> {
+async function installedPackageRevision(directory: string, hash: 'sha1' | 'sha256' = 'sha1', omitPythonCache = false): Promise<string> {
   const files: Array<{ relative: string; sha: string; size: number }> = [];
   let folders = 0, entries = 0, bytes = 0;
+  let cacheFolders = 0, cacheFiles = 0;
+  // Only an update fallback may exclude locally generated CPython bytecode.
+  // Keep separate, bounded counts for caches, but the original total byte bound.
+  // Every cache file must have an ordinary adjacent source and a bytecode header;
+  // no links, arbitrary assets, or user-supplied ignore patterns are trusted.
+  const checkPythonCache = async (folder: string, parent: string, depth: number): Promise<void> => {
+    if (++cacheFolders > MAX_GITHUB_SKILL_DIRECTORIES || depth > 10) throw new Error('The local skill has too many nested folders');
+    const beforeStat = await fs.lstat(folder);
+    if (!beforeStat.isDirectory() || beforeStat.isSymbolicLink()) throw new Error('The local skill contains a linked resource');
+    const before = identityOf(beforeStat);
+    const listing = await fs.opendir(folder);
+    let children = 0;
+    try { for await (const entry of listing) {
+      if (++cacheFiles > MAX_GITHUB_SKILL_FILES) throw new Error('The local skill exceeds GitHub update limits');
+      children++;
+      const match = /^(.+)\.cpython-\d+(?:\.opt-\d+)?\.pyc$/.exec(entry.name);
+      if (!match) throw new Error('The skill has local edits: non-bytecode file in a Python cache directory');
+      const filename = path.join(folder, entry.name);
+      const stat = await fs.lstat(filename);
+      const source = path.join(parent, `${match[1]}.py`);
+      const sourceStat = await fs.lstat(source).catch(() => null);
+      if (!stat.isFile() || stat.isSymbolicLink() || !sourceStat?.isFile() || sourceStat.isSymbolicLink() || stat.size < 16)
+        throw new Error('The skill has local edits: unverified Python cache resource');
+      if ((bytes += stat.size) > 32 * 1024 * 1024) throw new Error('The local skill exceeds GitHub update limits');
+      const handle = await fs.open(filename, 'r');
+      try {
+        if (!sameIdentity(identityOf(stat), identityOf(await handle.stat()))) throw new Error('The local skill changed during update');
+        const header = Buffer.alloc(4);
+        const read = await handle.read(header, 0, 4, 0);
+        if (read.bytesRead !== 4 || header[2] !== 0x0d || header[3] !== 0x0a)
+          throw new Error('The skill has local edits: invalid Python bytecode header');
+        if (!sameIdentity(identityOf(stat), identityOf(await handle.stat()))) throw new Error('The local skill changed during update');
+      } finally { await handle.close(); }
+      if (!sameIdentity(identityOf(stat), identityOf(await fs.lstat(filename))) ||
+          !sameIdentity(identityOf(sourceStat), identityOf(await fs.lstat(source))))
+        throw new Error('The local skill changed during update');
+    } } finally { await listing.close().catch(() => undefined); }
+    if (!children) throw new Error('The skill has local edits: an empty resource directory; preserve it before updating from GitHub');
+    if (!sameIdentity(before, identityOf(await fs.lstat(folder)))) throw new Error('The local skill changed during update');
+  };
   const collect = async (folder: string, relative: string, depth: number): Promise<void> => {
     if (++folders > MAX_GITHUB_SKILL_DIRECTORIES || depth > 10) throw new Error('The local skill has too many nested folders');
     const before = identityOf(await fs.lstat(folder));
@@ -706,6 +746,13 @@ async function installedPackageRevision(directory: string, hash: 'sha1' | 'sha25
       const filename = path.join(folder, entry.name);
       const stat = await fs.lstat(filename);
       if (stat.isSymbolicLink()) throw new Error('The local skill contains a linked resource');
+      if (omitPythonCache && entry.name === '__pycache__' && stat.isDirectory()) {
+        // The cache directory itself is not a tracked package entry in this
+        // fallback. Its contents remain in the complete previous-folder backup.
+        entries--;
+        await checkPythonCache(filename, folder, depth + 1);
+        continue;
+      }
       if (stat.isDirectory()) { await collect(filename, nextRelative, depth + 1); continue; }
       if (!stat.isFile()) throw new Error('The local skill contains an unsupported resource');
       if (files.length >= MAX_GITHUB_SKILL_FILES || (bytes += stat.size) > 32 * 1024 * 1024)
@@ -739,6 +786,19 @@ async function installedPackageRevision(directory: string, hash: 'sha1' | 'sha25
   };
   await collect(directory, '', 0);
   return skillPackageRevision(files);
+}
+
+async function installedPackageMatchesBaseline(directory: string, hash: 'sha1' | 'sha256', expected: string): Promise<boolean> {
+  try {
+    if (await installedPackageRevision(directory, hash) === expected) return true;
+  } catch (error) {
+    // A symlink, race, unexpected file type or I/O failure is never a reason
+    // to relax comparison. Only the existing scan bounds permit the fallback.
+    if (!(error instanceof Error) || !['The local skill exceeds GitHub update limits', 'The local skill has too many nested folders'].includes(error.message)) throw error;
+  }
+  // Accept only a match with the pre-existing exact GitHub baseline. If a
+  // cache file was part of that baseline, excluding it cannot create a match.
+  return await installedPackageRevision(directory, hash, true) === expected;
 }
 
 /** Link an existing local package without replacing its files or claiming missing resources are current. */
@@ -870,7 +930,7 @@ export function updateSkillPackage(
       throw new Error('The skill changed while checking for updates; reload the library');
     if (nextOrigin.revision === oldOrigin.revision) return { updated: false };
     const packageHash = oldOrigin.commit.length === 64 ? 'sha256' : 'sha1';
-    if (await installedPackageRevision(path.join(candidateRoot, id), packageHash) !== oldOrigin.revision)
+    if (!(await installedPackageMatchesBaseline(path.join(candidateRoot, id), packageHash, oldOrigin.revision)))
       throw new Error('The skill has local edits to its files or resources; preserve them before updating from GitHub');
     const oldDirectory = identityOf(await fs.lstat(path.join(candidateRoot, id)));
 
@@ -888,7 +948,7 @@ export function updateSkillPackage(
       if (!current || current.revision !== old.revision || !currentOrigin || currentOrigin.revision !== oldOrigin.revision ||
           !sameIdentity(oldDirectory, identityOf(await fs.lstat(destination))))
         throw new Error('The skill changed before update; reload the library');
-      if (await installedPackageRevision(destination, packageHash) !== oldOrigin.revision)
+      if (!(await installedPackageMatchesBaseline(destination, packageHash, oldOrigin.revision)))
         throw new Error('The skill has local edits to its files or resources; preserve them before updating from GitHub');
       await assertManagedRoot(candidateRoot);
       await fs.rename(destination, backup); oldMoved = true;

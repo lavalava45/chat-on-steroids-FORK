@@ -535,6 +535,48 @@ it('keeps local edits and rejects untrusted origins or unsupported repository li
   await expect(importGitHubSkill('https://github.com.evil.test/acme/skills/tree/main/pet')).rejects.toThrow();
 });
 
+it.each(['cache-only', 'edited-source', 'foreign-cache-file', 'orphan-bytecode', 'invalid-header'] as const)('checks the GitHub baseline when Python generated caches exceed the file count (%s)', async scenario => {
+  const id = `python-${scenario}`;
+  const source = path.join(userData, 'sources', id);
+  const nextFolder = path.join(userData, 'sources', `${id}-next`);
+  await fs.mkdir(source, { recursive: true });
+  await fs.mkdir(nextFolder, { recursive: true });
+  const first = Buffer.from('---\nname: Python skill\ndescription: Initial.\n---\nRun Python.\n');
+  const next = Buffer.from('---\nname: Python skill\ndescription: Updated.\n---\nRun Python.\n');
+  const resources = Array.from({ length: 130 }, (_, i) => ({ relative: `module_${i}.py`, content: Buffer.from(`value = ${i}\n`) }));
+  const revision = (doc: Buffer) => skillPackageRevision([{ relative: 'SKILL.md', sha: blobSha(doc), size: doc.length },
+    ...resources.map(file => ({ relative: file.relative, sha: blobSha(file.content), size: file.content.length }))]);
+  for (const folder of [source, nextFolder]) {
+    await fs.writeFile(path.join(folder, 'SKILL.md'), folder === source ? first : next);
+    for (const resource of resources) await fs.writeFile(path.join(folder, resource.relative), resource.content);
+  }
+  await importSkillPackage(source);
+  const origin = { kind: 'github' as const, url: `https://github.com/acme/skills/tree/main/${id}`,
+    ref: 'main', directory: id, commit: 'a'.repeat(40), revision: revision(first), skillSha256: createHash('sha256').update(first).digest('hex') };
+  await linkSkillPackage(id, origin);
+  const installed = path.join(userData, 'skills', id), cache = path.join(installed, '__pycache__');
+  await fs.mkdir(cache);
+  // 131 tracked files + 130 Python-generated cache files exceeds 256.
+  const pyc = Buffer.from([0xa7, 0x0d, 0x0d, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  for (const resource of resources) await fs.writeFile(path.join(cache, resource.relative.replace(/\.py$/, '.cpython-314.pyc')), pyc);
+  if (scenario === 'edited-source') await fs.writeFile(path.join(installed, 'module_0.py'), 'my edit');
+  if (scenario === 'foreign-cache-file') await fs.writeFile(path.join(cache, 'personal.txt'), 'keep this');
+  if (scenario === 'orphan-bytecode') await fs.writeFile(path.join(cache, 'no-source.cpython-314.pyc'), pyc);
+  if (scenario === 'invalid-header') await fs.writeFile(path.join(cache, 'module_0.cpython-314.pyc'), Buffer.alloc(16));
+  const nextOrigin = { ...origin, commit: 'b'.repeat(40), revision: revision(next), skillSha256: createHash('sha256').update(next).digest('hex') };
+  const backup = path.join(userData, `${id}-previous`);
+  const trash = vi.fn(directory => fs.rename(directory, backup));
+  if (scenario === 'cache-only') {
+    await expect(updateSkillPackage(id, origin, nextFolder, nextOrigin, trash)).resolves.toMatchObject({ updated: true });
+    expect(await fs.readFile(path.join(installed, 'SKILL.md'))).toEqual(next);
+    expect(await fs.readFile(path.join(backup, '__pycache__', 'module_0.cpython-314.pyc'))).toEqual(pyc);
+  } else {
+    await expect(updateSkillPackage(id, origin, nextFolder, nextOrigin, trash)).rejects.toThrow('local edits');
+    expect(trash).not.toHaveBeenCalled();
+    expect(await fs.readFile(path.join(installed, 'SKILL.md'))).toEqual(first);
+  }
+});
+
 it('refuses to overwrite a locally edited resource, added file, or deleted resource during GitHub update', async () => {
   for (const change of ['edit', 'add', 'delete'] as const) {
     const github = githubFixture(); vi.stubGlobal('fetch', github.request);
