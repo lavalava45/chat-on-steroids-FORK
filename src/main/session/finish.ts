@@ -14,6 +14,7 @@ import { endPlanCloseoutCount, type PlanCloseout } from '../goal-plan-closeout.j
 import { logInfo, logWarn } from '../logger.js';
 import { checkAutomaticSend } from '../send-check.js';
 import { retryTaskRequest } from '../task-request.js';
+import { isGeminiConversationId } from '../../shared/provider.js';
 
 let notify: ((title: string, body: string, sessionId: string, turnId: string) => boolean | void) | null = null;
 export function setFinishNotifier(listener: typeof notify): void { notify = listener; }
@@ -307,9 +308,10 @@ export async function releaseSessionFinish(sessionId: string, expectedTurnId: st
   const latest = await getSession(sessionId);
   if (latest?.activeTurnId !== expectedTurnId || latest.conversationId !== session.conversationId) throw new Error('The active turn changed; refresh before ending it');
   if (goalCompletionRevision && !goalCompletionCurrent(session.conversationId, goalCompletionRevision)) throw new Error('Goal controls changed before release');
+  const provider = isGeminiConversationId(session.conversationId) ? 'Gemini' : 'ChatGPT';
   const message = reason === 'stop'
-    ? 'Stop requested. The finish hold was released; ChatGPT has not yet confirmed that generation stopped.'
-    : 'Finish hold released. ChatGPT may finish its answer; generation has not been stopped.';
+    ? `Stop requested. The finish hold was released; ${provider} has not yet confirmed that generation stopped.`
+    : `Finish hold released. ${provider} may finish its answer; generation has not been stopped.`;
   const receipt = await recordProgress(sessionId, `finish-release:${expectedTurnId}`, message,
     undefined, expectedTurnId, { state: 'released', conversationId: session.conversationId, ...(goalCompletionRevision && recordGoalCompletion ? { goalCompletionRevision } : {}) },
     undefined, goalCompletionRevision ? () => goalCompletionCurrent(session.conversationId!, goalCompletionRevision) : undefined);

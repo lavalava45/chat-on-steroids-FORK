@@ -744,6 +744,8 @@ export interface SessionSummary {
   projectNotePending?: true;
   id: string;
   title: string;
+  /** Explicit provider frontend for this session; absent defaults to 'chatgpt'. */
+  provider?: import('./provider.js').ChatProvider;
   /**
    * The ChatGPT conversation this session is attached to *right now*.
    *

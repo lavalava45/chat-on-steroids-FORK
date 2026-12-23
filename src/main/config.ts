@@ -585,8 +585,8 @@ const configSchema = z.object({
       impulseMinutes: z.number().int().min(0).max(60).optional().default(0).catch(0),
       includeToolCalls: z.boolean().optional().default(false),
       enabled: z.boolean().optional().default(DEFAULT_GOAL.enabled),
-      backend: z.enum(['api', 'chatgpt', 'templates']).optional().default('chatgpt'),
-      loopBackend: z.enum(['api', 'chatgpt']).optional().default('chatgpt'),
+      backend: z.enum(['api', 'chatgpt', 'gemini', 'templates']).optional().default('chatgpt'),
+      loopBackend: z.enum(['api', 'chatgpt', 'gemini']).optional().default('chatgpt'),
       helperModel: z.string().trim().min(1).max(80).optional().default(DEFAULT_HELPER_CHAT_MODEL).catch(DEFAULT_HELPER_CHAT_MODEL),
       helperReasoning: z.enum(REASONING_EFFORTS).optional().default('high').catch('high'),
       // Off when damaged: a reviewer costs a second model pass per step, so nothing turns it on by guess.

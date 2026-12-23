@@ -1251,6 +1251,27 @@ describe("a new chat's first message held for its project's ChatGPT Project", ()
     await append([]);
     await waitFor(() => expect(w.document.querySelector('#inputQueue .pending-message')?.textContent ?? '').toContain(expected), { timeout: 5000 });
   });
+  it('does not hold a Gemini first message for a failed ChatGPT Project', async () => {
+    const { w, live, append } = await boot([], false, [], [failed], { summary: { conversationId: null, projectId: project.id, provider: 'gemini' } });
+    w.document.querySelector<HTMLElement>('.project-group .project-heading')?.click(); await settle();
+    w.document.querySelector<HTMLElement>('.sess[data-id]')!.click(); await settle();
+    const chat = await import('../src/renderer/chat.js');
+    const state = (await (w as any).api.getState()).data;
+    chat.chatApply({ ...state, bridge: { ...state.bridge, present: true } });
+    live.inputs.push({ id: 'first-message', sessionId: summary(live.events).id, state: 'queued', owner: 'page', text: 'Hi',
+      provider: 'gemini', mode: 'auto', model: null, reasoningEffort: null, dueAt: T0, createdAt: T0, conversationId: null, projectId: project.id });
+    await append([]);
+    await waitFor(() => expect(w.document.querySelector('#inputQueue .pending-message')?.textContent ?? '').toContain('Hi'), { timeout: 5000 });
+    expect(w.document.querySelector('#inputQueue .pending-message')?.textContent).not.toContain('ChatGPT Project');
+    expect(w.document.getElementById('modelMenu')?.dataset.provider).toBe('gemini');
+    expect(w.document.getElementById('geminiComposerModels')?.hidden).toBe(false);
+    expect(w.document.getElementById('geminiObservedModel')?.textContent).toContain('not yet observed');
+    w.document.getElementById('newChat')!.click(); await settle();
+    const provider = w.document.getElementById('composerProvider') as HTMLSelectElement;
+    provider.value = 'chatgpt'; provider.dispatchEvent(new w.Event('change', { bubbles: true }));
+    expect(w.document.getElementById('modelMenu')?.dataset.provider).toBe('chatgpt');
+    expect(w.document.getElementById('geminiComposerModels')?.hidden).toBe(true);
+  });
 });
 
 it("shows the chat's schedule as one quiet line, with Pause and Edit, and a missed run (#1826)", async () => {

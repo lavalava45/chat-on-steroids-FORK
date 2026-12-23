@@ -581,7 +581,8 @@ export function initChatModels(onPaint?: () => void): void {
   });
   modelMenu?.addEventListener('toggle', () => {
     if (!modelMenu.open) closeModelChoices();
-    else if (!catalog.models.length) $('refreshComposerModels').click();
+    // The same menu also chooses Gemini. Opening it is not permission to open
+    // a ChatGPT catalog tab; explicit Refresh or a ChatGPT send can request it.
   });
   for (const [modelId, effortId, allowEmpty] of pairs) {
     document.getElementById(modelId)?.addEventListener('change', () => {

@@ -57,6 +57,17 @@ describe('active ChatGPT rendering leases', () => {
     expect(chrome.debugger.attach).not.toHaveBeenCalled();
   });
 
+  it('keeps only a policy-authorized Gemini page rendering, then releases it', async () => {
+    const { control, chrome, attached, tabs } = setup();
+    const gemini = { id: 3, url: 'https://gemini.google.com/app/aabbccddeeff0011' };
+    tabs.set(3, gemini);
+    await control.set('policy', [gemini, { id: 4, url: 'https://gemini.google.com.evil.example/app' }]);
+    expect([...attached]).toEqual([3]);
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 3 }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    await control.set('policy', []);
+    expect([...attached]).toEqual([]);
+  });
+
   it('does not steal a foreign debugger or retry attachment on every maintenance pass', async () => {
     const { control, chrome, attached } = setup();
     attached.add(1);

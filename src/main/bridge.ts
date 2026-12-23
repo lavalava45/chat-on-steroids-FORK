@@ -1,3 +1,6 @@
+import { CHAT_PROVIDERS, isGeminiConversationId, isProviderConversationId, providerChatUrl, providerNewChatUrl } from '../shared/provider.js';
+import { dispatchProviderTool, recoverProviderToolResult } from './mcp/provider-dispatch.js';
+import { stageGeminiResultFile } from './mcp/gemini-result-file.js';
 import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
 import { nextWorkerArchive, onWorkerChatReady, readyForWake, settleWorkerArchive } from './worker-archive.js';
 import { considerTurnRotation, noteRotationDeclined, noteStopFallback, stopFallbackDue, type RotationDeps } from './turn-rotation.js';
@@ -1980,6 +1983,8 @@ const EXTENSION_UPDATE_HOLDS: Record<string, string> = {
   sending: 'a message is being sent',
   commands: 'a browser command is still pending',
   'chat-busy': 'a ChatGPT tab is still answering',
+  'gemini-chat-busy': 'a Gemini tab is still answering',
+  'gemini-delivery-pending': 'a Gemini tab has pending or unconfirmed delivery',
   'already-tried': 'it already tried this update once; reload it in chrome://extensions',
   'folder-not-ready': 'its folder does not hold the new build yet',
   'browser-updates-itself': 'Firefox updates the signed add-on itself (about:addons → Check for Updates)'
@@ -2604,6 +2609,11 @@ function conversationId(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   // ChatGPT conversation ids are uuid-shaped; anything else is not one.
   return /^[0-9a-f-]{8,64}$/i.test(value) ? value : null;
+}
+
+/** Provider-aware conversation id validator for shared bridge routes (ChatGPT UUID or Gemini id). */
+function providerConversationId(value: unknown): string | null {
+  return isProviderConversationId(value) ? value : null;
 }
 
 const MAX_ACTIVITY_CALL_ID_CHARS = 200;
@@ -3709,7 +3719,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // Unknown, not incompatible, for a caller that states no protocol (curl in a bug report).
         compatible: extensionProtocol(req) === null ? null : protocolCompatible(req),
         paired: stored !== null && stored !== BROWSER_DISCONNECTED,
-        disconnected: stored === BROWSER_DISCONNECTED
+        disconnected: stored === BROWSER_DISCONNECTED,
+        providers: CHAT_PROVIDERS
       },
       origin
     );
@@ -4002,7 +4013,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (prepared?.ready) extensionReloads.set(browserOf(req) ?? '', Date.now() + EXTENSION_RELOAD_PAUSE_MS);
     // An update that waited only for answering pages for long goes ahead at a quiet moment (2026-10-31);
     // said only when it really goes ahead.
-    if (prepared?.ready && pastBusy > 0) logInfo(`bridge: the extension updates although a ChatGPT tab is still answering: it waited ${Math.round(pastBusy / 60_000)} minutes for every page to be idle, and no tool call runs and nothing is being sent now`);
+    if (prepared?.ready && pastBusy > 0) logInfo(`bridge: the extension updates although a browser tab is still answering: it waited ${Math.round(pastBusy / 60_000)} minutes for every page to be idle, and no tool call runs and nothing is being sent now`);
     if (prepared?.ready) logInfo(`bridge: extension folder updated to build ${prepared.build}; the extension reloads itself now`);
     else if (prepared) logWarn(`bridge: could not update the extension folder to build ${prepared.build}`);
     return json(res, 200, prepared ?? { ready: false }, origin);
@@ -4012,10 +4023,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const live = liveConversations();
     let openConversations: string[] = [];
     let stalledConversations: string[] = [];
+    let geminiOpenConversations: string[] = [];
     let revealRequested = false;
     let imageExportRequested = false;
     if (req.method === 'POST') {
-      const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown };
+      const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; geminiOpenConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown };
       if (!Array.isArray(body?.openConversations) || body.openConversations.length > 10_000 || body.openConversations.some(id => !conversationId(id))) {
         return json(res, 400, { error: 'invalid_open_conversations' }, origin);
       }
@@ -4025,6 +4037,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 400, { error: 'invalid_stalled_conversations' }, origin);
       }
       stalledConversations = (body.stalledConversations ?? []) as string[];
+      if (body.geminiOpenConversations !== undefined && (!Array.isArray(body.geminiOpenConversations) || body.geminiOpenConversations.length > 10_000 || body.geminiOpenConversations.some(id => !isGeminiConversationId(id)))) {
+        return json(res, 400, { error: 'invalid_gemini_open_conversations' }, origin);
+      }
+      geminiOpenConversations = (body.geminiOpenConversations ?? []) as string[];
       noteExtensionUpdateHold(body.updateHold, browserOf(req));
       revealRequested = body.canReveal === true;
       imageExportRequested = body.canExportImages === true;
@@ -4071,7 +4087,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const browser = browserOf(req);
     if (browser) browserSeenAt.set(browser, Date.now());
     if (browser && req.method === 'POST') {
-      if (lifecycle === bridgeLifecycleEpoch && !bridgeShutdownRequested) { browserChats.set(browser, openSet); browserInventoryAt.set(browser, Date.now()); announceOpenChats(); }
+      if (lifecycle === bridgeLifecycleEpoch && !bridgeShutdownRequested) { browserChats.set(browser, new Set([...openSet, ...geminiOpenConversations])); browserInventoryAt.set(browser, Date.now()); announceOpenChats(); }
       else logInfo('bridge: dropped a browser report of open chats that arrived across a bridge stop or restart');
     }
     const canReveal = req.method === 'POST' && revealRequested;
@@ -4109,6 +4125,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(webChatTitleCheck ? { webChatTitleCheck } : {}),
         projectCreateRequests: otherBrowser ? [] : await pendingProjectCreates(),
         inputOpeningIds: inputRows.filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).map(row => row.id),
+        retainedOpeningIds: inputRows.filter(row => row.provider === 'gemini' && row.opening && row.state === 'failed' &&
+          !row.conversationId && !row.lifetime).map(row => row.id),
         // The ones being sent right now (handed to a browser), not those that only wait in the queue:
         // only these hold the extension's self-update (a blocked chat can keep a queued one for hours).
         inputSendingIds: inputRows.filter(inBrowserDelivery).map(row => row.id),
@@ -4120,15 +4138,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           ...inputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
             // After Send, ChatGPT moves a helper to /c/<id>?temporary-chat=true without its cos-input
             // marker; its chat is the only way a later close pass can find that tab again.
-            .map(row => ({ id: row.id, owner: row.owner, lifetime: row.lifetime, close: true,
+            .map(row => ({ id: row.id, owner: row.owner, provider: row.provider, lifetime: row.lifetime, close: true,
               retire: true, ...(row.conversationId ? { conversationId: row.conversationId } : {}) })),
           // A new chat's first message ended before Send was ever authorized, so nothing reached
           // ChatGPT. The tab opened for it showed only the start page and stayed open for good
           // (2.1.40 release round); the extension closes it once that page proves it untouched.
           ...(otherBrowser ? [] : inputRows.filter(row => row.opening === true && ['cancelled', 'failed'].includes(row.state) &&
+            !(row.provider === 'gemini' && row.state === 'failed' && !row.lifetime) &&
             row.sendAuthorizedAt === undefined && row.deliveredAt === undefined && !row.conversationId &&
             Date.now() - row.createdAt < CANCELLED_OPENING_CLOSE_MS)
-            .map(row => ({ id: row.id, conversationId: null, opening: true, close: true })))],
+            .map(row => ({ id: row.id, provider: row.provider, conversationId: null, opening: true, close: true })))],
         background: getConfig().ui.backgroundChats === true,
         // #128: where the companion puts background tabs. Unknown or absent means the window.
         backgroundPlacement: getConfig().ui.backgroundPlacement === 'group' ? 'group' : 'window',
@@ -4360,25 +4379,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { ok }, origin);
     }
     if (route === '/input/progress') {
-      const target = conversationId(body.conversationId);
+      const target = providerConversationId(body.conversationId);
       const temporary = (await listInputs()).some(row => row.id === body.id && row.owner === body.owner && row.lifetime === 'temporary-planner');
       return json(res, 200, { ok: (!!target || temporary) && typeof body.partial === 'string' && await publishBrowserDecision(body.id, body.owner, target, body.partial) }, origin);
     }
     if (route === '/input/bind') {
-      const target = conversationId(body.conversationId);
+      const target = providerConversationId(body.conversationId);
       if (!target) return json(res, 400, { error: 'bad_conversation_id' }, origin);
       return json(res, 200, { ok: await bindBrowserInputProject(body.id, body.owner, target) }, origin);
     }
     if (route === '/input/answer' || route === '/input/ack') {
       const entry = (await listInputs()).find((row) => row.id === body.id && row.owner === body.owner);
       if (!entry) return json(res, 409, { error: 'input_not_owned' }, origin);
-      const deliveredConversation = conversationId(body.conversationId);
+      const deliveredConversation = providerConversationId(body.conversationId);
       if ((!deliveredConversation && entry.lifetime !== 'temporary-planner') || (entry.conversationId && entry.conversationId !== deliveredConversation) ||
           !['browser', 'decision', 'sent', ...(entry.purpose !== 'decision' && route === '/input/ack' ? ['cancelled'] : [])].includes(entry.state)) {
         return json(res, 409, { error: 'input_not_pending' }, origin);
       }
       if (entry.purpose === 'decision' && entry.lifetime !== 'temporary-planner') {
-        const helperConversation = conversationId(body.conversationId);
+        const helperConversation = providerConversationId(body.conversationId);
         if (!helperConversation) return json(res, 409, { error: 'helper_conversation_not_ready' }, origin);
         // Role is durable before acknowledging a send or releasing its answer. A helper
         // never inherits Goal/Loop or recovery authority, even after master Off/On.
@@ -4389,7 +4408,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (acknowledged && deliveredConversation) await collectRecordedBrowserDecision(deliveredConversation);
       return json(res, 200, { ok: acknowledged }, origin);
     }
-    const target = body.conversationId === null ? null : conversationId(body.conversationId);
+    const target = body.conversationId === null ? null : providerConversationId(body.conversationId);
     if (body.conversationId !== null && !target) return json(res, 400, { error: 'bad_conversation_id' }, origin);
     if (body.recoveryAction === 'stop' || body.recoveryAction === 'stopped' || body.recoveryAction === 'reloaded') {
       const ok = !!target && recoveryInputAllowed((await findSessionByConversation(target))?.id ?? '', target) &&
@@ -4439,11 +4458,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // however it ends (an early answer, a thrown error, a page that went away) (CodeRabbit on #1901).
     claimsInProgress++;
     try {
+      // Match the provider before granting opening custody or applying provider-specific gates.
+      const claimProvider = body.provider === 'gemini' ? 'gemini' : 'chatgpt';
+      const candidateForProvider = (await listInputs()).find(row => row.id === body.id);
+      if (candidateForProvider) {
+        const rowProvider = candidateForProvider.provider ?? (candidateForProvider.conversationId && isGeminiConversationId(candidateForProvider.conversationId) ? 'gemini' : 'chatgpt');
+        if (rowProvider !== claimProvider) return json(res, 200, { input: null }, origin);
+      }
       if (!target && !chosenBuiltInBrowser(req) && openingHeldElsewhere(body.id, browserOf(req))) return json(res, 200, { input: null }, origin);
       // A new chat of a project with a native ChatGPT Project is claimed only from that Project's
       // own page, which the page names; the root or another Project is never its destination.
-      if (!target) {
-        const entry = (await listInputs()).find(row => row.id === body.id);
+      // Gemini uses the same local project workspace, not its unrelated ChatGPT Project link.
+      if (!target && claimProvider === 'chatgpt') {
+        const entry = candidateForProvider;
         // A branch (#482) is made where its source chat lives in ChatGPT, never on a Project's page.
         const link = entry?.projectId && entry.purpose !== 'decision' && !entry.lifetime && !entry.branch ? (await getProject(entry.projectId))?.chatgpt : undefined;
         if (link && (link.state !== 'linked' || body.project !== link.id)) return json(res, 200, { input: null }, origin);
@@ -4621,7 +4648,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
     }
-    const id = conversationId(body['conversationId']);
+    const id = providerConversationId(body['conversationId']);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
     // Normal worker binding happens on the exact command ACK. `/events` is the lost-ACK
     // recovery path, but the friendly id (`worker-1`) is reused by every later swarm and is
@@ -4939,7 +4966,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // The ordinary activity feed contains only summaries of calls this app made — never the
   // argument/result previews exposed by the explicit one-call disclosure route above.
   if (route === '/activity') {
-    const id = conversationId(url.searchParams.get('conversationId'));
+    const id = providerConversationId(url.searchParams.get('conversationId'));
     const since = Number(url.searchParams.get('since') ?? 0);
     const goalClient = (url.searchParams.get('goalClient') ?? '').slice(0, 100);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
@@ -5029,7 +5056,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // Off merely inherited from the app-wide setting without being told which it is.
       own: superseded || finishOnly || goalFencedChat(id) || goalSwitchFor(id).own,
       mode: goalModeFor(id),
-      ...goalProgressFor(goalModeFor(id), draft),
+      ...goalProgressFor(goalModeFor(id), draft, id),
       hasKey,
       queuePending,
       wait,
@@ -5082,6 +5109,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           pendingOwnTools: runningToolProgress(id)?.count ?? 0,
           progress: conversationProgress(id),
           goal: await goalView(),
+          ...(isGeminiConversationId(id) ? { nextInputId: (await pendingBrowserInputs()).find(row => row.conversationId === id)?.id ?? null } : {}),
           ...await historyRetryView(id, astraSession?.id ?? null),
           ...(goalFencedChat(id) || superseded
             ? {
@@ -5408,6 +5436,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // settledQuestionOf(): a reloaded page must not reopen it as a turn nobody recorded.
         settledQuestionId: live.activeTurnId ? null : settledQuestionOf(summary?.timelineTurns),
         ...(pendingStop?.spec.type === 'stop' ? { stopTurn: { turnId: pendingStop.spec.turnId, userMessageId: pendingStop.spec.userMessageId ?? null } } : {}),
+        ...(isGeminiConversationId(id) ? { nextInputId: (await pendingBrowserInputs()).find(row => row.conversationId === id)?.id ?? null } : {}),
         // A revival names an existing worker conversation. The extension, which alone can
         // inspect Chrome's real tab set, routes it to that tab before it considers opening one.
         // Returning the same inert id here makes a live page the fast path; /status remains the
@@ -5917,9 +5946,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return goalJson(res, 400, { error: 'bad_request' }, origin);
     }
-    const id = conversationId(body['conversationId']);
+    const id = providerConversationId(body['conversationId']);
     const turnId = typeof body['turnId'] === 'string' ? body['turnId'].slice(0, 200) : '';
-    const terminalRequired = body['terminalRequired'] === true;
+    const terminalRequired = body['terminalRequired'] === true || (id !== null && isGeminiConversationId(id));
     // The page asking is the pickup the owed-reply watchdog is waiting for, whatever the
     // provider then says. On 2026-09-02 OpenRouter answered ten drafts in a row with 429 and the
     // page retried every fifteen seconds, alive the whole time; the watchdog only saw a reply
@@ -6087,7 +6116,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return goalJson(res, 400, { error: 'bad_request' }, origin);
     }
-    const id = conversationId(body['conversationId']);
+    const id = providerConversationId(body['conversationId']);
     if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
     const token = typeof body['token'] === 'string' ? body['token'] : '';
     const clientId = typeof body['clientId'] === 'string' ? body['clientId'].slice(0, 100) : '';
@@ -6425,6 +6454,158 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       pending.push(wanted);
     }
     return json(res, 200, { pending }, origin);
+  }
+
+  // Authenticated in-process tool relay for non-tunnel browser providers (Gemini Web).
+  // All identity and authorization come from durable COS state and the owning input lease;
+  // model/caller-supplied sessionId, provider or permission fields are strictly ignored.
+  if (route === '/provider-tool/step' && req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try {
+      const parsed = await readBody(req);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return json(res, 400, { error: 'bad_request' }, origin);
+      body = parsed as Record<string, unknown>;
+    } catch (err) {
+      if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    const action = body['action'];
+    if (action !== 'dispatch' && action !== 'recover' && action !== 'stage_result') {
+      return json(res, 400, { error: 'invalid_action' }, origin);
+    }
+    const cid = body['conversationId'];
+    if (!isGeminiConversationId(cid)) {
+      return json(res, 400, { error: 'provider_unsupported' }, origin);
+    }
+    const inputId = typeof body['inputId'] === 'string' ? body['inputId'] : '';
+    const turnId = typeof body['turnId'] === 'string' ? body['turnId'] : '';
+    const owner = typeof body['owner'] === 'string' ? body['owner'] : '';
+    const callId = typeof body['callId'] === 'string' ? body['callId'] : '';
+    if (!inputId || !/^[A-Za-z0-9_-]{4,128}$/.test(turnId) || !owner || owner.length > 256 || (action !== 'stage_result' && !callId)) {
+      return json(res, 400, { error: 'invalid_step_identity' }, origin);
+    }
+    const session = await findSessionByConversation(cid, { requireUnique: true });
+    if (!session || session.conversationId !== cid) {
+      return json(res, 404, { error: 'session_not_found' }, origin);
+    }
+    if (await conversationWasSuperseded(cid)) {
+      return json(res, 409, { error: 'conversation_superseded' }, origin);
+    }
+    const allInputs = await listInputs();
+    const inputEntry = allInputs.find(row => row.id === inputId);
+    if (!inputEntry || inputEntry.sessionId !== session.id || inputEntry.conversationId !== cid) {
+      return json(res, 404, { error: 'input_not_found' }, origin);
+    }
+    if (inputEntry.owner !== owner || (inputEntry.state !== 'browser' && inputEntry.state !== 'sent')) {
+      return json(res, 403, { error: 'unauthorized_owner' }, origin);
+    }
+    const isDecisionChat = isGoalDecisionChat(cid);
+    const isTemporaryPlanner = inputEntry.purpose === 'decision' || inputEntry.lifetime === 'temporary-planner';
+    const isBlocked = isChatBlocked(cid);
+    const liveEntry = liveConversations().find(row => row.conversationId === cid && row.sessionId === session.id);
+    const activeTurnId = session.activeTurnId ?? null;
+    const turnStartedAt = session.finishTurn?.turnId === turnId ? session.finishTurn.startedAt : undefined;
+    const authority = {
+      provider: 'gemini' as const,
+      sessionId: session.id,
+      conversationId: cid,
+      inputId: inputEntry.id,
+      turnId,
+      owner,
+      isDecisionChat,
+      isTemporaryPlanner,
+      isBlocked,
+      requireActiveTurn: action === 'dispatch',
+      ...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
+      isCurrent: () =>
+        lifecycle === bridgeLifecycleEpoch &&
+        !bridgeShutdownRequested &&
+        !stopRequestedFor(cid, turnId) &&
+        !isChatBlocked(cid) &&
+        !isGoalDecisionChat(cid)
+    };
+    if (action === 'stage_result') {
+      if (isDecisionChat || isTemporaryPlanner || isBlocked || !authority.isCurrent() || activeTurnId !== turnId ||
+          allInputs.some(row => row.id !== inputId && row.sessionId === session.id && row.conversationId === cid &&
+            row.purpose !== 'decision' && (row.state === 'browser' || row.state === 'sent') && row.createdAt > inputEntry.createdAt)) {
+        return json(res, 409, { error: 'result_upload_ownership_changed' }, origin);
+      }
+      const ids = body['callIds'];
+      if (!Array.isArray(ids) || !ids.length || ids.length > 128 ||
+          ids.some(id => typeof id !== 'string' || !id || id.length > 256) || new Set(ids).size !== ids.length)
+        return json(res, 400, { error: 'invalid_call_ids' }, origin);
+      const results = [];
+      for (const id of ids as string[]) {
+        const receipt = await recoverProviderToolResult(authority, id);
+        if (receipt.status !== 'completed' || !authority.isCurrent())
+          return json(res, 409, { error: 'result_receipt_unavailable' }, origin);
+        results.push({ callId: id, tool: receipt.tool, surface: receipt.surface, result: receipt.result });
+      }
+      try {
+        const artifact = await stageGeminiResultFile(inputId, turnId, results);
+        if (!authority.isCurrent()) return json(res, 409, { error: 'result_upload_ownership_changed' }, origin);
+        return json(res, 200, artifact, origin);
+      } catch { return json(res, 500, { error: 'gemini_result_stage_failed' }, origin); }
+    }
+    if (action === 'recover') {
+      if (isDecisionChat || isTemporaryPlanner || isBlocked) {
+        return json(res, 403, { error: isBlocked ? 'chat_blocked' : 'provider_tool_helper_forbidden' }, origin);
+      }
+      const recovered = await recoverProviderToolResult(authority, callId);
+      if (recovered.status === 'corrupt') return json(res, 500, { error: 'receipt_ledger_corrupt' }, origin);
+      if (recovered.status === 'missing') return json(res, 404, { status: 'missing' }, origin);
+      if (recovered.status === 'pruned' || recovered.status === 'uncertain') return json(res, 409, recovered, origin);
+      return json(res, 200, recovered, origin);
+    }
+    if (isDecisionChat || isTemporaryPlanner || isBlocked) {
+      return json(res, 403, { error: isBlocked ? 'chat_blocked' : 'provider_tool_helper_forbidden' }, origin);
+    }
+    if (inputEntry.completedTurnId && inputEntry.completedTurnId !== turnId) {
+      return json(res, 409, { error: 'input_mismatch', message: 'Input already belongs to a different completed turn.' }, origin);
+    }
+    // Reject an older `sent` input once a newer non-decision `browser`/`sent` input exists for the same chat.
+    const supersededByNewerInput = allInputs.some(
+      row =>
+        row.id !== inputEntry.id &&
+        row.sessionId === session.id &&
+        row.conversationId === cid &&
+        row.purpose !== 'decision' &&
+        (row.state === 'browser' || row.state === 'sent') &&
+        row.createdAt > inputEntry.createdAt
+    );
+    if (supersededByNewerInput) {
+      return json(res, 409, { error: 'input_mismatch', message: 'An older input cannot dispatch tools for a newer active turn.' }, origin);
+    }
+    if (!activeTurnId) {
+      return json(res, 409, { error: 'turn_not_active', message: 'No active turn is recorded for this session.' }, origin);
+    }
+    if (activeTurnId !== turnId || (liveEntry?.activeTurnId && liveEntry.activeTurnId !== turnId)) {
+      return json(res, 409, { error: 'turn_mismatch', message: 'Requested turnId does not match the active turn generation.' }, origin);
+    }
+    const rawSurface = body['surface'];
+    const surface = rawSurface === undefined ? 'core' : rawSurface;
+    if (surface !== 'core' && surface !== 'desktop' && surface !== 'plugins') {
+      return json(res, 400, { error: 'invalid_surface' }, origin);
+    }
+    const tool = typeof body['tool'] === 'string' ? body['tool'] : '';
+    const outcome = await dispatchProviderTool(authority, {
+      surface,
+      tool,
+      args: body['args'],
+      callId
+    });
+    if (!outcome.ok) {
+      const status =
+        outcome.code === 'provider_tool_helper_forbidden' || outcome.code === 'chat_blocked'
+          ? 403
+          : outcome.code === 'provider_unsupported' || outcome.code === 'invalid_call_id' || outcome.code === 'invalid_surface' || outcome.code === 'unknown_tool'
+            ? 400
+            : outcome.code === 'receipt_persist_failed' || outcome.code === 'receipt_ledger_corrupt' || outcome.code === 'receipt_ledger_full'
+              ? 500
+              : 409;
+      return json(res, status, { error: outcome.code, message: outcome.message }, origin);
+    }
+    return json(res, 200, outcome, origin);
   }
 
   // The targeted-open path: one page, opened by the app, redeeming the one command the
@@ -8722,9 +8903,9 @@ export function setBrowserOpener(open: ((url: string) => Promise<void>) | null):
   openInBrowser = open;
 }
 
-/** The one place this app writes a ChatGPT conversation URL. */
+/** The one place this app writes a provider conversation URL. */
 export function chatUrl(conversationId: string): string {
-  return `https://chatgpt.com/c/${encodeURIComponent(conversationId)}`;
+  return providerChatUrl(conversationId);
 }
 
 /** Where the app opens a fresh worker/resume chat. The marker is an id, not a credential. */
@@ -8755,7 +8936,7 @@ export function commandUrl(
   // picker closes (#2085, #2287). The page selects and verifies the model itself in the picker.
   if (reasoningEffort) params.push(`reasoning_effort=${encodeURIComponent(reasoningEffort)}`);
   else if (model) params.push(`model=${encodeURIComponent(model)}`);
-  const base = entry ? chatUrl(entry) : 'https://chatgpt.com/';
+  const base = entry ? chatUrl(entry) : providerNewChatUrl('chatgpt');
   return `${base}?${params.join('&')}#${marker}`;
 }
 
@@ -13052,8 +13233,11 @@ async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'r
         if (failedGrant) failedGrant.until = Date.now() + recoveryBusyMs(failedGrant.model === 'pro');
         // Persist the next existing instruction as soon as this exact refresh is
         // acknowledged. Native readiness and the normal Send receipt still gate delivery.
-        const inputFiled = await fileSilenceInputTicket(conversationId, Date.now());
-        if (!inputFiled && (loopAfterTurnFor(conversationId) || (failedGrant && failedGrant.model !== 'pro'))) await fileSilenceTickets([conversationId], Date.now());
+        // Gemini's exact local tool receipt ledger recovers on a same-document
+        // reload. A generic Continue could duplicate an unfinished tool result.
+        const gemini = isGeminiConversationId(conversationId);
+        const inputFiled = !gemini && await fileSilenceInputTicket(conversationId, Date.now());
+        if (!gemini && !inputFiled && (loopAfterTurnFor(conversationId) || (failedGrant && failedGrant.model !== 'pro'))) await fileSilenceTickets([conversationId], Date.now());
         // The confirmed refresh owns one minute for ordinary models and five for
         // Pro, including failed views. These reuse the same grant and tickets.
         // Worker retirement retains its separate recovery rules below.

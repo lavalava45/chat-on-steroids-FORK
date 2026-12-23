@@ -4,7 +4,7 @@
  * session they establish is this browser's own. Shared so the app and its Setup page draw the same line.
  */
 const IN_BROWSER_HOSTS = new Set([
-  'chatgpt.com', 'platform.openai.com', 'auth.openai.com', 'auth0.openai.com', 'accounts.google.com',
+  'chatgpt.com', 'gemini.google.com', 'platform.openai.com', 'auth.openai.com', 'auth0.openai.com', 'accounts.google.com',
   'login.microsoftonline.com', 'login.live.com', 'appleid.apple.com', 'idmsa.apple.com'
 ]);
 

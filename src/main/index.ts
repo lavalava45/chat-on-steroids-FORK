@@ -227,7 +227,8 @@ function createWindow(): void {
   // First use discovers the account once. A restored catalog is immediately usable;
   // showing the window again may observe an existing page, never open another browser attempt.
   window.on('show', () => {
-    if (!quitting && getChatModels().state === 'unknown') void startChatModelDiscovery(false)
+    if (!quitting && getChatModels().state === 'unknown' &&
+        !(process.env.CLF_GEMINI_DEV_AUTO_UPDATE === '1' && process.env.CLF_BRIDGE_PORTS === '3115')) void startChatModelDiscovery(false)
       .catch(error => logWarn(`model discovery on window open: ${error.message}`));
   });
   window.once('ready-to-show', () => {

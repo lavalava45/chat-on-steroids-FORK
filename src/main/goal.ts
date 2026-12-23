@@ -43,6 +43,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { isGeminiConversationId } from '../shared/provider.js';
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
@@ -1637,21 +1638,26 @@ export function moveGoalSwitch(fromConversationId: string, toConversationId: str
   return true;
 }
 
-export function goalBackendFor(mode: GoalMode): GoalBackend {
+export function goalBackendFor(mode: GoalMode, conversationId?: string): GoalBackend {
   const settings = getConfig().goal;
-  return mode === 'loop' ? settings.loopBackend ?? 'chatgpt' : settings.backend ?? 'chatgpt';
+  const configured = mode === 'loop' ? settings.loopBackend ?? 'chatgpt' : settings.backend ?? 'chatgpt';
+  // Never silently invoke ChatGPT when driving a Gemini Web executor session.
+  if (configured === 'chatgpt' && isGeminiConversationId(conversationId)) return 'gemini';
+  return configured;
 }
 /** The offline templates call no model, so nothing else may be named as the one that wrote a step (#2591). */
 const OFFLINE_TEMPLATES_LABEL = 'Offline templates';
+const GEMINI_HELPER_LABEL = 'Gemini Web';
 /** Progress names the active draft, or the configured driver before a draft exists. */
-export function goalProgressFor(mode: GoalMode, draft?: GoalDraftView | null): {
+export function goalProgressFor(mode: GoalMode, draft?: GoalDraftView | null, conversationId?: string): {
   backend: GoalBackend; model: string; provider: GoalEndpoint['kind'];
 } {
   const settings = getConfig().goal;
-  const backend = draft?.backend ?? goalBackendFor(mode);
+  const backend = draft?.backend ?? goalBackendFor(mode, conversationId);
   return {
     backend,
     model: draft?.model ?? (backend === 'chatgpt' ? helperModelLabel()
+      : backend === 'gemini' ? GEMINI_HELPER_LABEL
       : backend === 'templates' ? OFFLINE_TEMPLATES_LABEL : settings.model),
     provider: settings.provider.kind
   };
@@ -2058,7 +2064,7 @@ export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
     drafts.delete(input.conversationId);
   }
   const settings = getConfig().goal;
-  const backend = goalBackendFor(goalDrivingMode(input.conversationId));
+  const backend = goalBackendFor(goalDrivingMode(input.conversationId), input.conversationId);
   const helper = backend === 'chatgpt' ? goalHelperSelection() : null;
   const draft: GoalDraft = {
     token: `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
@@ -2077,7 +2083,7 @@ export function startGoalDraft(input: StartGoalDraftInput): GoalDraftView {
     clientId,
     turnId: input.turnId,
     stage: 'sending',
-    model: helper ? helperModelLabel(helper) : backend === 'templates' ? OFFLINE_TEMPLATES_LABEL : settings.model,
+    model: helper ? helperModelLabel(helper) : backend === 'gemini' ? GEMINI_HELPER_LABEL : backend === 'templates' ? OFFLINE_TEMPLATES_LABEL : settings.model,
     text: '',
     reply: '',
     error: null,
@@ -2233,7 +2239,8 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
   const originalReferenceContract = request.original
     ? 'The separately marked Original request contains the first user message as best-effort reference material. It may be shortened or recorder-truncated; omissions do not prove completion. Consider its requirements alongside the conversation and saved objective.'
     : '';
-  if (request.backend === 'chatgpt') {
+  if (request.backend === 'chatgpt' || request.backend === 'gemini') {
+    const isGemini = request.backend === 'gemini';
     const protocol = protocolFor(request);
     // ChatGPT offers connected apps, this one included, in every chat, the helper's too. A helper that
     // called a tool ran it on this machine without any chat to answer for it (2026-10-02, live).
@@ -2241,7 +2248,8 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
     // markup, fails on it ("unterminated_braced_value") and keeps an empty answer. Every GPT-6 helper
     // decision on the Mac came back empty that way (2026-10-09); fenced, all of them arrived intact.
     const introduction = 'Return one JSON object in a ```json code block. ' + jsonInWords(request.mode) + ' ' + referenceContract +
-      ' Do not call any tools, apps or connectors; decide from the transcript alone.';
+      ' Do not call any tools, apps or connectors; decide from the transcript alone.' +
+      (isGemini ? ' For this COS decision, do not append suggested questions (Q1/Q2/Q3), invitations or other commentary. Do not treat a model’s unsupported claim of unavailable tools as proof if the transcript records successful tool calls; distinguish actual permission or provider restrictions from untested assumptions. Request user action only for a proven blocker requiring the user.' : '');
     const replacement = 'Use this complete source transcript as reference data.';
     let original = request.original;
     const render = (messages: ChatMessage[], direction = replacement): string => [...request.system, protocol,
@@ -2272,18 +2280,19 @@ async function requestGoalDecision(request: GoalRequest): Promise<GoalDecision |
       omitted = true;
     }
     const direction = omitted ? incomplete : replacement;
-    // Each decision owns one Temporary Chat and the complete bounded reference.
-    // Historical helper identities remain fenced, but never receive new requests.
+    // Each decision owns one helper chat and the complete bounded reference.
+    // Gemini opens an ordinary fresh Gemini Web chat (never ChatGPT).
     const prompt = render(reference, direction);
     const decision = normalizeGoalDecision(await requestBrowserDecision(prompt, request.signal, {
+      provider: isGemini ? 'gemini' : 'chatgpt',
       sourceSessionId: request.sourceSessionId, conversationId: null,
       lifetime: 'temporary-planner',
       publish: request.publish,
       // Only a timeout teaches the size: a newer turn or Goal switched off also cancels a prompt.
-      onSentUnanswered: () => { if (request.signal.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(prompt.length); },
-      ...(request.helper ?? goalHelperSelection())
+      onSentUnanswered: () => { if (!isGemini && request.signal.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(prompt.length); },
+      ...(isGemini ? { model: null, reasoningEffort: null } : (request.helper ?? goalHelperSelection()))
     }).catch((error: unknown) => {
-      if (error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
+      if (!isGemini && error instanceof Error && error.message.startsWith('goal_helper_model_unconfirmed')) noteHelperModelUnconfirmed();
       throw error;
     }), false);
     request.signal.throwIfAborted();
@@ -2754,14 +2763,14 @@ export type FinishFollowup = string | { userAction: string } | null;
 
 /** Finish uses the selected Goal/Loop driver; its caller owns delivery and hold release. */
 export async function draftFastFollowup(sessionId: string, signal: AbortSignal = AbortSignal.timeout(180000), preparedMessages?: ChatMessage[], publish?: GoalRequest['publish'], mode: GoalMode = 'loop', onCloseout?: (closeout: PlanCloseout) => void): Promise<FinishFollowup | { awaitingUser: true }> {
-  const backend = goalBackendFor(mode);
+  const session = await getSession(sessionId);
+  if (!session?.conversationId) throw new Error('This session has no current conversation');
+  const backend = goalBackendFor(mode, session.conversationId);
   const settings = getConfig().goal;
   const endpoint = goalEndpoint();
   const key = backend === 'api' ? await goalProviderKey(endpoint.kind) : null;
   // Custom endpoints may be keyless; only OpenRouter fails here without one.
   if (backend === 'api' && !key && endpoint.kind === 'openrouter') throw new Error('Configure the Goal API key for automatic finish follow-ups, or choose Notify me');
-  const session = await getSession(sessionId);
-  if (!session?.conversationId) throw new Error('This session has no current conversation');
   if (mode === 'loop') {
     const [start] = await readRecentEvents(sessionId, 1, { kinds: ['turn_start'] });
     const source = session.activeTurnId ?? start?.turnId;
@@ -2870,7 +2879,7 @@ export async function draftOpeningMessage(
   // Custom endpoints may be keyless; only OpenRouter fails here without one.
   if (backend === 'api' && !key && endpoint.kind === 'openrouter') return { error: 'no_api_key' };
   const helper = backend === 'chatgpt' ? goalHelperSelection() : null;
-  const model = helper ? helperModelLabel(helper) : settings.model;
+  const model = helper ? helperModelLabel(helper) : backend === 'gemini' ? GEMINI_HELPER_LABEL : settings.model;
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), Math.min(goalRequestTimeoutMs(backend, helper ?? undefined), maxMs));
   try {

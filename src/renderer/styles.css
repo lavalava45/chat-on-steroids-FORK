@@ -4381,6 +4381,7 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 #attachmentMenu > .composer-popover { width: max-content; min-width: min(224px, calc(100cqi - 24px)); max-width: min(360px, calc(100cqi - 24px)); }
 #attachmentMenu > .composer-popover button { overflow-wrap: anywhere; }
 .model-menu .composer-popover { left: auto; right: 0; width: 300px; max-width: calc(100vw - 32px); max-height: 70vh; overflow-y: auto; padding: 8px; }
+.model-menu[data-provider="gemini"] .composer-popover > :not(#geminiComposerModels) { display: none !important; }
 .model-menu { width: max-content; max-width: 100%; min-width: 0; }
 .model-menu > summary { width: 100%; min-width: 0; justify-content: center; }
 #composerModelLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }

@@ -1628,6 +1628,15 @@ export interface SurfaceRegistrar {
   featureDisabled(feature: string, setting: string): ToolResult;
   /** Names actually registered on this server, in registration order. */
   registered(): string[];
+  /** Same registered handler/schema, routed through canonical dispatch without an HTTP MCP socket. */
+  invoke(
+    name: string,
+    args: unknown,
+    transportKey: string | null,
+    requestId: string | null,
+    setupProfileId?: string | null,
+    signal?: AbortSignal
+  ): Promise<ToolResult>;
   /** Same registered handler/schema, with a fresh child recording context and inherited proof. */
   invokeNested(name: string, args: unknown, parent: CallContext): Promise<ToolResult>;
   descriptions(): Array<{ name: string; description: string }>;
@@ -1659,6 +1668,11 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
     findExposed,
     registered: () => [...names],
     descriptions: () => [...handlers].map(([name, entry]) => ({ name, description: entry.description })),
+    invoke(name, args, transportKey, requestId, setupProfileId = null, signal) {
+      const entry = handlers.get(name);
+      if (!entry) return Promise.resolve(fail('UNKNOWN_TOOL: this tool is not available on this connector.'));
+      return dispatch(name, args, transportKey, requestId, surface, () => entry.run(args), undefined, setupProfileId, signal);
+    },
     invokeNested(name, args, parent) {
       return dispatch(name, args, parent.caller.transportKey, parent.caller.requestId, surface, async () => {
         const entry = handlers.get(name);

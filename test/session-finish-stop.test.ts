@@ -29,6 +29,15 @@ beforeAll(async () => {
 });
 afterAll(async () => { resetSessionStoreForTests(); await removeTempDir(directory); });
 
+it('records Gemini, not ChatGPT, when stopping a Gemini turn', async () => {
+  const session = await createSession({ conversationId: 'gemini-aabbccddeeff0011', title: 'Gemini Stop' });
+  await appendEvent(session.id, { source: 'extension', kind: 'turn_start', turnId: 'gemini-turn', time: 1000 });
+  await releaseSessionFinish(session.id, 'gemini-turn', 'stop');
+  const progress = await readRecentEvents(session.id, 20, { kinds: ['progress'] });
+  expect(progress.find(event => event.kind === 'progress' && event.progressId === 'finish-release:gemini-turn'))
+    .toMatchObject({ message: { text: expect.stringContaining('Gemini has not yet confirmed') } });
+});
+
 it('lets a Stop through for a turn without a finish record, and records no release for it', async () => {
   const session = await createSession({ conversationId: randomUUID(), title: 'Stop without finish record' });
   await appendEvent(session.id, { source: 'extension', kind: 'turn_start', turnId: 'turn-two', time: 1000 });

@@ -59,6 +59,7 @@ import { cancelWebChatTitleCheck, captureWebChatTitleForRename, readWebChatTitle
 import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, retireDesktopOpening } from './session/start-input.js';
 import { isSessionRemoving, withSessionRemoval } from './session/removal.js';
 import { wakeBrowserUrl } from './browser-startup.js';
+import { isGeminiConversationId, providerChatUrl, providerNewChatUrl } from '../shared/provider.js';
 import { registerPluginIpc } from './plugins-ipc.js';
 import { deletePet, importPet, loadPetAsset, petLibraryState, petPositions, setPetEnabled, setPetFavorite, setPetPosition } from './pet-library.js';
 import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, forgetChatGroupMember, renameChatGroup } from './chat-groups.js';
@@ -375,8 +376,8 @@ const settingsPatch = z.object({
   goal: z.object({
     impulseMinutes: z.number().int().min(0).max(60).optional(),
     includeToolCalls: z.boolean().optional(),
-      backend: z.enum(['api', 'chatgpt', 'templates']).optional(),
-      loopBackend: z.enum(['api', 'chatgpt']).optional(),
+      backend: z.enum(['api', 'chatgpt', 'gemini', 'templates']).optional(),
+      loopBackend: z.enum(['api', 'chatgpt', 'gemini']).optional(),
       helperModel: z.string().trim().min(1).max(80).optional(),
       helperReasoning: z.enum(REASONING_EFFORTS).optional(),
       reviewerModel: z.string().trim().max(80).optional(),
@@ -3033,6 +3034,16 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       if (!await startBridge()) throw new Error('The browser bridge could not start');
       signal.throwIfAborted();
       const marker = `cos-input=${encodeURIComponent(entry.id)}`;
+      const isGemini = entry.provider === 'gemini' || isGeminiConversationId(entry.conversationId);
+      if (isGemini) {
+        // Ordinary Gemini Web chat (never ChatGPT, never built-in temporary-chat flag).
+        await wakeBrowserUrl(
+          entry.conversationId
+            ? providerChatUrl(entry.conversationId, 'gemini')
+            : `${providerNewChatUrl('gemini')}?${marker}#${marker}`
+        );
+        return;
+      }
       await wakeBrowserUrl(entry.conversationId ? `https://chatgpt.com/c/${encodeURIComponent(entry.conversationId)}`
         : `https://chatgpt.com/?${entry.lifetime === 'temporary-planner' ? 'temporary-chat=true&' : ''}${marker}#${marker}`);
     },

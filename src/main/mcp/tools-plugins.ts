@@ -31,6 +31,40 @@ async function runPluginTool(name: string, args: unknown,
     currentCaller().conversationId, currentCaller().requestId) as ToolResult;
 }
 
+/**
+ * Invokes an external plugin tool (or plugins code-mode `exec`) through the canonical
+ * `dispatch()` kernel without an HTTP MCP socket, for non-tunnel providers like Gemini Web.
+ */
+export async function invokePluginTool(
+  name: string,
+  args: unknown,
+  transportKey: string | null,
+  requestId: string | null,
+  setupProfileId: string | null = null,
+  signal?: AbortSignal
+): Promise<ToolResult | null> {
+  const tools = pluginManager.tools();
+  const codeMode = canAddCodeMode(tools);
+  if (name !== 'exec' && !tools.some(item => item.name === name)) return null;
+  if (name === 'exec' && !codeMode) return null;
+  const runCode = codeMode
+    ? codeModeHandler(
+      () => tools.map(tool => ({ name: tool.name, description: tool.description ?? '' })),
+      (childName, childArgs, parent) => dispatch(childName, childArgs, parent.caller.transportKey, parent.caller.requestId, 'plugins', () => runPluginTool(childName, childArgs), parent),
+      { surface: 'plugins' }
+    )
+    : null;
+  return dispatch(name, args ?? {}, transportKey, requestId, 'plugins', async () => {
+    if (name === 'exec' && runCode) {
+      const refused = reviewerRefusal('exec', false);
+      if (refused) return refused;
+      const parsed = codeModeSchema.safeParse(args);
+      return pluginManager.redactResult(parsed.success ? await runCode(parsed.data) : fail('INVALID_ARGUMENTS: exec requires a code string.')) as ToolResult;
+    }
+    return runPluginTool(name, args ?? {});
+  }, undefined, setupProfileId, signal);
+}
+
 /** Raw SDK handlers keep external JSON Schema intact (including refs and output schemas).
  * Only the new surface uses them; Core/Desktop retain their existing registrar unchanged.
  * Admission is checked by the manager on every call, including stale cached tool names.

@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 const background = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
 const code = background.slice(background.indexOf('let extensionReloadPending = false;'), background.indexOf('async function maintainOnce() {'));
 
-function worker(options: { running?: string; pings?: Array<object | null>; prepared?: object; attempt?: string; firefox?: boolean; openings?: Record<string, object>; clock?: { now: number } } = {}) {
+function worker(options: { running?: string; pings?: Array<object | null>; geminiPings?: Array<object | null>; prepared?: object; attempt?: string; firefox?: boolean; openings?: Record<string, object>; clock?: { now: number } } = {}) {
   const store: Record<string, unknown> = options.attempt ? { extensionReloadAttempt: options.attempt } : {};
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true, data: options.prepared ?? { build: 'bbbbbbbbbbbb', ready: true } }));
@@ -14,8 +14,9 @@ function worker(options: { running?: string; pings?: Array<object | null>; prepa
     CHATGPT_TAB_URLS: ['https://chatgpt.com/*'], workerStampReady: Promise.resolve(), workerStampValue: options.running ?? 'aaaaaaaaaaaa', call,
     ...(options.clock ? { Date: { now: () => options.clock!.now } } : {}),
     inputOpenings: options.openings ?? {},
-    tabReply: async (id: number) => pings[id - 1] ?? null,
-    chrome: { runtime: { reload, ...(options.firefox ? { getBrowserInfo: async () => ({ name: 'Firefox' }) } : {}) }, tabs: { query: async () => pings.map((_, index) => ({ id: index + 1 })) },
+    isGeminiUrl: (url: string) => String(url).startsWith('https://gemini.google.com/'),
+    tabReply: async (id: number) => id >= 100 ? options.geminiPings?.[id - 100] ?? null : pings[id - 1] ?? null,
+    chrome: { runtime: { reload, ...(options.firefox ? { getBrowserInfo: async () => ({ name: 'Firefox' }) } : {}) }, tabs: { query: async (query: {url: unknown}) => typeof query.url === 'string' && query.url.includes('gemini.google.com') ? (options.geminiPings ?? []).map((_,index)=>({id:100+index,url:'https://gemini.google.com/app/aaaa1111bbbb2222'})) : pings.map((_, index) => ({ id: index + 1 })) },
       storage: { local: { get: async (key: string) => ({ [key]: store[key] }), set: async (value: Record<string, unknown>) => Object.assign(store, value) } } }
   });
   vm.runInContext(`${code}\nglobalThis.run = reloadForExtensionUpdate; globalThis.hold = () => extensionUpdateHold;`, context);
@@ -30,6 +31,36 @@ it('reloads into the offered build once everything is idle and the folder is rea
   expect(h.call).toHaveBeenCalledWith('/extension/update', expect.objectContaining({ method: 'POST' }));
   expect(h.reload).toHaveBeenCalledTimes(1);
   expect(h.store.extensionReloadAttempt).toBe('aaaaaaaaaaaa>bbbbbbbbbbbb');
+});
+
+it('keeps the native extension reload handshake behind Gemini delivery safety', async () => {
+  const clock = {now:1_000_000};
+  const pings = [{ok:true, geminiDriverVersion:1, busy:true, deliveryUnsafe:true}];
+  const h = worker({geminiPings:pings, clock});
+  await h.run();
+  expect(h.hold()).toBe('gemini-delivery-pending');
+  clock.now += 31 * 60_000;
+  await h.run();
+  expect(h.hold()).toBe('gemini-delivery-pending');
+  expect(h.call).not.toHaveBeenCalled();
+  expect(h.reload).not.toHaveBeenCalled();
+  pings[0] = {ok:true,geminiDriverVersion:1,busy:false,deliveryUnsafe:false};
+  await h.run();
+  expect(h.call).toHaveBeenCalledWith('/extension/update',expect.objectContaining({method:'POST'}));
+  expect(h.reload).toHaveBeenCalledTimes(1);
+});
+
+it('distinguishes Gemini generation from uncertain delivery and native ChatGPT generation', async () => {
+  const h = worker({geminiPings:[{ok:true,busy:true,deliveryUnsafe:false}]});
+  await h.run();
+  expect(h.hold()).toBe('gemini-chat-busy');
+  expect(h.reload).not.toHaveBeenCalled();
+  const old = worker({geminiPings:[{ok:true,busy:true}]});
+  await old.run();
+  expect(old.hold()).toBe('gemini-delivery-pending');
+  const chatgpt = worker({pings:[{ok:true,busy:true}]});
+  await chatgpt.run();
+  expect(chatgpt.hold()).toBe('chat-busy');
 });
 
 it.each([

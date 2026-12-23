@@ -388,6 +388,19 @@ it('closes a stopped turn with a line saying it stopped, after any late work, an
   expect(lines().filter(line => line.includes(request))).toHaveLength(1);
 });
 
+it('uses Gemini for legacy finish release and stopped-turn rows of Gemini sessions', async () => {
+  const request = 'Stop requested. The finish hold was released; ChatGPT has not yet confirmed that generation stopped.';
+  const { w } = await boot([
+    { seq: 1, time: T0, source: 'extension', kind: 'turn_start', turnId: 'g-stop' },
+    { seq: 2, time: T0 + 1000, source: 'app', kind: 'progress', turnId: 'g-stop', progressId: 'finish-release:g-stop', message: text(request) },
+    { seq: 3, time: T0 + 2000, source: 'extension', kind: 'turn_end', turnId: 'g-stop', outcome: 'stopped' }
+  ], true, [], [], { summary: { provider: 'gemini', conversationId: 'gemini-aabbccddeeff0011' } });
+  const timeline = w.document.getElementById('timeline')!.textContent;
+  expect(timeline).toContain('Gemini has not yet confirmed');
+  expect(timeline).toContain('Stopped. Gemini no longer shows this turn running.');
+  expect(timeline).not.toContain('ChatGPT has not yet confirmed');
+});
+
 // CodeRabbit on #1918: the fold reads the recorded title, not the shown one, so it folds in every language.
 it('folds status polls in another language too, and names the fold in it', async () => {
   const status = (seq: number): SessionEvent => {

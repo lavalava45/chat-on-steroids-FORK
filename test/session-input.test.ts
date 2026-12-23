@@ -101,6 +101,35 @@ afterEach(async () => {
 });
 
 describe('durable user input ownership', () => {
+  it('preserves the original Gemini provider and permits a reviewed opening resend after proven pre-click failure', async () => {
+    const first = await enqueueInput(input({ sessionId: null, provider: 'gemini' }));
+    expect(await claimBrowserInput(first.id, 'gem-owner', null, true)).toMatchObject({ requiresAuthorization: true });
+    expect(await failBrowserInput(first.id, 'gem-owner', 'gemini_editor_unavailable')).toBe(true);
+    const failed = (await listInputs()).find(row => row.id === first.id)!;
+    expect(deliveryProof(failed)).toBe('not_sent');
+    await expect(enqueueInput(input({ sessionId: first.id, provider: 'chatgpt' }))).rejects.toThrow('original provider');
+    const args = input({ sessionId: first.id });
+    const retry = await enqueueInput(args);
+    expect(retry).toMatchObject({ opening: true, provider: 'gemini', conversationId: null, sessionId: first.id });
+    expect((await listInputs()).find(row => row.id === retry.id)).toMatchObject({ ...args, provider: 'gemini', requestedSessionId: first.id });
+    expect(await enqueueInput(args)).toMatchObject({ id: retry.id, provider: 'gemini' });
+  });
+  it('does not repeat an authorized Gemini opening whose native Send receipt was unconfirmed', async () => {
+    const first = await enqueueInput(input({ sessionId: null, provider: 'gemini' }));
+    expect(await claimBrowserInput(first.id, 'gem-owner', null, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(first.id, 'gem-owner', null)).toBe(true);
+    expect(await failBrowserInput(first.id, 'gem-owner', 'Native Send receipt was not confirmed.')).toBe(true);
+    expect(deliveryProof((await listInputs()).find(row => row.id === first.id)!)).toBe('unconfirmed');
+    await expect(enqueueInput(input({ sessionId: first.id, provider: 'gemini' }))).rejects.toThrow('This recording has no ChatGPT conversation');
+  });
+  it('permits explicit reviewed resend after the authorized opening was positively withdrawn before click', async () => {
+    const first = await enqueueInput(input({ sessionId: null, provider: 'gemini' }));
+    expect(await claimBrowserInput(first.id, 'gem-owner', null, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(first.id, 'gem-owner', null)).toBe(true);
+    expect(await failBrowserInput(first.id, 'gem-owner', 'Native Send was withdrawn before its click.')).toBe(true);
+    expect(deliveryProof((await listInputs()).find(row => row.id === first.id)!)).toBe('not_sent');
+    expect(await enqueueInput(input({ sessionId: first.id, provider: 'gemini' }))).toMatchObject({ opening: true, provider: 'gemini', sessionId: first.id });
+  });
   it('treats a missing durable outbox as an empty first-run queue', async () => {
     expect(await listInputs()).toEqual([]);
     expect(await enqueueInput(input())).toMatchObject({ state: 'queued' });

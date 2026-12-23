@@ -1347,9 +1347,12 @@ it('commits a project summary click before an immediate state repaint replaces i
   expect(group().open).toBe(true);
 });
 
-it("copies a chat's ChatGPT link from its row menu (#1107)", async () => {
+it.each([
+  ['linked-chat-0001', 'https://chatgpt.com/c/linked-chat-0001'],
+  ['gemini-aaaa1111bbbb2222', 'https://gemini.google.com/app/aaaa1111bbbb2222']
+])("copies a chat's provider link from its row menu (#1107): %s", async (conversationId, expectedUrl) => {
   const session = {
-    id: 'linked-session', title: 'Linked chat', conversationId: 'linked-chat-0001', chatIds: ['linked-chat-0001'],
+    id: 'linked-session', title: 'Linked chat', conversationId, chatIds: [conversationId],
     startedAt: 1, updatedAt: 2, endedAt: null, events: 0, userMessages: 0, toolCalls: 0,
     lastToolCallAt: null, processExitNonzero: 0, toolRejected: 0, toolInternalErrors: 0, errors: 0,
     estimatedTokens: 0, contextTokens: 0, lastHandoffId: null, lastHandoffAt: null,
@@ -1369,7 +1372,7 @@ it("copies a chat's ChatGPT link from its row menu (#1107)", async () => {
   // It sits right after Open in browser.
   expect(item.previousElementSibling?.getAttribute('data-row-action')).toBe('open');
   item.click();
-  await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith('https://chatgpt.com/c/linked-chat-0001'));
+  await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith(expectedUrl));
   await waitFor(() => expect(doc.querySelector('.toast')?.textContent).toBe('Link copied'));
 });
 

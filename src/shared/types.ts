@@ -352,7 +352,7 @@ export type GoalReasoning = (typeof GOAL_REASONING_LEVELS)[number];
 export const GOAL_MODES = ['goal', 'loop'] as const;
 export type GoalMode = (typeof GOAL_MODES)[number];
 
-export type GoalBackend = 'api' | 'chatgpt' | 'templates';
+export type GoalBackend = 'api' | 'chatgpt' | 'gemini' | 'templates';
 /**
  * Where the Goal/Loop second model runs when the backend is `api`.
  *
@@ -387,7 +387,7 @@ export interface GoalSettings {
    */
   reviewerModel?: string;
   backend?: GoalBackend;
-  loopBackend?: 'api' | 'chatgpt';
+  loopBackend?: 'api' | 'chatgpt' | 'gemini';
   enabled: boolean;
   /**
    * `goal` stops when the job is done; `loop` never stops on its own.

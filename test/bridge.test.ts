@@ -1579,6 +1579,16 @@ describe('who is allowed to talk to it', () => {
 
   // Review of #2511: only an inventory report keeps a browser's chats counted. A later GET /status (a repair receipt)
   // renews the browser's presence, but must not bring back chats whose inventory had expired, with no timer to end them.
+  it('reports Gemini inventory separately and preserves the native ChatGPT id validation', async () => {
+    await pair();
+    const browser = 'f6'.repeat(16), chat = randomUUID(), gemini = 'gemini-aaaa1111bbbb2222';
+    const report = await request('POST', '/status', { host: 'browser', browser, extensionVersion: APP_VERSION, body: { openConversations: [chat], geminiOpenConversations: [gemini] } });
+    expect(report.status).toBe(200);
+    expect((await bridgeStatus()).openChats).toEqual([chat, gemini].sort());
+    expect((await request('POST', '/status', { host: 'browser', browser, extensionVersion: APP_VERSION, body: { openConversations: [gemini] } })).status).toBe(400);
+    expect((await request('POST', '/status', { host: 'browser', browser, extensionVersion: APP_VERSION, body: { openConversations: [chat], geminiOpenConversations: [chat] } })).status).toBe(400);
+  });
+
   it('does not restore expired open chats when the same browser only polls with a GET afterwards', async () => {
     await pair();
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
@@ -2349,13 +2359,19 @@ describe('extension update holds', () => {
     const status = (updateHold?: string) => request('POST', '/status', { body: { openConversations: [], ...(updateHold ? { updateHold } : {}) } });
     await status('chat-busy'); await status('chat-busy');
     expect(lines().slice(before).map(entry => entry.message)).toEqual(['bridge: the browser extension waits to update: a ChatGPT tab is still answering']);
+    await status('gemini-chat-busy'); await status('gemini-chat-busy');
+    await status('gemini-delivery-pending'); await status('gemini-delivery-pending');
+    expect(lines().slice(before + 1).map(entry => entry.message)).toEqual([
+      'bridge: the browser extension waits to update: a Gemini tab is still answering',
+      'bridge: the browser extension waits to update: a Gemini tab has pending or unconfirmed delivery'
+    ]);
     await status('already-tried');
     expect(lines().at(-1)!.message).toContain('already tried this update once; reload it in chrome://extensions');
     await status('browser-updates-itself');
     expect(lines().at(-1)!.message).toContain('Firefox updates the signed add-on itself');
     // An unknown reason is not logged; going back to an earlier reason is a change and is logged.
     await status('made-up'); await status(); await status('chat-busy');
-    expect(lines().slice(before)).toHaveLength(4);
+    expect(lines().slice(before)).toHaveLength(6);
   });
 
   // VM, 2026-10-20/21: Firefox suspends the add-on's background page between polls, and each wake
@@ -23306,6 +23322,25 @@ describe('native ChatGPT Project for a new CoS project', () => {
     expect((await claim({})).body.input).toBeNull();
     expect((await claim({ project: `g-p-${'d'.repeat(32)}` })).body.input).toBeNull();
     expect((await claim({ project: nativeId })).body.input).toMatchObject({ id: row.id });
+  });
+
+  it('offers and claims Gemini from a local project even when its native ChatGPT Project failed', async () => {
+    await pair();
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    await writeDurableNow('session-input', []);
+    const project = await newProject('gemini-native-project-independent');
+    const id = (project.chatgpt as { requestId: string }).requestId;
+    await request('POST', '/project-create', { body: { id, action: 'claim', client: 'doc' } });
+    await request('POST', '/project-create', { body: { id, action: 'fail', client: 'doc', error: 'no native control' } });
+    const row = await input.enqueueInput({ id: randomUUID(), projectId: project.id, sessionId: null, text: 'Read the project', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'gemini' });
+    const offered = ((await request('POST', '/status', { body: { openConversations: [] } })).body.inputs as Array<{ id: string; project?: string }>)
+      .find(entry => entry.id === row.id);
+    expect(offered).toMatchObject({ provider: 'gemini', conversationId: null });
+    expect(offered).not.toHaveProperty('project');
+    const claim = (provider: string) => request('POST', '/input/claim', { body: { id: row.id, owner: '9:page:0', conversationId: null, provider } });
+    expect((await claim('chatgpt')).body.input).toBeNull();
+    expect((await claim('gemini')).body.input).toMatchObject({ id: row.id, provider: 'gemini' });
   });
 });
 

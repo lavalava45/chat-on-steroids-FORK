@@ -4,11 +4,20 @@ import { startBridge } from '../bridge.js';
 import { wakeBrowserUrl, resetBrowserStartupForTests } from '../browser-startup.js';
 import { getConfig } from '../config.js';
 import { logInfo } from '../logger.js';
+import { providerCapabilities, providerChatUrl, providerForConversationId, providerNewChatUrl, type ChatProvider } from '../../shared/provider.js';
 import { enqueueInput, cancelInput, listInputs, noteInputStartupError, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
+
+function entryProvider(entry: Pick<InputEntry, 'provider' | 'conversationId'>): ChatProvider {
+  return entry.provider ?? providerForConversationId(entry.conversationId);
+}
 
 function wakeBrowser(entry: InputEntry, signal: AbortSignal, retry = false): Promise<void> {
   const marker = `cos-input=${encodeURIComponent(entry.id)}`;
-  return wakeBrowserUrl(entry.conversationId ? `https://chatgpt.com/c/${encodeURIComponent(entry.conversationId)}` : `https://chatgpt.com/?${marker}#${marker}`, retry, getConfig().ui.backgroundChats === true, {
+  const provider = entryProvider(entry);
+  const url = entry.conversationId
+    ? providerChatUrl(entry.conversationId, provider)
+    : `${providerNewChatUrl(provider)}?${marker}#${marker}`;
+  return wakeBrowserUrl(url, retry, getConfig().ui.backgroundChats === true, {
     current: async () => {
       const queued = !signal.aborted && (await listInputs()).some(row => row.id === entry.id && row.state === 'queued');
       // Reading the outbox also yields: cancellation/shutdown may have revoked this exact attempt.
@@ -29,27 +38,29 @@ class SetupNotReady extends Error {}
 const startupError = (error: unknown): string =>
   (error instanceof SetupNotReady ? SETUP_PREFIX : BROWSER_PREFIX) + (error as Error).message;
 
-async function ready(signal?: AbortSignal): Promise<void> {
-  await connect();
-  signal?.throwIfAborted();
-  // startTunnel returns a lifecycle handle before OpenAI /readyz or cloudflared's URL.
-  // Await the existing status authority before browser work; local admission is already durable.
-  await new Promise<void>((resolve, reject) => {
-    let unsubscribe = () => {};
-    const timer = setTimeout(() => { unsubscribe(); signal?.removeEventListener('abort', abort); reject(new Error('The connector did not become ready. Check its connection status and try again.')); }, 65000);
-    timer.unref?.();
-    const abort = () => { clearTimeout(timer); unsubscribe(); reject(signal?.reason); };
-    signal?.addEventListener('abort', abort, { once: true });
-    const inspect = () => {
-      const status = getStatus();
-      if (['starting-server', 'connecting-tunnel', 'offline'].includes(status.state)) return;
-      clearTimeout(timer); unsubscribe(); signal?.removeEventListener('abort', abort);
-      if (status.state === 'connected') resolve();
-      else reject(new SetupNotReady(status.detail || 'Finish connection setup before sending.'));
-    };
-    unsubscribe = onStatusChange(inspect); inspect();
-  });
-  signal?.throwIfAborted();
+async function ready(entry: InputEntry, signal?: AbortSignal): Promise<void> {
+  if (providerCapabilities(entryProvider(entry)).nativeMcpTunnel) {
+    await connect();
+    signal?.throwIfAborted();
+    // startTunnel returns a lifecycle handle before OpenAI /readyz or cloudflared's URL.
+    // Await the existing status authority before browser work; local admission is already durable.
+    await new Promise<void>((resolve, reject) => {
+      let unsubscribe = () => {};
+      const timer = setTimeout(() => { unsubscribe(); signal?.removeEventListener('abort', abort); reject(new Error('The connector did not become ready. Check its connection status and try again.')); }, 65000);
+      timer.unref?.();
+      const abort = () => { clearTimeout(timer); unsubscribe(); reject(signal?.reason); };
+      signal?.addEventListener('abort', abort, { once: true });
+      const inspect = () => {
+        const status = getStatus();
+        if (['starting-server', 'connecting-tunnel', 'offline'].includes(status.state)) return;
+        clearTimeout(timer); unsubscribe(); signal?.removeEventListener('abort', abort);
+        if (status.state === 'connected') resolve();
+        else reject(new SetupNotReady(status.detail || 'Finish connection setup before sending.'));
+      };
+      unsubscribe = onStatusChange(inspect); inspect();
+    });
+    signal?.throwIfAborted();
+  }
   if (!await startBridge()) throw new Error('The browser bridge could not start.');
   signal?.throwIfAborted();
 }
@@ -74,7 +85,7 @@ export async function retireDesktopOpening(sessionId: string): Promise<void> {
 }
 async function startAcceptedInput(entry: InputEntry, controller: AbortController): Promise<void> {
   try {
-    await ready(controller.signal);
+    await ready(entry, controller.signal);
     controller.signal.throwIfAborted();
     const current = (await listInputs()).find(row => row.id === entry.id);
     controller.signal.throwIfAborted();
@@ -111,12 +122,13 @@ export function stopInputStartup(): void {
 export async function retryQueuedInputBrowser(id: string): Promise<InputEntry | null> {
   if (stopped || starting.has(id)) return null;
   const eligible = (entry: InputEntry | undefined): entry is InputEntry => !!entry && entry.state === 'queued' && entry.purpose !== 'decision' && !!(entry.error?.startsWith(BROWSER_PREFIX) || entry.error?.startsWith(SETUP_PREFIX) || entry.error?.startsWith('Local chat setup failed:'));
-  if (!eligible((await listInputs()).find(entry => entry.id === id)) || stopped || starting.has(id)) return null;
-  const controller = new AbortController(); starting.set(id, controller);
-  try {
-    const repaired = await noteInputStartupError(id, null);
-    if (repaired?.error?.startsWith('Local chat setup failed:')) return repaired;
-    await ready(controller.signal);
+    const initial = (await listInputs()).find(entry => entry.id === id);
+    if (!eligible(initial) || stopped || starting.has(id)) return null;
+    const controller = new AbortController(); starting.set(id, controller);
+    try {
+      const repaired = await noteInputStartupError(id, null);
+      if (repaired?.error?.startsWith('Local chat setup failed:')) return repaired;
+      await ready(repaired ?? initial, controller.signal);
     const entry = (await listInputs()).find(row => row.id === id);
     controller.signal.throwIfAborted();
     return entry?.state === 'queued' ? await deliver(entry, controller.signal, true) : null;

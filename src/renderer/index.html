@@ -1142,11 +1142,11 @@
                   <label class="setting"><span class="setting-text"><b>Review Goal completion</b><em>When Goal reports completion without proof, the result stays unverified and the reply stays pending. Session finish keeps its hold active, asks the model to keep the turn open, and may notify you. Off by default.</em></span><input id="finishHoldOnStop" type="checkbox" /></label>
                   <div class="setting"><label class="setting-text" for="goalReviewer"><b>Review each Goal step's changes</b><em>A reviewer worker checks each Goal step's edits; its findings go into the next step. Uses more of your ChatGPT usage and covers only edits made with the edit tools.</em></label><select id="goalReviewer"></select></div>
                   <div class="setting" id="goalReviewerWorkersRow" hidden><span class="setting-text"><b>Sub-agents are off</b><em>The reviewer runs as a worker chat, so it needs Sub-agents. Nothing is reviewed until they are on.</em></span><button class="btn" id="goalReviewerWorkers" type="button">Turn on Sub-agents</button></div>
-                  <div class="setting"><span class="setting-text"><b id="goalBackendTitle">Goal response source</b><em>Where Goal's next message comes from: a separate ChatGPT chat in your account, your API key (most reliable), or Offline (prepared messages, no API cost).</em></span><select id="goalBackend" aria-labelledby="goalBackendTitle"><option value="chatgpt">Separate ChatGPT chat</option><option value="api">API key · Most reliable</option><option value="templates">Offline · No API cost</option></select></div>
+                  <div class="setting"><span class="setting-text"><b id="goalBackendTitle">Goal response source</b><em>Where Goal's next message comes from: a separate ChatGPT chat, a separate Gemini Web chat, your API key (most reliable), or Offline (prepared messages, no API cost).</em></span><select id="goalBackend" aria-labelledby="goalBackendTitle"><option value="chatgpt">Separate ChatGPT chat</option><option value="gemini">Separate Gemini Web chat</option><option value="api">API key · Most reliable</option><option value="templates">Offline · No API cost</option></select></div>
                 </div>
                 <header class="settings-section-head automation-section-head" data-agents-page="goal"><div><h2 class="settings-section-title">Loop</h2><p>Where Loop writes its next message.</p></div></header>
                 <div class="settings-surface pane" data-agents-page="goal">
-                  <div class="setting"><span class="setting-text"><b id="loopBackendTitle">Loop response source</b><em>Where Loop's next message comes from: your API key (most reliable) or a separate ChatGPT chat in your account. Loop keeps going until you turn it off.</em></span><select id="loopBackend" aria-labelledby="loopBackendTitle"><option value="api">API key · Most reliable</option><option value="chatgpt">Separate ChatGPT chat</option></select></div>
+                  <div class="setting"><span class="setting-text"><b id="loopBackendTitle">Loop response source</b><em>Where Loop's next message comes from: your API key (most reliable), a separate ChatGPT chat, or a separate Gemini Web chat. Loop keeps going until you turn it off.</em></span><select id="loopBackend" aria-labelledby="loopBackendTitle"><option value="api">API key · Most reliable</option><option value="chatgpt">Separate ChatGPT chat</option><option value="gemini">Separate Gemini Web chat</option></select></div>
                 </div>
                 <header class="settings-section-head automation-section-head" data-agents-page="goal"><div><h2 class="settings-section-title">Models for Goal, Loop and Plan</h2><p>The ChatGPT model that writes their messages and plans.</p></div></header>
                 <div class="settings-surface pane" data-agents-page="goal">
@@ -1590,9 +1590,14 @@
                     <p id="sessionControlStatus" role="status"></p>
                   </div>
                 </div>
+                <select id="composerProvider" class="composer-provider" aria-label="Chat provider" title="Chat provider"><option value="chatgpt">ChatGPT</option><option value="gemini">Gemini Web</option></select>
                 <details class="composer-menu model-menu" id="modelMenu">
                   <summary><span id="composerModelLabel">Model</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
                   <div class="composer-popover">
+                    <div id="geminiComposerModels" hidden>
+                      <p id="geminiObservedModel" class="muted" role="status"></p>
+                      <p class="muted">Choose a Gemini model in its browser tab. ChatGPT's model catalog does not apply here.</p>
+                    </div>
                     <p id="composerModelStatus" class="muted" role="status" hidden></p>
                     <div class="power-header">
                       <button id="composerSpark" class="power-spark" data-keep-menu="true" data-action="min" type="button" title="Thinking effort" aria-label="Thinking effort" disabled>

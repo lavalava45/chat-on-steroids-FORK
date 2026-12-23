@@ -919,8 +919,8 @@ it('keeps two planner owners independent and ignores a cancelled result after re
   expect(live.sent[0]).toMatchObject({ sessionId: first.id, text: 'A first', mode: 'finish' });
 });
 
-it('renders existing-chat Goal draft stages from main controls without starting another request', async () => {
-  const { w, append } = await boot([]);
+it.each(['chatgpt', 'gemini'] as const)('renders existing-chat Goal draft stages for %s from main controls without starting another request', async (provider) => {
+  const { w, append } = await boot([], true, [], [], { summary: { provider } });
   const api = (w as any).api;
   const original = api.getSessionControls;
   let draft = { stage: 'answering', model: 'fixture', text: 'Actual continuation text', error: null as string | null };
@@ -931,7 +931,7 @@ it('renders existing-chat Goal draft stages from main controls without starting 
   expect(row.textContent).toContain('Actual continuation text');
   expect(row.getAttribute('aria-busy')).toBe('true');
   draft = { ...draft, stage: 'ready' }; await append([]);
-  expect(row.textContent).toContain('awaiting ChatGPT delivery');
+  expect(row.textContent).toContain(`awaiting ${provider === 'gemini' ? 'Gemini' : 'ChatGPT'} delivery`);
   draft = { ...draft, stage: 'failed', error: 'no_api_key' }; await append([]);
   expect(row.textContent).toContain('No API key is configured for the continuation provider.');
   expect(row.textContent).not.toContain('no_api_key');

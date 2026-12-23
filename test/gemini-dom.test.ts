@@ -1,0 +1,208 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { JSDOM } from 'jsdom';
+import { describe, expect, it } from 'vitest';
+
+interface GeminiDomApi {
+  INLINE_EDITOR_CHARS_HINT: number;
+  isGeminiUrl(value: string): boolean;
+  geminiConversationIdFromUrl(value: string): string | null;
+  inputMarkerFromUrl(value: string): string | null;
+  turnState(doc: Document): { settled: boolean; generating: boolean; modelLabel: string | null; lastTurnId: string | null };
+  hasUserEcho(doc: Document, prefix: string): boolean;
+  errorBanner(doc: Document): string | null;
+  parseToolEnvelope(rawText: string, expectedTag: string, turnId?: string): unknown;
+  formatToolResultsPacket(tag: string, inputId: string, turnId: string, results: unknown[]): unknown;
+  composerTextMatches(el: Element, text: string): boolean;
+  setEditorText(doc: Document, input: HTMLElement, text: string): void;
+  composerAttachmentScope(doc: Document): Element | null;
+  uploadControlElement(doc: Document, stage: string): Element | null;
+}
+
+function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
+  const src = fs.readFileSync(path.resolve(__dirname, '../extension/gemini-dom.js'), 'utf8');
+  const ctx = vm.createContext({
+    globalThis: window,
+    window,
+    document: window.document,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    Event: window.Event,
+    InputEvent: window.InputEvent,
+    DataTransfer: window.DataTransfer,
+    File: window.File
+  });
+  vm.runInContext(src, ctx);
+  return (window as unknown as { COSGeminiDom: GeminiDomApi }).COSGeminiDom;
+}
+
+describe('extension/gemini-dom.js', () => {
+  it('finds attachment scope on the empty composer even when Gemini unmounts Send', () => {
+    const dom = new JSDOM('<!doctype html><body><main><section data-test-id="model-response">History</section><div id="composer"><div data-test-id="prompt-input" contenteditable="true"></div><button aria-label="Open input menu to select tools and upload types">+</button><button data-test-id="bard-mode-menu-button" aria-label="Selected model: Auto"></button></div></main></body>');
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+    expect(api.composerAttachmentScope(dom.window.document)?.id).toBe('composer');
+    expect(api.turnState(dom.window.document).modelLabel).toBe('Auto');
+    const menu = dom.window.document.createElement('div');
+    menu.setAttribute('role','menu');
+    menu.innerHTML = '<button role="menuitem" aria-label="Upload files. Documents, data, code files">Upload files</button><button role="menuitem" aria-label="Add from Drive. Sheets, Docs, Slides">Add from Drive</button>';
+    dom.window.document.body.append(menu);
+    expect(api.uploadControlElement(dom.window.document,'file')?.getAttribute('aria-label')).toBe('Upload files. Documents, data, code files');
+    dom.window.document.querySelector('button')!.remove();
+    expect(api.composerAttachmentScope(dom.window.document)).toBeNull();
+  });
+  it('uses one native literal HTML edit for a multiline prompt, including placeholder and angle brackets', () => {
+    const dom = new JSDOM('<!doctype html><body><div data-test-id="prompt-input" contenteditable="true"><p><br></p></div></body>');
+    const doc = dom.window.document;
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+    const input = doc.querySelector<HTMLElement>('[contenteditable]')!;
+    const edits: string[] = [];
+    Object.defineProperty(doc, 'execCommand', { value(command: string, _ui: boolean, html: string) {
+      edits.push(command);
+      expect(doc.activeElement).toBe(input);
+      expect(html).toContain('&lt;tag&gt;');
+      input.innerHTML = `<p>${html}</p>`;
+      return true;
+    } });
+    const prompt = 'COS-TASK newest\n\n<tag> & literal\nCOS-FINISH newest';
+    api.setEditorText(doc, input, prompt);
+    expect(edits).toEqual(['insertHTML']);
+    expect(api.composerTextMatches(input, prompt)).toBe(true);
+    expect(api.composerTextMatches(input, 'COS-FINISH newest\nCOS-TASK newest\n<tag> & literal')).toBe(false);
+    expect(() => api.setEditorText(doc, input, 'other')).toThrow('gemini_existing_draft');
+    expect(edits).toHaveLength(1);
+  });
+  it('detects Gemini URLs, conversation ids, input markers, and rejects look-alikes', () => {
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://gemini.google.com/app/c8e5214e85ee3824' });
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+
+    expect(api.isGeminiUrl('https://gemini.google.com/app/c8e5214e85ee3824')).toBe(true);
+    expect(api.isGeminiUrl('https://chatgpt.com/')).toBe(false);
+    expect(api.geminiConversationIdFromUrl('https://gemini.google.com/app/C8E5214E85EE3824')).toBe('gemini-c8e5214e85ee3824');
+    expect(api.geminiConversationIdFromUrl('https://gemini.google.com/u/2/app/c8e5214e85ee3824')).toBe('gemini-c8e5214e85ee3824');
+    expect(api.geminiConversationIdFromUrl('https://gemini.google.com.evil.example/app/c8e5214e85ee3824')).toBeNull();
+    expect(api.geminiConversationIdFromUrl('https://gemini.google.com/app')).toBeNull();
+
+    const id = '11111111-1111-4111-8111-111111111111';
+    expect(api.inputMarkerFromUrl(`https://gemini.google.com/app?cos-input=${id}`)).toBe(id);
+    expect(api.inputMarkerFromUrl(`https://gemini.google.com/app#cos-input=${id}`)).toBe(id);
+    expect(api.inputMarkerFromUrl('https://gemini.google.com/app')).toBeNull();
+  });
+
+  it('tracks streaming vs settled turns, model label, user echo, and error banners', () => {
+    const dom = new JSDOM(`
+      <!doctype html><body>
+        <button data-test-id="bard-mode-menu-button">2.5 Pro</button>
+        <div data-test-id="prompt-input" contenteditable="true"></div>
+        <button data-test-id="send-button">Send</button>
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK abc12345 hello</div></section>
+        <section data-test-id="model-response" data-turn-status="streaming">
+          <div data-model-response-turn-id="r_1234567890abcdef">Thinking...</div>
+        </section>
+        <button data-test-id="stop-button">Stop</button>
+      </body>
+    `, { url: 'https://gemini.google.com/app/c8e5214e85ee3824' });
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+
+    const streaming = api.turnState(dom.window.document) as {
+      settled: boolean; generating: boolean; modelLabel: string; lastTurnId: string;
+    };
+    expect(streaming.generating).toBe(true);
+    expect(streaming.settled).toBe(false);
+    expect(streaming.modelLabel).toBe('2.5 Pro');
+    expect(streaming.lastTurnId).toBe('r_1234567890abcdef');
+    expect(api.hasUserEcho(dom.window.document, 'COS-TASK abc12345')).toBe(true);
+    expect(api.hasUserEcho(dom.window.document, 'COS-TASK other')).toBe(false);
+
+    // Transition to settled (stop button gone, status settled).
+    dom.window.document.querySelector('[data-test-id="stop-button"]')?.remove();
+    dom.window.document.querySelector('[data-test-id="model-response"]')?.setAttribute('data-turn-status', 'settled');
+    const settled = api.turnState(dom.window.document) as { settled: boolean; generating: boolean };
+    expect(settled.generating).toBe(false);
+    expect(settled.settled).toBe(true);
+
+    // Error banner detection.
+    const alert = dom.window.document.createElement('div');
+    alert.setAttribute('role', 'alert');
+    alert.setAttribute('data-test-id', 'response-error');
+    alert.textContent = 'Something went wrong';
+    dom.window.document.body.appendChild(alert);
+    expect(api.errorBanner(dom.window.document)).toContain('Something went wrong');
+  });
+
+  it('parses single and batched COS-TOOL-CALL envelopes, COS-FINISH, plain text, and rejects mixed packets', () => {
+    const dom = new JSDOM('<!doctype html><body></body>');
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+
+    const single = api.parseToolEnvelope(
+      '```json\nCOS-TOOL-CALL tag12345 {"surface":"core","tool":"read","args":{"paths":["/p/a.ts"]},"callId":"c_one"}\n```',
+      'tag12345',
+      'r_1'
+    ) as { kind: string; calls: Array<{ tool: string; callId: string; args: { paths: string[] } }> };
+    expect(single.kind).toBe('tool');
+    expect(single.calls).toEqual([{ surface: 'core', tool: 'read', args: { paths: ['/p/a.ts'] }, callId: 'c_one' }]);
+
+    const batch = api.parseToolEnvelope(
+      '```json\nCOS-TOOL-CALL tag12345 {"calls":[{"tool":"read","args":{"paths":["/p/a.ts"]}},{"tool":"apply_patch","args":{"patch":"*** Begin Patch\\n*** End Patch"}}]}\n```',
+      'tag12345',
+      'r_2'
+    ) as { kind: string; calls: Array<{ tool: string; callId: string }> };
+    expect(batch.kind).toBe('tool');
+    expect(batch.calls).toHaveLength(2);
+    expect(batch.calls[0]!.callId).toBe('c_r_2_1');
+    expect(batch.calls[1]!.callId).toBe('c_r_2_2');
+
+    const finish = api.parseToolEnvelope('COS-FINISH tag12345\nAll tests pass.', 'tag12345', 'r_3') as { kind: string; report: string };
+    expect(finish).toEqual({ kind: 'finish', report: 'All tests pass.' });
+
+    const plain = api.parseToolEnvelope('Just a regular answer.', 'tag12345', 'r_4');
+    expect(plain).toEqual({ kind: 'plain', text: 'Just a regular answer.' });
+
+    const mixed = api.parseToolEnvelope(
+      'COS-TOOL-CALL tag12345 {"tool":"read","args":{}}\nCOS-FINISH tag12345\nDone',
+      'tag12345',
+      'r_5'
+    );
+    expect(mixed).toEqual({ kind: 'invalid', reason: 'mixed_call_and_finish' });
+  });
+
+  it('keeps tool results intact inline below 32k hint and attaches full file packet above 32k hint without truncation', () => {
+    const dom = new JSDOM('<!doctype html><body></body>');
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+
+    const small = api.formatToolResultsPacket('tag12345', '11111111-1111-4111-8111-111111111111', 'r_1', [
+      { callId: 'c1', tool: 'read', text: 'hello' }
+    ]) as { inline: string; packet: null };
+    expect(small.packet).toBeNull();
+    expect(small.inline).toContain('hello');
+    expect(small.inline).toContain('do not append follow-up or suggested questions (Q1/Q2/Q3)');
+
+    const huge = 'X'.repeat(api.INLINE_EDITOR_CHARS_HINT + 5_000);
+    const large = api.formatToolResultsPacket('tag12345', '11111111-1111-4111-8111-111111111111', 'r_2', [
+      { callId: 'c2', tool: 'read', text: huge }
+    ]) as { inline: string; packet: { filename: string; text: string } };
+    expect(large.packet).not.toBeNull();
+    expect(large.packet.text.length).toBeGreaterThan(huge.length);
+    expect(large.inline).toContain(large.packet.filename);
+    expect(large.inline).toContain('do not append follow-up or suggested questions (Q1/Q2/Q3)');
+  });
+
+  it('keeps single Companion manifest free of MAIN-world scripts on gemini.google.com', () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../extension/manifest.json'), 'utf8')
+    ) as {
+      host_permissions: string[];
+      content_scripts: Array<{ matches: string[]; js: string[]; world?: string }>;
+    };
+    expect(manifest.host_permissions).toContain('https://gemini.google.com/*');
+    const geminiScripts = manifest.content_scripts.filter(entry =>
+      entry.matches.some(m => m.includes('gemini.google.com'))
+    );
+    expect(geminiScripts).toHaveLength(1);
+    expect(geminiScripts[0]!.world).not.toBe('MAIN');
+    expect(geminiScripts[0]!.js).toEqual(['gemini-dom.js', 'gemini-driver.js']);
+    expect(geminiScripts[0]!.js).not.toContain('fiber.js');
+    expect(geminiScripts[0]!.js).not.toContain('usage.js');
+  });
+});

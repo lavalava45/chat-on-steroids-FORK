@@ -1,4 +1,5 @@
 import { REASONING_EFFORTS, workSequence } from '../../shared/session.js';
+import { isGeminiConversationId, type ChatProvider } from '../../shared/provider.js';
 /** User-authored input has one durable owner across browser and MCP delivery.
  * A claimed browser send is never automatically retried: losing the ACK is ambiguous.
  * Tool delivery repeats under a stable message id until a later request proves receipt.
@@ -45,6 +46,8 @@ import { readyForWake, wakeIsHeld } from '../worker-archive.js';
 /** ChatGPT's own conversation and message ids; synthetic interim ids never name a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const inputArgs = z.object({
+  /** Explicit provider frontend for this input; absent defaults to 'chatgpt'. */
+  provider: z.enum(['chatgpt', 'gemini']).optional(),
   projectId: z.string().uuid().nullable().optional(),
   automation: z.enum(['off', 'goal', 'loop']).optional(),
   loopAfterTurn: z.boolean().optional(),
@@ -800,7 +803,8 @@ async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): 
     if (!await browserInputAllowed(row)) return false;
     const conversationId = await target(row);
     if (conversationId && !readyForWake(conversationId)) return false;
-    const chatgptProject = !conversationId && row.projectId && row.purpose !== 'decision' && !row.lifetime && !row.branch
+    const entryProvider: ChatProvider = row.provider ?? (conversationId && isGeminiConversationId(conversationId) ? 'gemini' : 'chatgpt');
+    const chatgptProject = entryProvider === 'chatgpt' && !conversationId && row.projectId && row.purpose !== 'decision' && !row.lifetime && !row.branch
       ? (await getProject(row.projectId))?.chatgpt : undefined;
     if (chatgptProject && chatgptProject.state !== 'linked') return false;
     // This is the same last admission gate used by pendingBrowserInputs. A refusal
@@ -1260,6 +1264,7 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
     existing.origin?.kind !== 'worker' && existing.origin?.kind !== 'helper';
   const session = recoveredExactOwner ? existing : await createSession({ reservedId: entry.sessionId,
     title: userTitle(entry.text, authoredTextOf(entry)), titleSource: 'fallback',
+    ...(entry.provider ? { provider: entry.provider } : {}),
     origin: entry.branch
       ? { kind: 'desktop', fromSessionId: entry.branch.sessionId, agentId: null, task: '',
         branchOf: { conversationId: entry.branch.conversationId, messageId: entry.branch.messageId } }
@@ -1406,6 +1411,8 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const prior = current.find((entry) => entry.id === input.id);
     if (prior) {
       if (expectedChat && prior.conversationId !== expectedChat) throw new Error('Message id belongs to another conversation');
+      if (prior.opening && (prior.requestedSessionId ?? null) === input.sessionId && input.provider === undefined && prior.provider)
+        input.provider = prior.provider;
       const comparablePrior = { ...prior, sessionId: prior.opening ? prior.requestedSessionId ?? null : prior.sessionId,
         mode: scheduled ? 'auto' as const : prior.requestedMode ?? prior.mode };
       if (scheduled) {
@@ -1413,7 +1420,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
         delete comparablePrior.attachmentDelivery;
         delete comparablePrior.transportIntent;
       }
-      if (JSON.stringify(inputArgs.parse(comparablePrior)) !== JSON.stringify(input)) throw new Error('Message id already belongs to different input');
+      if (JSON.stringify(inputArgs.parse(comparablePrior)) !== JSON.stringify(inputArgs.parse(input))) throw new Error('Message id already belongs to different input');
       if (!terminal(prior)) await materializeOpening(prior);
       return { ...prior };
     }
@@ -1449,7 +1456,11 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // An explicit reviewed resend may replace a proven pre-send failure in the same
     // local chat. An ambiguous native Send still owns its receipt; never replay it.
     const retryOpening = !!(input.sessionId && requestedSession?.origin?.kind === 'desktop' && !requestedSession.conversationId &&
-      previousOpening && terminal(previousOpening) && neverAuthorized(previousOpening));
+      previousOpening && terminal(previousOpening) && deliveryProof(previousOpening) === 'not_sent');
+    if (retryOpening && previousOpening?.provider) {
+      if (input.provider && input.provider !== previousOpening.provider) throw new Error('Retry the opening in its original provider');
+      input.provider = previousOpening.provider;
+    }
     const requestedMode = input.mode;
     let toolImages: InputImage[] | undefined;
     let injectionOwner: { conversationId: string; turnId: string } | undefined;
@@ -2528,9 +2539,9 @@ async function completedStageBoundary(entry: InputEntry, current: InputEntry[]):
       row.dueAt <= Date.now() && competesForDelivery(row, session) && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
-export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
+export function pendingBrowserInputs(): Promise<Array<{ id: string; provider?: ChatProvider; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
   return serial(async () => {
-    const result: Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
+    const result: Array<{ id: string; provider?: ChatProvider; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
     const current = await load();
     const slotHeld = new Map<string, NonNullable<InputEntry['slotHold']>>();
     const scheduledPickupStarts = new Map<string, number>();
@@ -2552,7 +2563,8 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
         // A new chat of a project with a native ChatGPT Project opens in that Project and nowhere
         // else: it waits while the Project is being created or could not be, never the root.
         // A branch is made where its source chat lives in ChatGPT, never on a Project's page.
-        const chatgptProject = !conversationId && entry.projectId && entry.purpose !== 'decision' && !entry.lifetime && !entry.branch
+        const entryProvider: ChatProvider = entry.provider ?? (conversationId && isGeminiConversationId(conversationId) ? 'gemini' : 'chatgpt');
+        const chatgptProject = entryProvider === 'chatgpt' && !conversationId && entry.projectId && entry.purpose !== 'decision' && !entry.lifetime && !entry.branch
           ? (await getProject(entry.projectId))?.chatgpt : undefined;
         if (chatgptProject && chatgptProject.state !== 'linked') { pauseScheduledPickup(); continue; }
         // Chats working at once (#1694): the app's own send waits its turn; the line is kept by first wait.
@@ -2570,6 +2582,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
         const silenceTurnId = entry.silenceBoundary?.turnId ?? (end?.kind === 'turn_end' && end.outcome === 'failed' &&
           end.reason === 'thinking_failed' && end.turnId && await eligibleStageEnd(entry) === end.turnId ? end.turnId : undefined);
         result.push({ id: entry.id, conversationId,
+          ...(entry.provider ? { provider: entry.provider } : {}),
           ...(entry.recovery ? { recovery: { questionId: entry.recovery.questionId, stop: entry.silenceBoundary?.nativeBusy === true && entry.recovery.phase === 'ready' } } : {}),
           ...(silenceTurnId ? { silenceTurnId } : {}),
           ...(entry.directTurn ? { directTurn: entry.directTurn } : {}),
@@ -3589,11 +3602,12 @@ export function publishBrowserDecision(id: string, owner: string, conversationId
   });
 }
 export async function requestBrowserDecision(text: string, signal: AbortSignal, options: {
+  provider?: 'chatgpt' | 'gemini';
   lifetime?: 'temporary-planner';
   sourceSessionId?: string; conversationId?: string | null; model?: string | null;
   reasoningEffort?: InputArgs['reasoningEffort'] | null;
   publish?: (text: string) => void;
-  /** ChatGPT took the prompt (exact receipt) and it ended without an answer. */
+  /** ChatGPT/Gemini took the prompt (exact receipt) and it ended without an answer. */
   onSentUnanswered?: () => void;
 } = {}): Promise<string> {
   if (!text.trim() || text.length > MAX_CHATGPT_MESSAGE_CHARS) throw new Error('goal_context_too_large');
@@ -3627,9 +3641,10 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
         throw new Error('goal_browser_send_unconfirmed');
       }
       const entry = entrySchema.parse({ id, sessionId: null, text, mode: 'after-turn', dueAt: Date.now(),
-        // null means ChatGPT's current selection; only an omitted value gets the historical default.
-        model: options.model === undefined ? DEFAULT_HELPER_CHAT_MODEL : options.model,
-        reasoningEffort: options.reasoningEffort === undefined ? 'high' : options.reasoningEffort,
+        ...(options.provider ? { provider: options.provider } : {}),
+        // null means the provider's current selection; only an omitted value gets the historical default.
+        model: options.provider === 'gemini' ? (options.model ?? null) : options.model === undefined ? DEFAULT_HELPER_CHAT_MODEL : options.model,
+        reasoningEffort: options.provider === 'gemini' ? null : options.reasoningEffort === undefined ? 'high' : options.reasoningEffort,
         decisionSourceSessionId: options.sourceSessionId, lifetime: options.lifetime, purpose: 'decision', state: 'queued', owner: null,
         createdAt: Date.now(), conversationId: options.conversationId ?? null });
       await commit(append(current, entry));

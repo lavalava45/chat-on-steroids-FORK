@@ -427,6 +427,8 @@ function materializePackagedExtension(bundled: string, stable: string): string |
  * extension folder — so the checkout path is what answers there.
  */
 export function extensionDir(): string | null {
+  const dev = geminiDevExtensionPaths();
+  if (dev) return usablePublishedExtension(dev.stable) ? dev.stable : null;
   if (app.isPackaged) {
     const bundled = path.join(process.resourcesPath, 'extension');
     const stable = path.join(app.getPath('userData'), 'extension');
@@ -485,7 +487,46 @@ function shippedExtensionDir(): string | null {
  * that greets every extension request.
  */
 let shippedStamp: string | null | undefined;
+// Explicitly enabled only by the isolated Gemini dev launcher. Production
+// packages and regular development checkouts keep their previous behavior.
+function geminiDevExtensionPaths(): { root: string; stable: string } | null {
+  try {
+    if (app.isPackaged || process.env.CLF_GEMINI_DEV_AUTO_UPDATE !== '1' || process.env.CLF_BRIDGE_PORTS !== '3115') return null;
+    const userData = path.resolve(app.getPath('userData'));
+    const root = path.dirname(userData);
+    if (path.basename(userData) !== 'user-data' || path.basename(root) !== 'dev-gemini-3115') return null;
+    return {root, stable: path.join(root, 'extension')};
+  } catch { return null; }
+}
+
+function devCandidate(root: string, build: string): string | null {
+  if (!/^[0-9a-f]{12}$/.test(build)) return null;
+  const candidate = path.join(root, 'extension-candidates', build);
+  try {
+    if (entryKind(candidate) !== 'directory' || !validExtension(candidate)) return null;
+    if (readFileSync(path.join(candidate, 'build-stamp.txt'), 'utf8').trim() !== build) return null;
+    const manifest = JSON.parse(readFileSync(path.join(candidate, 'manifest.json'), 'utf8'));
+    if (manifest.name !== 'Chat On Steroids browser extension (Gemini Addon)') return null;
+    if (!/^const PORTS = \[3115\];$/m.test(readFileSync(path.join(candidate, 'background.js'), 'utf8'))) return null;
+    return candidate;
+  } catch { return null; }
+}
+
+function offeredDevBuild(root: string): string | null {
+  try {
+    const marker = path.join(root, 'extension-candidate.json');
+    if (entryKind(marker) !== 'file' || statSync(marker).size > 256) return null;
+    const {build} = JSON.parse(readFileSync(marker, 'utf8'));
+    if (typeof build !== 'string' || !devCandidate(root, build)) return null;
+    return build;
+  } catch { return null; }
+}
+
 export function shippedExtensionBuild(): string | null {
+  const dev = geminiDevExtensionPaths();
+  // Unlike a packaged app, an explicitly staged candidate can change without
+  // restarting Electron. The publication pointer names immutable files.
+  if (dev) return offeredDevBuild(dev.root);
   if (shippedStamp !== undefined) return shippedStamp;
   shippedStamp = null;
   try {
@@ -505,6 +546,8 @@ export function setShippedExtensionBuildForTest(stamp?: string | null): void {
 /** The build stamp of the folder Chrome loads the packaged extension from, or null. */
 export function materializedExtensionBuild(): string | null {
   try {
+    const dev = geminiDevExtensionPaths();
+    if (dev) return readFileSync(path.join(dev.stable, 'build-stamp.txt'), 'utf8').trim().slice(0, 12) || null;
     if (app?.isPackaged !== true) return null;
     return readFileSync(path.join(app.getPath('userData'), 'extension', 'build-stamp.txt'), 'utf8').trim().slice(0, 12) || null;
   } catch {
@@ -527,7 +570,7 @@ export function extensionUpdateOffer(running: string | null): { build: string } 
   try {
     if (!running) return null;
     const shipped = shippedExtensionBuild();
-    if (!shipped || running === shipped || app?.isPackaged !== true) return null;
+    if (!shipped || running === shipped || (app?.isPackaged !== true && !geminiDevExtensionPaths())) return null;
     return { build: shipped };
   } catch {
     return null;
@@ -540,6 +583,13 @@ export function prepareExtensionUpdate(running: string | null): { build: string;
   if (!offer) return null;
   let ready = false;
   try {
+    const dev = geminiDevExtensionPaths();
+    if (dev) {
+      const candidate = devCandidate(dev.root, offer.build);
+      ready = !!candidate && materializePackagedExtension(candidate, dev.stable) === dev.stable &&
+        materializedExtensionBuild() === offer.build && completeMaterializedExtension(dev.stable);
+      return {build: offer.build, ready};
+    }
     const stable = path.join(app.getPath('userData'), 'extension');
     ready = extensionDir() === stable && materializedExtensionBuild() === offer.build &&
       completeMaterializedExtension(stable);

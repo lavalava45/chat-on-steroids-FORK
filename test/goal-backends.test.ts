@@ -273,6 +273,17 @@ describe('Goal decision backends', () => {
     expect(browser.request.mock.calls[2]?.[2]).toMatchObject({ conversationId: null, lifetime: 'temporary-planner' });
     expect(fetch).not.toHaveBeenCalled();
   });
+  it('asks a Gemini Goal helper to omit habitual questions and distinguish actual tool blockers', async () => {
+    await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: true, backend: 'gemini' } });
+    const id = 'gemini-aaaa1111bbbb2222';
+    const sessionId = await recording(id, 'Audit the local copy');
+    browser.request.mockResolvedValueOnce('{"action":"continue","reply":"Check the next file"}');
+    goal.startGoalDraft({ conversationId: id, sessionId, turnId: 'gemini-final' });
+    expect((await settled(id)).stage).toBe('ready');
+    expect(browser.request.mock.calls[0]?.[0]).toContain('do not append suggested questions (Q1/Q2/Q3)');
+    expect(browser.request.mock.calls[0]?.[0]).toContain('successful tool calls');
+    expect(browser.request.mock.calls[0]?.[2]).toMatchObject({ provider: 'gemini' });
+  });
   it('accepts the decision a GPT-6 helper returns in a json code block', async () => {
     await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: true, backend: 'chatgpt' } });
     const id = 'fenced-helper';

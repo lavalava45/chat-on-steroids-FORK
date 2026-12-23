@@ -1,0 +1,973 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { webcrypto } from 'node:crypto';
+import { JSDOM } from 'jsdom';
+import { describe, expect, it, vi } from 'vitest';
+
+const DOM_SRC = fs.readFileSync(path.resolve(__dirname, '../extension/gemini-dom.js'), 'utf8');
+const DRIVER_SRC = fs.readFileSync(path.resolve(__dirname, '../extension/gemini-driver.js'), 'utf8');
+const STATE_KEY = 'cos-gemini-driver-state-v1';
+const CID_A = 'gemini-aaaa1111bbbb2222';
+const INPUT_ID = '11111111-1111-4111-8111-111111111111';
+const TAG = INPUT_ID.slice(0, 8);
+
+interface StoredState {
+  owner: string;
+  active: Record<string, unknown> | null;
+  handledTurns: string[];
+}
+
+interface CallRecord {
+  type: string;
+  payload: Record<string, unknown>;
+}
+
+function createMemoryStorage(initial?: Record<string, string>) {
+  const map = new Map<string, string>(Object.entries(initial ?? {}));
+  return {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => { map.set(k, String(v)); },
+    removeItem: (k: string) => { map.delete(k); },
+    clear: () => { map.clear(); },
+    key: (i: number) => [...map.keys()][i] ?? null,
+    get length() { return map.size; }
+  };
+}
+
+function mountDriver(opts: {
+  url: string;
+  html: string;
+  initialState?: StoredState;
+  onMessage: (type: string, payload: Record<string, unknown>, doc: Document) => unknown | Promise<unknown>;
+  onSendClick?: (doc: Document, text: string) => void;
+  nativeEditRefused?: boolean;
+}) {
+  const dom = new JSDOM(opts.html, { url: opts.url });
+  const win = dom.window as unknown as Window & typeof globalThis;
+  Object.defineProperty(win, 'crypto', { value: webcrypto });
+  const doc = win.document;
+  const storage = createMemoryStorage(
+    opts.initialState ? { [STATE_KEY]: JSON.stringify(opts.initialState) } : undefined
+  );
+  const calls: CallRecord[] = [];
+  const clickedSends: string[] = [];
+  const clickedStops: number[] = [];
+
+  const bindButtons = () => {
+    for (const btn of doc.querySelectorAll('button[data-test-id="send-button"],button[aria-label="Send message"]')) {
+      if ((btn as { __bound?: boolean }).__bound) continue;
+      (btn as { __bound?: boolean }).__bound = true;
+      btn.addEventListener('click', () => {
+        const ed = doc.querySelector('[data-test-id="prompt-input"]') as HTMLElement | null;
+        const text = ed?.textContent ?? '';
+        clickedSends.push(text);
+        opts.onSendClick?.(doc, text);
+      });
+    }
+    for (const btn of doc.querySelectorAll('button[data-test-id="stop-button"],button[aria-label*="Stop" i]')) {
+      if ((btn as { __stopBound?: boolean }).__stopBound) continue;
+      (btn as { __stopBound?: boolean }).__stopBound = true;
+      btn.addEventListener('click', () => { clickedStops.push(Date.now()); });
+    }
+  };
+  bindButtons();
+
+  let runtimeListener: ((message: Record<string, unknown>, sender: unknown, reply: (result: unknown) => void) => void) | undefined;
+  const chrome = {
+    runtime: {
+      onMessage: { addListener: (fn: typeof runtimeListener) => { runtimeListener = fn; } },
+      sendMessage: async (msg: { type: string } & Record<string, unknown>) => {
+        const { type, ...payload } = msg;
+        calls.push({ type, payload });
+        if (type === 'gemini_insert_text') {
+          if(opts.nativeEditRefused) return { ok: false, error: 'gemini_edit_transport_unavailable' };
+          let proof: unknown;
+          runtimeListener?.({ type: 'clf-gemini-edit-probe', nonce: payload.nonce, inputId: payload.inputId,
+            conversationId: payload.conversationId, owner: payload.owner }, {}, value => { proof = value; });
+          if (!(proof as { safe?: boolean } | undefined)?.safe) return { ok: false, error: 'gemini_edit_ownership_changed' };
+          const editor = doc.querySelector<HTMLElement>('[data-test-id="prompt-input"]')!;
+          editor.textContent = String(payload.text);
+          editor.dispatchEvent(new win.InputEvent('input', { bubbles: true }));
+          return { ok: true };
+        }
+        return await opts.onMessage(type, payload, doc);
+      }
+    }
+  };
+
+  let intervalCb: (() => void) | null = null;
+  const fastTimeout = (fn: () => void, ms?: number) => {
+    // Keep polling tight in tests so deliverAndConfirm loops finish quickly without real waits.
+    return setTimeout(fn, Math.min(ms ?? 0, 1));
+  };
+  const fakeInterval = (fn: () => void) => {
+    intervalCb = fn;
+    return 1;
+  };
+
+  const sandbox = vm.createContext({
+    globalThis: win,
+    window: win,
+    self: win,
+    top: win,
+    document: doc,
+    location: win.location,
+    sessionStorage: storage,
+    chrome,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    Event: win.Event,
+    InputEvent: win.InputEvent,
+    DataTransfer: win.DataTransfer,
+    File: win.File,
+    setTimeout: fastTimeout,
+    clearTimeout,
+    setInterval: fakeInterval,
+    clearInterval: () => {}
+  });
+
+  vm.runInContext(DOM_SRC, sandbox);
+  vm.runInContext(DRIVER_SRC, sandbox);
+
+  const flush = async (ticks = 12) => {
+    for (let i = 0; i < ticks; i++) await new Promise(r => setTimeout(r, 4));
+  };
+
+  const runNextTick = async (ticks = 12) => {
+    bindButtons();
+    intervalCb?.();
+    await flush(ticks);
+  };
+
+  const readState = (): StoredState | null => {
+    const raw = storage.getItem(STATE_KEY);
+    return raw ? JSON.parse(raw) as StoredState : null;
+  };
+
+  const wake = (message: Record<string, unknown>) => {
+    let response: unknown;
+    runtimeListener?.(message, {}, result => { response = result; });
+    return response;
+  };
+  return { doc, win, calls, clickedSends, clickedStops, flush, runNextTick, readState, storage, wake };
+}
+
+function appendUser(doc: Document, text: string) {
+  // The accepted native Send consumes just its own composer draft.
+  const editor = doc.querySelector('[data-test-id="prompt-input"]');
+  if (editor?.textContent === text) editor.textContent = '';
+  const s = doc.createElement('section');
+  s.setAttribute('data-test-id', 'user-query');
+  const d = doc.createElement('div');
+  d.setAttribute('data-testid', 'user-prompt-content');
+  d.textContent = text;
+  s.appendChild(d);
+  doc.body.appendChild(s);
+}
+
+function appendModel(doc: Document, turnId: string, text: string, status = 'settled') {
+  const s = doc.createElement('section');
+  s.setAttribute('data-test-id', 'model-response');
+  s.setAttribute('data-turn-status', status);
+  const d = doc.createElement('div');
+  d.setAttribute('data-model-response-turn-id', turnId);
+  d.textContent = text;
+  s.appendChild(d);
+  doc.body.appendChild(s);
+}
+
+const BASE_COMPOSER = `
+  <div data-test-id="prompt-input" contenteditable="true"></div>
+  <button data-test-id="send-button">Send</button>
+`;
+
+describe('extension/gemini-driver.js (fail-first regressions)', () => {
+  it('reports the exact native Gemini picker for an owned chat without invoking the ChatGPT catalog', async () => {
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<button data-test-id="bard-mode-menu-button">Gemini Pro</button></body>`,
+      initialState: {owner:'gem-owner-1', handledTurns:[], active:{inputId:INPUT_ID,conversationId:CID_A,purpose:'user',ackDone:true,stopped:true}},
+      onMessage: () => ({ ok: true, status: 200, data: { ok: true } }) });
+    await drv.flush(20);
+    await drv.runNextTick(10);
+    const seen = drv.calls.filter(call => call.type === 'gemini_events' && JSON.stringify(call.payload).includes('model_selection'));
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.payload.events).toMatchObject([{ kind: 'model_selection', model: 'Gemini Pro' }]);
+    expect(drv.clickedSends).toHaveLength(0);
+  });
+  it('holds completed large receipts before Send when the file picker is absent, rather than marking a click uncertain', async () => {
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222', html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_large">Tool request</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, sentEcho: true, ackDone: true,
+        activeTurnId: 'r_large', pendingTurnId: 'r_large', pendingResult: true, resultDeliveryPending: false,
+        pendingCalls: [{ callId: 'call_large', tool: 'read', surface: 'core' }]
+      } },
+      onMessage: (type, payload) => type === 'gemini_tool_step' && payload.action === 'recover'
+        ? { ok: true, status: 200, data: { status: 'completed', tool: 'read', surface: 'core', result: { content: [{ type: 'text', text: 'x'.repeat(40_000) }] } } }
+        : type === 'gemini_upload_result' ? { ok: false, error: 'gemini_file_chooser_unconfirmed' }
+        : { ok: true, status: 200, data: {} }
+    });
+    await drv.flush(20);
+    expect(drv.readState()?.active).toMatchObject({ pendingResult: true, resultDeliveryPending: false, uncertain: false, preparationFailed: true, lastError: 'gemini_file_chooser_unconfirmed' });
+    expect(drv.clickedSends).toHaveLength(0);
+    const count = drv.calls.filter(c => c.type === 'gemini_tool_step').length;
+    await drv.runNextTick(15);
+    expect(drv.calls.filter(c => c.type === 'gemini_tool_step')).toHaveLength(count);
+    expect(drv.calls.some(c => c.type === 'gemini_events' && JSON.stringify(c.payload).includes('gemini_file_chooser_unconfirmed'))).toBe(true);
+    expect(drv.calls.filter(c => c.type === 'gemini_upload_result')).toHaveLength(1);
+    expect(drv.wake({ type: 'clf-gemini-driver-ping' })).toMatchObject({ deliveryUnsafe: false, busy: false });
+  });
+  it('sends a large recovered receipt once after the exact native attachment chip appears', async () => {
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_large">Tool request</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, sentEcho: true, ackDone: true,
+        activeTurnId: 'r_large', pendingTurnId: 'r_large', pendingResult: true, resultDeliveryPending: false,
+        pendingCalls: [{ callId: 'call_large', tool: 'read', surface: 'core' }]
+      } },
+      onMessage: (type, payload, doc) => {
+        if (type === 'gemini_tool_step' && payload.action === 'recover')
+          return { ok: true, status: 200, data: { status: 'completed', tool: 'read', surface: 'core', result: { content: [{ type: 'text', text: 'x'.repeat(40_000) }] } } };
+        if (type === 'gemini_upload_result') {
+          const chip = doc.createElement('span');
+          chip.textContent = String(payload.filename);
+          doc.querySelector('#composer')!.append(chip);
+          return { ok: true };
+        }
+        return { ok: true, status: 200, data: {} };
+      },
+      onSendClick: (doc, text) => {
+        appendUser(doc, text);
+        const chip = doc.createElement('span');
+        chip.textContent = 'cos-result-11111111-r_large.txt';
+        doc.querySelectorAll('section[data-test-id="user-query"]').item(0).append(chip);
+      }
+    });
+    await drv.flush(30);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.clickedSends[0]).toContain('cos-result-11111111-r_large.txt');
+    expect(drv.calls.filter(c => c.type === 'gemini_tool_step').map(c => c.payload.action)).toEqual(['recover']);
+    expect(drv.readState()?.active?.pendingResult).toBe(false);
+  });
+  it('does NOT clear pendingResult when deliverAndConfirm returns false during reload recovery', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      initialState: {
+        owner: 'gem-owner-1',
+        active: {
+          inputId: INPUT_ID,
+          conversationId: CID_A,
+          purpose: 'user',
+          tag: TAG,
+          echoPrefix: `COS-TASK ${TAG}`,
+          baselineSectionCount: 0,
+          baselineUserQueryCount: 0,
+          baselineTurnId: null,
+          sentEcho: true,
+          deliveryPending: false,
+          ackDone: true,
+          turnStarted: true,
+          activeTurnId: 'r_tool_turn_1',
+          pendingTurnId: 'r_tool_turn_1',
+          pendingCalls: [{ callId: 'call_read_1', tool: 'read', surface: 'core' }],
+          pendingResult: true,
+          resultEchoPrefix: null,
+          resultDeliveryPending: false,
+          uncertain: false,
+          stopped: false
+        },
+        handledTurns: []
+      },
+      // Simulate send click succeeding in DOM without any user-query echo ever appearing.
+      onSendClick: () => {},
+      onMessage: (type, payload) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: {} };
+        if (type === 'gemini_tool_step' && payload.action === 'recover') {
+          return { ok: true, status: 200, data: { status: 'completed', tool: 'read', surface: 'core', result: { content: [{ type: 'text', text: 'ok' }] } } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+
+    await vi.waitFor(() => {
+      const state = drv.readState();
+      expect(state?.active?.uncertain).toBe(true);
+    }, { timeout: 3000, interval: 10 });
+    // It should have attempted recovery (NOT dispatch) and clicked send once.
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step' && c.payload.action === 'dispatch')).toBe(false);
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step' && c.payload.action === 'recover')).toBe(true);
+    expect(drv.clickedSends).toHaveLength(1);
+
+    // Unconfirmed echo MUST keep pendingResult === true and halt as uncertain (never falsely cleared!).
+    const state = drv.readState();
+    expect(state?.active?.pendingResult).toBe(true);
+    expect(state?.active?.resultDeliveryPending).toBe(true);
+    expect(state?.active?.uncertain).toBe(true);
+    expect(drv.wake({ type: 'clf-gemini-driver-ping' })).toMatchObject({ deliveryUnsafe: true, busy: true });
+
+    // A subsequent tick MUST NOT click send again while echo is still missing.
+    await drv.runNextTick(15);
+    expect(drv.clickedSends).toHaveLength(1);
+  });
+
+  it('does NOT re-click send after reload when resultDeliveryPending is already true and echo is absent, and clears once echo hydrates', async () => {
+    const resultPrefix = `COS-TOOL-RESULT ${TAG} r_tool_turn_1`;
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      initialState: {
+        owner: 'gem-owner-1',
+        active: {
+          inputId: INPUT_ID,
+          conversationId: CID_A,
+          purpose: 'user',
+          tag: TAG,
+          echoPrefix: `COS-TASK ${TAG}`,
+          baselineSectionCount: 0,
+          baselineUserQueryCount: 0,
+          baselineTurnId: null,
+          sentEcho: true,
+          deliveryPending: false,
+          ackDone: true,
+          turnStarted: true,
+          activeTurnId: 'r_tool_turn_1',
+          pendingTurnId: 'r_tool_turn_1',
+          pendingCalls: [{ callId: 'call_patch_1', tool: 'apply_patch', surface: 'core' }],
+          pendingResult: true,
+          resultEchoPrefix: resultPrefix,
+          resultDeliveryPending: true,
+          uncertain: false,
+          stopped: false
+        },
+        handledTurns: []
+      },
+      onMessage: (type) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: {} };
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+
+    await drv.flush(15);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step')).toBe(false);
+    expect(drv.readState()?.active?.pendingResult).toBe(true);
+    expect(drv.readState()?.active?.uncertain).toBe(true);
+
+    // Now simulate Gemini hydrating the confirmed tool-result message later.
+    appendUser(drv.doc, `${resultPrefix}\n{"results":[]}`);
+    await drv.runNextTick(15);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.readState()?.active?.pendingResult).toBe(false);
+    expect(drv.readState()?.active?.resultDeliveryPending).toBe(false);
+    expect(drv.readState()?.active?.uncertain).toBe(false);
+    expect(drv.readState()?.handledTurns).toContain('r_tool_turn_1');
+  });
+
+  it('answers the recorder recovery ping without dispatching or sending anything', async () => {
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onMessage: type => type === 'register_document' ? { ok: true } : { ok: true, data: { nextInputId: null } }
+    });
+    await drv.flush();
+    const before = drv.calls.length;
+    expect(drv.wake({ type: 'clf-gemini-driver-ping' })).toEqual({ ok: true, geminiDriverVersion: 1, busy: false, deliveryUnsafe: false });
+    expect(drv.calls).toHaveLength(before);
+    expect(drv.clickedSends).toHaveLength(0);
+  });
+
+  it('wakes an exact Gemini tab on the native desktop-input offer without waiting for its interval', async () => {
+    let offered = false;
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: (type) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: { nextInputId: offered ? INPUT_ID : null } };
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, conversationId: CID_A, purpose: 'user', text: 'queued message' } } };
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(15);
+    offered = true;
+    drv.wake({ type: 'clf-desktop-input', id: INPUT_ID, conversationId: 'gemini-other1234' });
+    await drv.flush(10);
+    expect(drv.clickedSends).toHaveLength(0);
+    drv.wake({ type: 'clf-desktop-input', id: INPUT_ID, conversationId: CID_A });
+    await drv.flush(15);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.calls.filter(c => c.type === 'gemini_claim')).toHaveLength(1);
+  });
+
+  it('waits for the Gemini composer to mount before claiming a queued cold opening', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: '<!doctype html><body></body>',
+      onSendClick: (doc, text) => { appendUser(doc, text); doc.defaultView!.history.replaceState(null, '', '/app/aaaa1111bbbb2222'); },
+      onMessage: (type) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'new task' } } };
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(15);
+    expect(drv.calls.filter(c => c.type === 'gemini_claim')).toHaveLength(0);
+    expect(drv.calls.filter(c => c.type === 'gemini_fail')).toHaveLength(0);
+    drv.doc.body.insertAdjacentHTML('beforeend', BASE_COMPOSER);
+    await drv.runNextTick(15);
+    expect(drv.calls.filter(c => c.type === 'gemini_claim')).toHaveLength(1);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(1);
+    expect(drv.calls.find(c => c.type === 'gemini_claim')?.payload.requiresAuthorization).toBe(true);
+    expect(drv.calls.findIndex(c => c.type === 'gemini_authorize')).toBeLessThan(drv.calls.findIndex(c => c.type === 'gemini_ack'));
+  });
+
+  it('never clicks Send when Gemini opening authorization is refused', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'not yet' } } }
+        : type === 'gemini_authorize' ? { ok: true, status: 200, data: { ok: false } } : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(20);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toBe('gemini_send_authority_withdrawn');
+  });
+  it('preserves a stale failed draft instead of merging old and new COS tags', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div data-test-id="prompt-input" contenteditable="true">COS-TASK e8dfb9f2 old unsent text</div><button data-test-id="send-button">Send</button></body>`,
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'new task' } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(20);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.doc.querySelector('[data-test-id="prompt-input"]')?.textContent).toContain('COS-TASK e8dfb9f2');
+    expect(drv.calls.some(c => c.type === 'gemini_authorize')).toBe(false);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toBe('gemini_existing_draft');
+  });
+  it('never authorizes Send or falls back to a DOM write when native insertion cannot obtain its transport', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`, nativeEditRefused: true,
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'new task' } } }
+        : { ok: true, status: 200, data: { ok: true } } });
+    await drv.flush(20);
+    expect(drv.calls.filter(c => c.type === 'gemini_insert_text')).toHaveLength(1);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_authorize')).toBe(false);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toBe('gemini_edit_transport_unavailable');
+    expect(drv.doc.querySelector('[data-test-id="prompt-input"]')?.textContent).toBe('');
+  });
+  it('refuses to send when the editor inserts reordered text from a prior draft', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`, html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onMessage: (type, _payload, doc) => {
+        if (type === 'gemini_claim') {
+          const editor = doc.querySelector('[data-test-id="prompt-input"]')!;
+          editor.addEventListener('input', () => { editor.textContent = 'COS-FINISH 11111111 COS-TASK e8dfb9f2 old text'; }, { once: true });
+          return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'new task' } } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(35);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_authorize')).toBe(false);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toBe('gemini_send_draft_changed');
+  });
+
+  it('allows an ordinary new-chat send when Gemini remounts and reflows the composer during insertion', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => { appendUser(doc, text); doc.defaultView!.history.replaceState(null, '', '/app/aaaa1111bbbb2222'); },
+      onMessage: (type, _payload, doc) => {
+        if (type === 'gemini_claim') {
+          const editor = doc.querySelector('[data-test-id="prompt-input"]')!;
+          editor.addEventListener('input', () => {
+            const next = editor.cloneNode(true) as HTMLElement;
+            next.textContent = editor.textContent!.replace(/\n/g, '\n\n');
+            editor.replaceWith(next);
+          }, { once: true });
+          return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'new task' } } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(35);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.calls.filter(c => c.type === 'gemini_fail')).toHaveLength(0);
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(1);
+  });
+
+  it('ignores a stale pre-existing model response when a new input is claimed (executor and decision)', async () => {
+    // Existing settled response from an OLD turn already sits in DOM.
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
+      html: `<!doctype html><body>
+        ${BASE_COMPOSER}
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">old question</div></section>
+        <section data-test-id="model-response" data-turn-status="settled">
+          <div data-model-response-turn-id="r_old_stale_turn">COS-FINISH ${TAG}\nstale answer</div>
+        </section>
+      </body>`,
+      onSendClick: (doc, text) => {
+        // Only echo the user prompt; model has NOT replied yet!
+        appendUser(doc, text);
+      },
+      onMessage: (type) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_claim') {
+          return { ok: true, status: 200, data: { input: { id: INPUT_ID, conversationId: CID_A, purpose: 'user', text: 'new task' } } };
+        }
+        if (type === 'gemini_ack') return { ok: true, status: 200, data: { ok: true } };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: { nextInputId: INPUT_ID } };
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+
+    await drv.flush(15);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(true);
+
+    // Next tick: old stale model-response is still visible (before Gemini creates the new turn).
+    await drv.runNextTick(15);
+    expect(drv.calls.some(c => c.type === 'gemini_events')).toBe(false);
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step')).toBe(false);
+    expect(drv.readState()?.active).not.toBeNull();
+
+    // Only once a strictly NEW model response appears does the driver record completion.
+    appendModel(drv.doc, 'r_new_real_turn', `COS-FINISH ${TAG}\nreal fresh answer`);
+    await drv.runNextTick(15);
+    const ev = drv.calls.find(c => c.type === 'gemini_events' && Array.isArray(c.payload.events) && (c.payload.events as Array<{ kind: string }>).some(e => e.kind === 'turn_end'));
+    expect(ev).toBeDefined();
+    expect(JSON.stringify(ev?.payload)).toContain('real fresh answer');
+    expect(drv.readState()?.active).toBeNull();
+  });
+
+  it('accepts the next response already hydrated when a tool result is confirmed, without re-running the first call', async () => {
+    const resultPrefix = `COS-TOOL-RESULT ${TAG} r_first_tool`;
+    const dispatched: string[] = [];
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK ${TAG} fix</div></section>
+        <section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_first_tool">COS-TOOL-CALL ${TAG} {"tool":"read","args":{},"callId":"call_first"}</div></section>
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">${resultPrefix} {"results":[]}</div></section>
+        <section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_second_tool">COS-TOOL-CALL ${TAG} {"tool":"read","args":{},"callId":"call_second"}</div></section>
+      </body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, echoPrefix: `COS-TASK ${TAG}`,
+        baselineSectionCount: 0, baselineUserQueryCount: 0, baselineTurnId: null,
+        sentEcho: true, deliveryPending: false, ackDone: true, turnStarted: true, activeTurnId: 'r_first_tool',
+        pendingTurnId: 'r_first_tool', pendingCalls: [{ callId: 'call_first', tool: 'read', surface: 'core' }],
+        pendingResult: true, resultEchoPrefix: resultPrefix, resultDeliveryPending: true, uncertain: false, stopped: false
+      } },
+      onMessage: (type, payload) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: {} };
+        if (type === 'gemini_tool_step' && payload.action === 'dispatch') dispatched.push(String(payload.callId));
+        return { ok: true, status: 200, data: { ok: true, tool: 'read', surface: 'core', result: { content: [] } } };
+      },
+      onSendClick: (doc, text) => appendUser(doc, text)
+    });
+    await drv.flush(15);
+    expect(drv.readState()?.handledTurns).toContain('r_first_tool');
+    await drv.runNextTick(15);
+    expect(dispatched).toEqual(['call_second']);
+    expect(drv.clickedSends).toHaveLength(1);
+  });
+
+  it('picks up the native Goal helper draft for the exact finished Gemini turn and sends it once', async () => {
+    const turn = 'r_finished_step';
+    const token = 'goal-ready-test';
+    let pending = false, drafting = false, acked = false;
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK ${TAG} audit</div></section>
+        <section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="${turn}">I read the file but have not fixed it.</div></section>
+      </body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, echoPrefix: `COS-TASK ${TAG}`,
+        baselineSectionCount: 0, baselineUserQueryCount: 0, baselineTurnId: null,
+        sentEcho: true, deliveryPending: false, ackDone: true, turnStarted: true, activeTurnId: turn,
+        pendingResult: false, uncertain: false, stopped: false
+      } },
+      onMessage: (type, payload) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: { pendingTools: 0, goal: {
+          enabled: true, hasKey: true, pending: pending && !acked ? { turnId: turn } : null,
+          draft: drafting && !acked ? { turnId: turn, token, stage: 'ready', reply: 'Patch the proven bug.' } : null
+        } } };
+        if (type === 'gemini_events' && JSON.stringify(payload).includes('goalEligible')) pending = true;
+        if (type === 'gemini_goal_draft') { expect(payload.turnId).toBe(turn); drafting = true; }
+        if (type === 'gemini_goal_ack') { expect(payload.token).toBe(token); acked = true; return { ok: true, status: 200, data: { acknowledged: true } }; }
+        return { ok: true, status: 200, data: { ok: true } };
+      },
+      onSendClick: (doc, text) => appendUser(doc, text)
+    });
+    await drv.flush(15);
+    expect(pending).toBe(true);
+    await drv.runNextTick(15);
+    expect(drafting).toBe(true);
+    await drv.runNextTick(15);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.clickedSends[0]).toContain('Patch the proven bug.');
+    expect(drv.clickedSends[0]).toContain('do not append follow-up or suggested questions (Q1/Q2/Q3)');
+    await drv.runNextTick(15);
+    expect(acked).toBe(true);
+    await drv.runNextTick(15);
+    expect(drv.clickedSends).toHaveLength(1);
+  });
+
+  it('refuses cross-chat navigation while bound to another conversation', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app/cccc3333dddd4444`,
+      html: `<!doctype html><body>
+        ${BASE_COMPOSER}
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK ${TAG} hello</div></section>
+        <section data-test-id="model-response" data-turn-status="settled">
+          <div data-model-response-turn-id="r_wrong_chat_1">COS-FINISH ${TAG}\nwrong chat</div>
+        </section>
+      </body>`,
+      initialState: {
+        owner: 'gem-owner-1',
+        active: {
+          inputId: INPUT_ID,
+          conversationId: CID_A,
+          purpose: 'user',
+          tag: TAG,
+          echoPrefix: `COS-TASK ${TAG}`,
+          baselineSectionCount: 0,
+          baselineUserQueryCount: 0,
+          baselineTurnId: null,
+          sentEcho: true,
+          deliveryPending: false,
+          ackDone: true,
+          turnStarted: false,
+          activeTurnId: null,
+          pendingTurnId: null,
+          pendingCalls: [],
+          pendingResult: false,
+          resultEchoPrefix: null,
+          resultDeliveryPending: false,
+          uncertain: false,
+          stopped: false
+        },
+        handledTurns: []
+      },
+      onMessage: (type) => {
+        if (type === 'register_document') return { ok: true };
+        return { ok: true };
+      }
+    });
+
+    await drv.flush(15);
+    expect(drv.calls.some(c => c.type === 'gemini_events')).toBe(false);
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step')).toBe(false);
+    expect(drv.clickedSends).toHaveLength(0);
+  });
+
+  it('honors COS /activity stopTurn contract and halts tool batch without emitting turn_end completed', async () => {
+    const dispatched: string[] = [];
+    let stopActive = false;
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
+      html: `<!doctype html><body>
+        ${BASE_COMPOSER}
+        <button data-test-id="stop-button" hidden>Stop</button>
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK ${TAG} audit</div></section>
+        <section data-test-id="model-response" data-turn-status="settled">
+          <div data-model-response-turn-id="r_stop_turn_1">\`\`\`json\nCOS-TOOL-CALL ${TAG} {"calls":[{"tool":"read","args":{"paths":["/p/a.ts"]},"callId":"call_s1"},{"tool":"apply_patch","args":{"patch":"x"},"callId":"call_s2"}]}\n\`\`\`</div>
+        </section>
+      </body>`,
+      initialState: {
+        owner: 'gem-owner-1',
+        active: {
+          inputId: INPUT_ID,
+          conversationId: CID_A,
+          purpose: 'user',
+          tag: TAG,
+          echoPrefix: `COS-TASK ${TAG}`,
+          baselineSectionCount: 0,
+          baselineUserQueryCount: 0,
+          baselineTurnId: null,
+          sentEcho: true,
+          deliveryPending: false,
+          ackDone: true,
+          turnStarted: true,
+          activeTurnId: 'r_stop_turn_1',
+          pendingTurnId: null,
+          pendingCalls: [],
+          pendingResult: false,
+          resultEchoPrefix: null,
+          resultDeliveryPending: false,
+          uncertain: false,
+          stopped: false
+        },
+        handledTurns: []
+      },
+      onMessage: (type, payload, doc) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') {
+          return { ok: true, status: 200, data: stopActive ? { stopTurn: { turnId: 'r_stop_turn_1', userMessageId: null } } : {} };
+        }
+        if (type === 'gemini_tool_step' && payload.action === 'dispatch') {
+          dispatched.push(String(payload.callId));
+          // Stop arrives right after the first call completes and Stop button is visible.
+          stopActive = true;
+          doc.querySelector('[data-test-id="stop-button"]')?.removeAttribute('hidden');
+          return { ok: true, status: 200, data: { ok: true, tool: payload.tool, surface: 'core', result: { content: [{ type: 'text', text: 'data' }] } } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+
+    await drv.flush(20);
+    expect(dispatched).toEqual(['call_s1']);
+    expect(drv.clickedStops.length).toBeGreaterThanOrEqual(1);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.readState()?.active?.stopped).toBe(true);
+    expect(drv.calls.some(c => c.type === 'gemini_events' && JSON.stringify(c.payload).includes('turn_end'))).toBe(false);
+  });
+
+  it('halts immediately on operation_uncertain without executing later calls in batch', async () => {
+    const dispatched: string[] = [];
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
+      html: `<!doctype html><body>
+        ${BASE_COMPOSER}
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK ${TAG} fix</div></section>
+        <section data-test-id="model-response" data-turn-status="settled">
+          <div data-model-response-turn-id="r_unc_turn_1">\`\`\`json\nCOS-TOOL-CALL ${TAG} {"calls":[{"tool":"apply_patch","args":{"patch":"a"},"callId":"call_u1"},{"tool":"exec_command","args":{"cmd":"node --test"},"callId":"call_u2"}]}\n\`\`\`</div>
+        </section>
+      </body>`,
+      initialState: {
+        owner: 'gem-owner-1',
+        active: {
+          inputId: INPUT_ID,
+          conversationId: CID_A,
+          purpose: 'user',
+          tag: TAG,
+          echoPrefix: `COS-TASK ${TAG}`,
+          baselineSectionCount: 0,
+          baselineUserQueryCount: 0,
+          baselineTurnId: null,
+          sentEcho: true,
+          deliveryPending: false,
+          ackDone: true,
+          turnStarted: true,
+          activeTurnId: 'r_unc_turn_1',
+          pendingTurnId: null,
+          pendingCalls: [],
+          pendingResult: false,
+          resultEchoPrefix: null,
+          resultDeliveryPending: false,
+          uncertain: false,
+          stopped: false
+        },
+        handledTurns: []
+      },
+      onMessage: (type, payload) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: {} };
+        if (type === 'gemini_tool_step' && payload.action === 'dispatch') {
+          dispatched.push(String(payload.callId));
+          return { ok: false, status: 409, data: { error: 'operation_uncertain', message: 'crash' } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+
+    await drv.flush(20);
+    expect(dispatched).toEqual(['call_u1']);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.readState()?.active?.uncertain).toBe(true);
+    expect(drv.readState()?.active?.pendingResult).toBe(true);
+  });
+
+  it.each(['completed', 'uncertain'] as const)('recovers an exact receipt after a transport timeout without replay (%s)', async receiptStatus => {
+    const operations: string[] = [];
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: (type, payload) => {
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: { nextInputId: INPUT_ID } };
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, conversationId: CID_A, purpose: 'user', text: 'run tests' } } };
+        if (type === 'gemini_tool_step') {
+          operations.push(`${payload.action}:${payload.callId}`);
+          if (payload.action === 'dispatch') return { ok: false, status: 0, error: 'the app took too long to answer', retryable: true };
+          return { ok: receiptStatus === 'completed', status: receiptStatus === 'completed' ? 200 : 409,
+            data: { status: receiptStatus, tool: 'exec_command', surface: 'core', result: { content: [{ type: 'text', text: 'Process running with session ID 36061' }] } } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(15);
+    appendModel(drv.doc, 'r_timeout_1', `COS-TOOL-CALL ${TAG} {"tool":"exec_command","args":{"cmd":"node --test"},"callId":"call_timeout"}`);
+    await drv.runNextTick(20);
+    expect(operations).toEqual(['dispatch:call_timeout', 'recover:call_timeout']);
+    if (receiptStatus === 'completed') {
+      expect(drv.clickedSends).toHaveLength(2);
+      expect(drv.clickedSends[1]).toContain('Process running with session ID 36061');
+      expect(drv.clickedSends[1]).not.toContain('the app took too long to answer');
+      expect(drv.readState()?.active?.pendingResult).toBe(false);
+    } else {
+      expect(drv.clickedSends).toHaveLength(1);
+      expect(drv.readState()?.active?.pendingResult).toBe(true);
+      expect(drv.readState()?.active?.uncertain).toBe(true);
+    }
+  });
+
+  it('completes an autonomous multi-turn tool loop (read -> patch+test -> COS-FINISH) with zero manual refresh', async () => {
+    const dispatched: string[] = [];
+    const events: unknown[] = [];
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => {
+        appendUser(doc, text);
+      },
+      onMessage: (type, payload) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_activity') return { ok: true, status: 200, data: { nextInputId: INPUT_ID } };
+        if (type === 'gemini_claim') {
+          return { ok: true, status: 200, data: { input: { id: INPUT_ID, conversationId: CID_A, purpose: 'user', text: 'find and fix bug' } } };
+        }
+        if (type === 'gemini_ack') return { ok: true, status: 200, data: { ok: true } };
+        if (type === 'gemini_events') { events.push(payload.events); return { ok: true, status: 200, data: { ok: true } }; }
+        if (type === 'gemini_tool_step' && payload.action === 'dispatch') {
+          dispatched.push(`${payload.turnId}:${payload.tool}`);
+          return { ok: true, status: 200, data: { ok: true, tool: payload.tool, surface: 'core', result: { content: [{ type: 'text', text: 'ok' }] } } };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+
+    // Claim + send initial prompt.
+    await drv.flush(15);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.clickedSends[0]).toContain('do not append follow-up or suggested questions (Q1/Q2/Q3)');
+
+    // Turn 1: model requests read.
+    appendModel(drv.doc, 'r_loop_1', `\`\`\`json\nCOS-TOOL-CALL ${TAG} {"tool":"read","args":{"paths":["/fixture/src/stats.cjs"]},"callId":"call_l1"}\n\`\`\``);
+    await drv.runNextTick(20);
+    expect(dispatched).toEqual(['r_loop_1:read']);
+    expect(drv.clickedSends).toHaveLength(2);
+    expect(drv.clickedSends[1]).toContain('do not append follow-up or suggested questions (Q1/Q2/Q3)');
+    expect(drv.readState()?.active?.pendingResult).toBe(false);
+
+    // Turn 2: model requests apply_patch + exec_command.
+    appendModel(drv.doc, 'r_loop_2', `\`\`\`json\nCOS-TOOL-CALL ${TAG} {"calls":[{"tool":"apply_patch","args":{"patch":"p"},"callId":"call_l2"},{"tool":"exec_command","args":{"cmd":"node --test"},"callId":"call_l3"}]}\n\`\`\``);
+    await drv.runNextTick(20);
+    expect(dispatched).toEqual(['r_loop_1:read', 'r_loop_2:apply_patch', 'r_loop_2:exec_command']);
+    expect(drv.clickedSends).toHaveLength(3);
+
+    // Turn 3: model finishes cleanly.
+    appendModel(drv.doc, 'r_loop_3', `COS-FINISH ${TAG}\nFixed bug and verified tests pass.`);
+    await drv.runNextTick(20);
+    expect(drv.readState()?.active).toBeNull();
+    const flat = events.flat() as Array<{ kind: string; text?: string; outcome?: string }>;
+    expect(flat.some(e => e.kind === 'assistant_message' && e.text === 'Fixed bug and verified tests pass.')).toBe(true);
+    expect(flat.some(e => e.kind === 'turn_end' && e.outcome === 'completed')).toBe(true);
+  });
+
+  it('reads the fresh helper JSON Code view instead of sending visual Tree chrome', async () => {
+    const answered: string[] = [];
+    const decision = '{"action":"continue","reply":"Продолжи аудит."}';
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: (type, payload) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'decision', text: 'Decide next step' } } };
+        if (type === 'gemini_answer') answered.push(String(payload.response));
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(15);
+    appendModel(drv.doc, 'r_tree', '');
+    const body = drv.doc.querySelector('[data-model-response-turn-id="r_tree"]')!;
+    body.innerHTML = '<div>JSON <button role="tab" aria-selected="true">Tree</button><button role="tab" aria-selected="false">Code</button><div class="tree">search collapse_content Copy path action : "continue" Copy path reply : "Продолжи аудит."</div></div>';
+    let switches = 0;
+    body.querySelectorAll('button')[1]!.addEventListener('click', () => {
+      switches++;
+      body.innerHTML = '<div>JSON Tree Code content_copy<pre><code></code></pre></div>';
+      body.querySelector('code')!.textContent = decision;
+    });
+    await drv.runNextTick(15);
+    await drv.runNextTick(15);
+    expect(switches).toBe(1);
+    expect(answered).toEqual([decision]);
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step')).toBe(false);
+  });
+
+  it('decision helper ignores stale response, never calls tools, and returns fresh answer via gemini_answer', async () => {
+    let answered: string | null = null;
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>
+        ${BASE_COMPOSER}
+        <section data-test-id="user-query"><div data-testid="user-prompt-content">old helper prompt</div></section>
+        <section data-test-id="model-response" data-turn-status="settled">
+          <div data-model-response-turn-id="r_old_h">{"action":"continue","reply":"STALE"}</div>
+        </section>
+      </body>`,
+      onSendClick: (doc, text) => {
+        appendUser(doc, text);
+      },
+      onMessage: (type, payload) => {
+        if (type === 'register_document') return { ok: true };
+        if (type === 'gemini_claim') {
+          return { ok: true, status: 200, data: { input: { id: INPUT_ID, conversationId: null, purpose: 'decision', text: 'Decide next step for Goal' } } };
+        }
+        if (type === 'gemini_ack') return { ok: true, status: 200, data: { ok: true } };
+        if (type === 'gemini_answer') { answered = String(payload.response); return { ok: true, status: 200, data: { ok: true } }; }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+
+    await drv.flush(15);
+    expect(drv.clickedSends).toHaveLength(1);
+
+    // Old settled reply must NOT be returned.
+    await drv.runNextTick(15);
+    expect(answered).toBeNull();
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step')).toBe(false);
+
+    // Fresh response arrives -> answered cleanly, still zero tool calls.
+    appendModel(drv.doc, 'r_new_h', '```json\n{"action":"stop","reply":"Verified complete."}\n```');
+    await drv.runNextTick(15);
+    expect(answered).toContain('Verified complete.');
+    expect(drv.calls.some(c => c.type === 'gemini_tool_step')).toBe(false);
+    expect(drv.readState()?.active).toBeNull();
+    // The native retirement offer can close only this completed decision's
+    // unchanged document, not an ordinary Gemini chat or a later user draft.
+    const owner = drv.readState()!.owner;
+    const close = { type: 'clf-close-temporary-planner', id: INPUT_ID, owner };
+    // Native Gemini clears the composer when it accepts the helper prompt;
+    // the mock send button only appended the echo above.
+    drv.doc.querySelector('[data-test-id="prompt-input"]')!.textContent = '';
+    (drv.doc.querySelector('[data-test-id="send-button"]') as HTMLButtonElement).disabled = true;
+    expect(drv.wake(close)).toMatchObject({ safe: true });
+    expect(drv.wake({ ...close, owner: 'another-owner' })).toMatchObject({ safe: false });
+    drv.doc.querySelector('[data-test-id="prompt-input"]')!.textContent = 'A personal draft';
+    expect(drv.wake(close)).toMatchObject({ safe: false });
+    drv.doc.querySelector('[data-test-id="prompt-input"]')!.textContent = '';
+    appendUser(drv.doc, 'A later personal request');
+    expect(drv.wake(close)).toMatchObject({ safe: false });
+  });
+});

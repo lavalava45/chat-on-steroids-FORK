@@ -183,3 +183,30 @@ it.each([false, true].flatMap(retry => ['cancel', 'shutdown', 'claimed', 'none']
     if (action === 'claimed') expect(ports.rows[0]?.state).toBe('browser');
   }
 );
+
+it('routes Gemini sendDesktopInput and retryQueuedInputBrowser through local bridge without OpenAI tunnel', async () => {
+  ports.status = { state: 'disconnected', detail: 'Add a folder before connecting.' };
+  const geminiReq: InputArgs = {
+    ...request,
+    id: '344cea2b-7187-480d-b762-d78bfe036a91',
+    provider: 'gemini',
+    automation: 'goal'
+  };
+  await sendDesktopInput(geminiReq);
+  await vi.waitFor(() => expect(ports.open).toHaveBeenCalledTimes(1));
+  expect(ports.connect).not.toHaveBeenCalled();
+  expect(ports.bridge).toHaveBeenCalledTimes(1);
+  expect(ports.open.mock.calls[0]?.[0]).toBe(
+    `https://gemini.google.com/app?cos-input=${geminiReq.id}#cos-input=${geminiReq.id}`
+  );
+
+  // Retry of the SAME queued Gemini input also skips connect() and wakes Gemini URL.
+  ports.rows[0]!.error = 'Message queued. Browser startup failed: transient';
+  await retryQueuedInputBrowser(geminiReq.id);
+  expect(ports.connect).not.toHaveBeenCalled();
+  expect(ports.open).toHaveBeenCalledTimes(2);
+  expect(ports.open.mock.calls[1]?.[0]).toBe(
+    `https://gemini.google.com/app?cos-input=${geminiReq.id}#cos-input=${geminiReq.id}`
+  );
+  expect(ports.enqueue).toHaveBeenCalledTimes(1);
+});

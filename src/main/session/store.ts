@@ -22,6 +22,7 @@
  */
 
 import { modelFacingText } from '../../shared/content-reference.js';
+import { providerForConversationId } from '../../shared/provider.js';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { chatUsesProModel } from '../../shared/chat-models.js';
 import { constants as fsConstants, promises as fs, type BigIntStats } from 'node:fs';
@@ -740,6 +741,7 @@ export async function createSession(options: {
   title?: string;
   titleSource?: SessionSummary['titleSource'];
   conversationId?: string | null;
+  provider?: SessionSummary['provider'];
   origin?: SessionOrigin | null;
 }): Promise<SessionSummary> {
   const id = options.reservedId ?? `${new Date().toISOString().slice(0, 10)}-${randomUUID().slice(0, 8)}`;
@@ -751,7 +753,9 @@ export async function createSession(options: {
       return existing;
     }
   }
-  const summary = emptySummary(id, options.title?.trim() || 'ChatGPT session', options.conversationId ?? null);
+  const defaultTitle = options.provider === 'gemini' ? 'Gemini session' : 'ChatGPT session';
+  const summary = emptySummary(id, options.title?.trim() || defaultTitle, options.conversationId ?? null);
+  if (options.provider === 'gemini') summary.provider = 'gemini';
   summary.origin = options.origin ?? null;
   if (options.titleSource) summary.titleSource = options.titleSource;
   if (options.origin?.fromSessionId) {
@@ -4593,9 +4597,10 @@ export async function rebindSession(
     missingCurrentConversations.delete(toConversationId);
     publishAttachmentSummary(entry.summary);
     // A new chat gets its first id here; "moved from conversation null" read like a fault in Activity.
+    const providerName = (cid: string) => providerForConversationId(cid) === 'gemini' ? 'Gemini' : 'ChatGPT';
     logInfo(fromConversationId
-      ? `session ${id} moved from ChatGPT conversation ${fromConversationId} to ${toConversationId}`
-      : `session ${id} is now ChatGPT conversation ${toConversationId}`);
+      ? `session ${id} moved from ${providerName(fromConversationId)} conversation ${fromConversationId} to ${toConversationId}`
+      : `session ${id} is now ${providerName(toConversationId)} conversation ${toConversationId}`);
     return true;
   });
 }

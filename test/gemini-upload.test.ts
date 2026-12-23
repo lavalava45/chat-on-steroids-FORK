@@ -1,0 +1,83 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { describe, expect, it, vi } from 'vitest';
+
+const source = fs.readFileSync('extension/gemini-upload.js', 'utf8').replace('export async function', 'async function');
+type Listener = (source: { tabId: number }, method: string, params: { backendNodeId: number }) => void;
+function setup(eventTab: number | null) {
+  let listener: Listener | undefined;
+  const chrome = { debugger: { onEvent: {
+    addListener: vi.fn((fn: Listener) => { listener = fn; }),
+    removeListener: vi.fn(() => { listener = undefined; })
+  } } };
+  const send = vi.fn(async (method: string, params: Record<string, unknown>) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && eventTab !== null)
+      listener?.({ tabId: eventTab }, 'Page.fileChooserOpened', { backendNodeId: 88 });
+  });
+  const guard = vi.fn(async () => true);
+  const cleanup = vi.fn(async () => {});
+  let menuOpen = false;
+  const probe = vi.fn(async (stage: string) => {
+    if (stage === 'open-dom') { menuOpen = true; return { safe: true, clicked: true }; }
+    if (stage === 'file' && menuOpen) return { safe: true, point: { x: 20, y: 30 } };
+    return { safe: true };
+  });
+  const upload = vm.runInNewContext(`${source}; uploadGeminiResult`, { Number, Error, setTimeout });
+  return { chrome, send, guard, cleanup, probe, run: () => upload(chrome, 7, 'owned-result.txt', send, guard, cleanup, probe, async () => {}) };
+}
+describe('native Gemini exact result upload', () => {
+  it('uses only a freshly opened chooser from the expected tab and always releases interception', async () => {
+    const s = setup(7);
+    await s.run();
+    expect(s.send).toHaveBeenCalledWith('DOM.setFileInputFiles', { backendNodeId: 88, files: ['owned-result.txt'] });
+    expect(s.cleanup).toHaveBeenCalledTimes(1);
+    expect(s.chrome.debugger.onEvent.removeListener).toHaveBeenCalledTimes(1);
+  });
+  it.each([null, 8])('does not guess a stale file input when the chooser event is missing/wrong-tab (%s)', async tab => {
+    const s = setup(tab);
+    await expect(s.run()).rejects.toThrow('gemini_file_chooser_unconfirmed');
+    expect(s.send.mock.calls.some(([method]) => method === 'DOM.setFileInputFiles')).toBe(false);
+    expect(s.cleanup).toHaveBeenCalledTimes(1);
+  });
+  it('stops before input when the owning document changes', async () => {
+    const s = setup(7);
+    s.guard.mockResolvedValue(false);
+    await expect(s.run()).rejects.toThrow('gemini_upload_ownership_changed');
+    expect(s.probe.mock.calls.some(([stage]) => stage === 'open-dom')).toBe(false);
+    expect(s.send.mock.calls.some(([method]) => method === 'Input.dispatchMouseEvent' || method === 'DOM.setFileInputFiles')).toBe(false);
+    expect(s.cleanup).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Gemini upload rendering custody', () => {
+  const renderer = fs.readFileSync('extension/active-tabs.js', 'utf8').replace('export function', 'function');
+  function fixture() {
+    const tab = { id: 7, url: 'https://gemini.google.com/app/abcd1234ef56' };
+    const chrome = { tabs: { get: vi.fn(async () => ({ ...tab })) }, storage: { session: {
+      get: vi.fn(async () => ({})), set: vi.fn(async () => {})
+    } }, debugger: { attach: vi.fn(async () => {}), detach: vi.fn(async () => {}),
+      sendCommand: vi.fn(async () => ({})), getTargets: vi.fn(async () => []) } };
+    const create = vm.runInNewContext(`${renderer}; createActiveTabs`, { setTimeout, clearTimeout, Map, Set, Error });
+    const leases = create(chrome);
+    return { tab, chrome, leases };
+  }
+  it('projects a short-lived lease for a completed fast tool before ordinary policy has caught up', async () => {
+    const { tab, chrome, leases } = fixture();
+    const authorize = vi.fn(async () => true);
+    await leases.geminiResultUpload(tab.id, tab.url, authorize, async (send: (method: string, params: unknown) => Promise<unknown>) => {
+      expect(chrome.debugger.attach).toHaveBeenCalledTimes(1);
+      expect(chrome.debugger.detach).not.toHaveBeenCalled();
+      await send('Page.enable', {});
+    });
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 7 }, 'Page.enable', {});
+    expect(chrome.debugger.detach).toHaveBeenCalledTimes(1);
+  });
+  it('does not steal a foreign debugger on an otherwise exact tab', async () => {
+    const { tab, chrome, leases } = fixture();
+    chrome.debugger.attach.mockRejectedValue(new Error('Another debugger is attached'));
+    const operation = vi.fn();
+    await expect(leases.geminiResultUpload(tab.id, tab.url, async () => true, operation)).rejects.toThrow('gemini_upload_transport_unavailable');
+    expect(operation).not.toHaveBeenCalled();
+    expect(chrome.debugger.detach).not.toHaveBeenCalled();
+  });
+});

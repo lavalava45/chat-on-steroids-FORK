@@ -1,0 +1,49 @@
+// Narrow operation, not a generic CDP proxy. The only file is a verified
+// completed-receipt artifact supplied by the authenticated COS bridge.
+export async function uploadGeminiResult(chrome, tabId, file, send, guard, cleanupChooser, probe, sleep = ms => new Promise(r => setTimeout(r, ms))) {
+  let chooser = null;
+  let armed = false;
+  const onEvent = (source, method, params) => {
+    if (armed && source?.tabId === tabId && !source.sessionId && method === 'Page.fileChooserOpened' &&
+        Number.isInteger(params?.backendNodeId)) chooser = params.backendNodeId;
+  };
+  const click = async (point) => {
+    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y) || !(await guard()))
+      throw new Error('gemini_upload_control_unavailable');
+    armed = true;
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 });
+  };
+  chrome.debugger.onEvent.addListener(onEvent);
+  try {
+    await send('Page.enable', {});
+    await send('Page.setInterceptFileChooserDialog', { enabled: true });
+    // A pre-Send recovery may find the exact native menu already open. Never
+    // toggle that menu closed before trying its exposed file-upload control.
+    const openMenu = await probe('file');
+    if (openMenu?.safe && openMenu.point) await click(openMenu.point);
+    else {
+      if (!(await guard())) throw new Error('gemini_upload_ownership_changed');
+      armed = true;
+      const opened = await probe('open-dom');
+      if (!opened?.safe || opened.clicked !== true) throw new Error('gemini_upload_control_unavailable');
+    }
+    // Never choose an arbitrary pre-existing input[type=file]. A fresh file
+    // chooser event is the authority, including when the menu inserts inputs.
+    for (let i = 0; i < 20 && !chooser; i++) {
+      if (!(await guard())) throw new Error('gemini_upload_ownership_changed');
+      const menu = await probe('file');
+      if (menu?.safe && menu.point) { await click(menu.point); break; }
+      await sleep(100);
+    }
+    for (let i = 0; i < 30 && !chooser; i++) {
+      if (!(await guard())) throw new Error('gemini_upload_ownership_changed');
+      await sleep(100);
+    }
+    if (!chooser) throw new Error('gemini_file_chooser_unconfirmed');
+    await send('DOM.setFileInputFiles', { backendNodeId: chooser, files: [file] });
+  } finally {
+    chrome.debugger.onEvent.removeListener(onEvent);
+    await cleanupChooser();
+  }
+}

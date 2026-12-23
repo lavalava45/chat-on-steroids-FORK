@@ -12,7 +12,7 @@ export function createActiveTabs(chrome) {
   const scopes = new Map(), states = new Map(), retiring = new Set(), cancelled = new Map();
   let syncing = null, again = false;
   const valid = tab => Number.isInteger(tab?.id) && tab.id > 0 && typeof tab.url === 'string' &&
-    tab.url.length <= 4096 && /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//.test(tab.url) && !tab.pendingUrl;
+    tab.url.length <= 4096 && /^https:\/\/(chatgpt\.com|chat\.openai\.com|gemini\.google\.com)\//.test(tab.url) && !tab.pendingUrl;
   const save = () => chrome.storage.session.set({ [KEY]: [...states.values(), ...retiring]
     .filter(s => s.attached || s.failed).map(s => ({ id: s.id, url: s.url, attached: s.attached, failed: s.failed === true })) });
   const loaded = (async () => {
@@ -79,7 +79,7 @@ export function createActiveTabs(chrome) {
           catch (error) { pending ??= error; }
         }
         for (const [id, url] of cancelled) if (states.get(id)?.url !== url) cancelled.delete(id);
-        // No DOM, Runtime, Network, screenshots, artificial input or polling domains. A tab whose previous
+        // Ordinary rendering synchronization uses no DOM, Runtime, Network, screenshots, artificial input or polling domains. A tab whose previous
         // lease is still being released waits for it: a second attach would fail and mark it failed for
         // good (CodeRabbit on #2027).
         for (const state of states.values()) if (![...retiring].some(old => old.id === state.id)) await attach(state);
@@ -109,6 +109,70 @@ export function createActiveTabs(chrome) {
       return project();
     },
     owns(id) { return states.has(id) || [...retiring].some(s => s.id === id); },
+    // Native text input is a separate, exact-document operation. Project a
+    // short-lived rendering lease only for the proved composer; never detach
+    // or replace someone else's debugger. Do not send or press Enter here.
+    async geminiNativeInsert(tab, text, authorize) {
+      if (!valid(tab) || !tab.url.startsWith('https://gemini.google.com/') || !(await authorize()))
+        throw new Error('gemini_edit_ownership_changed');
+      const scope = `gemini-edit:${tab.id}`;
+      if (scopes.has(scope)) throw new Error('gemini_edit_busy');
+      scopes.set(scope, { tabs: [tab], eligible: candidate => candidate.id === tab.id && candidate.url === tab.url });
+      try {
+        await project();
+        const state = states.get(tab.id);
+        if (!state?.attached || state.failed || !current(state) || state.url !== tab.url)
+          throw new Error('gemini_edit_transport_unavailable');
+        const latest = await chrome.tabs.get(tab.id).catch(() => null);
+        if (!valid(latest) || latest.url !== tab.url || !(await authorize()) || !current(state) || !state.attached)
+          throw new Error('gemini_edit_ownership_changed');
+        await within(chrome.debugger.sendCommand({ tabId: tab.id }, 'Input.insertText', { text }), 'Gemini native text insertion');
+      } finally {
+        scopes.delete(scope);
+        await project();
+      }
+    },
+    // The rendering lease itself grants no input permission. A separately
+    // authorized Gemini result upload can temporarily project its own lease.
+    // Fast tools can finish before the next policy tick projects the live turn.
+    // Keep the chooser on that exact document until cleanup, without stealing
+    // a foreign debugger or taking ownership of any unrelated tab.
+    async geminiResultUpload(id, url, authorize, operation) {
+      const tab = await chrome.tabs.get(id).catch(() => null);
+      if (!valid(tab) || tab.url !== url || !url.startsWith('https://gemini.google.com/') || !(await authorize()))
+        throw new Error('gemini_upload_ownership_changed');
+      const scope = `gemini-upload:${id}`;
+      if (scopes.has(scope)) throw new Error('gemini_upload_busy');
+      scopes.set(scope, { tabs: [tab], eligible: candidate => candidate.id === id && candidate.url === url });
+      try {
+      await project();
+      const state = states.get(id);
+      if (!state?.attached || state.failed || !current(state) || state.url !== url ||
+          !url.startsWith('https://gemini.google.com/')) throw new Error('gemini_upload_transport_unavailable');
+      const guard = async () => {
+        const tab = await chrome.tabs.get(id).catch(() => null);
+        if (!current(state) || !state.attached || !valid(tab) || tab.url !== url || !(await authorize())) return false;
+        const latest = await chrome.tabs.get(id).catch(() => null);
+        return current(state) && state.attached && valid(latest) && latest.url === url;
+      };
+      const send = async (method, params) => {
+        if (!(await guard())) throw new Error('gemini_upload_ownership_changed');
+        return within(chrome.debugger.sendCommand({ tabId: id }, method, params), method);
+      };
+      const cleanupChooser = async () => {
+        if (current(state) && state.attached) {
+          try { await within(chrome.debugger.sendCommand(
+            { tabId: id }, 'Page.setInterceptFileChooserDialog', { enabled: false }), 'Release chooser'); }
+          finally { if (current(state) && state.attached) await within(chrome.debugger.sendCommand(
+            { tabId: id }, 'Page.disable', {}), 'Release Page domain'); }
+        }
+      };
+      return await operation(send, guard, cleanupChooser);
+      } finally {
+        scopes.delete(scope);
+        await project();
+      }
+    },
     revoke() { scopes.clear(); return project(); },
     navigation(id, tab = null) {
       if (!states.has(id) && ![...retiring].some(s => s.id === id)) return Promise.resolve();

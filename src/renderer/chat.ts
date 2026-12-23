@@ -31,6 +31,7 @@ import { initCommitDialog } from './commit-dialog.js';
 import { renderAgentPlan } from './agent-plan.js';
 import { keepStepFocus, renderUserRequestsDock, userRequestCard, type UserRequestActions } from './user-requests.js';
 import { USER_REQUEST_ID, type UserRequestView } from '../shared/user-requests.js';
+import { isGeminiConversationId, providerChatUrl, providerForRecordedSession, type ChatProvider } from '../shared/provider.js';
 import { userPromptText } from '../shared/user-prompt.js';
 import { messageReaction, withoutMessageReaction } from '../shared/message-reaction.js';
 import { goalErrorMessage } from '../shared/goal-errors.js';
@@ -469,6 +470,7 @@ async function retryChatgptProject(id: string): Promise<void> {
  * created or could not be; null once it exists or for a project without one.
  */
 function chatgptProjectWait(entry: InputEntry): 'chatgpt-project' | 'chatgpt-project-failed' | 'project-removed' | null {
+  if (entry.provider === 'gemini') return null;
   if (!entry.projectId) return null;
   if (entry.sessionId && sessions.find(session => session.id === entry.sessionId)?.conversationId) return null;
   const project = projects.find(row => row.id === entry.projectId);
@@ -1364,9 +1366,10 @@ function sessionRow(summary: SessionSummary): HTMLElement {
   // One button for the chat's actions, as in ChatGPT; a right click on the row opens the same menu.
   const owner = `chat:${summary.id}`;
   const items: RowMenuItem[] = [];
+  const wording = (translated: string) => providerWording(translated, summary.provider === 'gemini' || isGeminiConversationId(summary.conversationId) ? 'gemini' : 'chatgpt');
   const remove: RowMenuItem = {
     action: 'remove', icon: 'i-trash', danger: true, separated: true, label: () => t('Remove'),
-    title: () => t("Remove this chat and its saved history from the app. The chat stays in ChatGPT."),
+    title: () => wording(t("Remove this chat and its saved history from the app. The chat stays in ChatGPT.")),
     run: () => void deleteSession(summary.id)
   };
   if (isUnattributedSession(summary)) {
@@ -1388,7 +1391,7 @@ function sessionRow(summary: SessionSummary): HTMLElement {
     }
   } else if (summary.conversationId === null) {
     // A new chat whose first message has not gone out yet (#1759): no ChatGPT link to open, copy or block.
-    items.push({ action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) });
+    items.push({ action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => wording(t("Rename this chat in the app. Its title in ChatGPT stays the same.")), run: () => startRename(summary) });
     items.push(...moveToProjectMenuItems(summary), ...chatGroupMenuItems(summary));
   } else {
     const policyLineage = [
@@ -1413,13 +1416,14 @@ function sessionRow(summary: SessionSummary): HTMLElement {
     }
     items.push(
       { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => deps.state()?.config.sessions.renameWebChatTitles
+        && summary.provider !== 'gemini' && !isGeminiConversationId(summary.conversationId)
         ? t('When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.')
-        : t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
+        : wording(t("Rename this chat in the app. Its title in ChatGPT stays the same.")), run: () => startRename(summary) },
       { action: 'open', icon: 'i-out', label: () => showsOpenTab(summary) ? t('Show browser tab') : t('Open in browser'),
         title: () => showsOpenTab(summary) ? t("Show this chat's browser tab") : t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
       // ChatGPT opens /c/<id> wherever the chat lives, a project included (#1107).
-      { action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => t("Copy this chat's ChatGPT link"),
-        run: async () => { if (await run(api.writeClipboard(`https://chatgpt.com/c/${summary.conversationId}`))) toast(t('Link copied')); } },
+      { action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => wording(t("Copy this chat's ChatGPT link")),
+        run: async () => { if (await run(api.writeClipboard(providerChatUrl(summary.conversationId!)))) toast(t('Link copied')); } },
       { action: 'share', icon: 'i-globe', label: () => t('Share as web page'),
         title: () => t('Save this chat as one web page file to send to anyone. You see the page before it is saved.'), run: () => openSharePage(summary.id) }
     );
@@ -3396,6 +3400,18 @@ function cancelGoalRequest(): void {
   paintGoalProgress();
 }
 type GoalDraftPresentation = { stage: string; model: string; text: string; error: string | null; userAction?: string };
+/** Resolve the actual session provider, not the helper model or the visible label. */
+function sessionProvider(id: string | null): ChatProvider {
+  if (id) {
+    const active = sessions.find(row => row.id === id);
+    return providerForRecordedSession(active, pendingComposerInputs);
+  }
+  return (document.getElementById('composerProvider') as HTMLSelectElement | null)?.value === 'gemini' ? 'gemini' : 'chatgpt';
+}
+// These existing localized lifecycle strings contain the literal provider brand.
+function providerWording(translated: string, provider: ChatProvider): string {
+  return provider === 'gemini' ? translated.replaceAll('ChatGPT', 'Gemini') : translated;
+}
 let goalDraftView: GoalDraftPresentation | null = null;
 let goalWaitView: import('../shared/goal.js').GoalWait | null = null;
 let finishGoalDraftView: GoalDraftPresentation | null = null;
@@ -3428,16 +3444,17 @@ function paintGoalProgress(): void {
   if (phase === 'sending' && wait?.reason === 'reviewer') { phase = 'settling'; text = ''; error = undefined; }
   // A ready message held before Send by Chats working at once says why, not "Message ready" (CodeRabbit on #2051).
   if (phase === 'ready' && (wait?.reason === 'slots' || wait?.reason === 'paused')) { phase = 'settling'; text = ''; error = undefined; }
+  const wording = (translated: string) => providerWording(translated, entry?.provider ?? sessionProvider(selectedId));
   const labels: Record<string, string> = { saving: t("Saving task…"), saved: t("Task saved · waiting for the next completed answer"),
-    preparing: t("Preparing the opening message…"), generating: t("Generating the opening message…"), ready: t("Message ready · awaiting ChatGPT delivery"),
+    preparing: t("Preparing the opening message…"), generating: t("Generating the opening message…"), ready: wording(t("Message ready · awaiting ChatGPT delivery")),
     sending: t("Preparing a continuation…"), answering: t("Generating a continuation…"), queued: t("Opening message queued"),
-    browser: t("Sending opening message to ChatGPT…"), sent: t("Opening message sent"), tool: t('Opening message delivered to the active turn'),
+    browser: wording(t("Sending opening message to ChatGPT…")), sent: t("Opening message sent"), tool: t('Opening message delivered to the active turn'),
     failed: t("Task could not continue"), cancelled: t("Opening message cancelled"), paused: t("Automation paused · task text preserved"), 'no-reply': goalNeedsUserAction() !== null ? t("Goal needs your action") : t("Goal reached") };
   if (phase === 'retrying') { text = ''; error = undefined; }
   labels.retrying = t("Provider busy · retry {0}{1}", [progress?.attempt ?? '', progress?.retryAt ? t(' at {0}', [new Date(progress.retryAt).toLocaleTimeString(currentLanguage())]) : '']);
   const mode = $<HTMLSelectElement>('chatAutomation').value === 'loop' ? t('Loop') : t('Goal');
-  labels.settling = `${mode} · ${wait?.reason === 'native-busy' ? t('ChatGPT resumed work · waiting before retry') : wait?.reason === 'silence' ? t('Waiting before recovery reload') : wait?.reason === 'quiet' ? t('Waiting for tool inactivity') :
-    wait?.reason === 'reviewer' ? t('Waiting for the reviewer') : wait?.reason === 'workers' ? t('Waiting for this chat’s sub-agents') : wait?.reason === 'tools' ? t('Waiting for running tools') : wait?.reason === 'listening' ? t('Waiting for activity after recovery') : wait?.reason === 'closed' ? t('Paused until this chat is open in the browser') : wait?.reason === 'slots' ? t('Waiting for a free slot (Chats working at once)') : wait?.reason === 'paused' ? t('ChatGPT asked to slow down') : t('Answer settling')}`;
+  labels.settling = `${mode} · ${wait?.reason === 'native-busy' ? wording(t('ChatGPT resumed work · waiting before retry')) : wait?.reason === 'silence' ? t('Waiting before recovery reload') : wait?.reason === 'quiet' ? t('Waiting for tool inactivity') :
+    wait?.reason === 'reviewer' ? t('Waiting for the reviewer') : wait?.reason === 'workers' ? t('Waiting for this chat’s sub-agents') : wait?.reason === 'tools' ? t('Waiting for running tools') : wait?.reason === 'listening' ? t('Waiting for activity after recovery') : wait?.reason === 'closed' ? t('Paused until this chat is open in the browser') : wait?.reason === 'slots' ? t('Waiting for a free slot (Chats working at once)') : wait?.reason === 'paused' ? wording(t('ChatGPT asked to slow down')) : t('Answer settling')}`;
   // The dock already describes this same silence/listening deadline. Keep the
   // Loop/Goal task controls, but do not present its shared wait as another action.
   const sharedRecoveryWait = phase === 'settling' && wait?.until !== undefined &&
@@ -3498,7 +3515,43 @@ function followUpQueues(): boolean {
   return deps.state()?.config.ui.followUp === 'queue';
 }
 let paintedPendingCancel: { id: string; target: string | null; selection: number } | null = null;
+function syncComposerProviderUi(): void {
+  const select = document.getElementById('composerProvider') as HTMLSelectElement | null;
+  if (!select) return;
+  const provider = sessionProvider(selectedId);
+  const menu = document.getElementById('modelMenu');
+  if (menu) menu.dataset.provider = provider;
+  const geminiModels = document.getElementById('geminiComposerModels');
+  if (geminiModels) geminiModels.hidden = provider !== 'gemini';
+  const geminiObserved = document.getElementById('geminiObservedModel');
+  const selection = selectedId ? sessions.find(row => row.id === selectedId) : undefined;
+  const observed = selection?.selectedModel?.conversationId === selection?.conversationId ? selection?.selectedModel?.model : undefined;
+  if (geminiObserved && provider === 'gemini') geminiObserved.textContent = observed
+    ? `Gemini: ${observed} (observed in browser)` : 'Gemini: current model not yet observed.';
+  if (selectedId) {
+    if (select.value !== provider) select.value = provider;
+    select.disabled = true;
+    const isGemini = provider === 'gemini';
+    const label = document.getElementById('composerModelLabel');
+    if (isGemini && label) label.textContent = observed?.trim() || 'Gemini Web';
+    const spark = document.getElementById('composerSpark');
+    if (spark) spark.toggleAttribute('hidden', isGemini);
+    const reload = document.getElementById('refreshComposerModels');
+    if (reload) reload.toggleAttribute('hidden', isGemini);
+  } else {
+    select.disabled = false;
+    const isGemini = select.value === 'gemini';
+    const label = document.getElementById('composerModelLabel');
+    if (isGemini && label) label.textContent = 'Gemini Web';
+    const spark = document.getElementById('composerSpark');
+    if (spark) spark.toggleAttribute('hidden', isGemini);
+    const reload = document.getElementById('refreshComposerModels');
+    if (reload) reload.toggleAttribute('hidden', isGemini);
+  }
+}
+
 function paintDeliveryControls(): void {
+  syncComposerProviderUi();
   paintGoalProgress();
   for (const button of document.querySelectorAll<HTMLButtonElement>('#finishQueue .queue-send-now')) button.hidden = !canSendQueuedNow();
   const working = selectedId !== null && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledTurnId !== null;
@@ -6259,7 +6312,8 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
     }
     case 'assistant_message': {
       const box = el('div', 'said');
-      box.append(el('b', '', () => event.final ? 'ChatGPT' : t("ChatGPT (partial)")));
+      const provider = sessionProvider(context?.id ?? selectedId);
+      box.append(el('b', '', () => providerWording(event.final ? 'ChatGPT' : t("ChatGPT (partial)"), provider)));
       box.append(renderedMarkdown(event.message.text, event.renderedHtml, event.references));
       return box;
     }
@@ -6314,6 +6368,7 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       }
       if (event.progressId?.startsWith(STRICT_REFUSAL_PROGRESS_PREFIX)) return el('p', 'meta is-progress', () => trustNoticeText(event.message.text));
       if (event.source === 'app' && event.progressId?.startsWith('browser-repair:')) return el('p', 'meta is-progress', () => repairRowText(event.message.text));
+      if (event.source === 'app' && event.progressId?.startsWith('finish-release:')) return el('p', 'meta is-progress', () => providerWording(event.message.text, sessionProvider(context?.id ?? selectedId)));
       if (!event.progressId?.startsWith(APPROVAL_PROGRESS_PREFIX)) return el('p', 'meta is-progress', event.message.text);
       // ChatGPT's own tool approval card stands in this chat's page (approval-wait.ts). The app
       // writes the English source; only the user can answer the card, so the row opens the page.
@@ -6357,7 +6412,7 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       if (stoppedTurnEnd(event, context?.history ?? events)) {
         const line = el('p', 'meta is-progress thinking-line turn-stopped');
         // A stop, not a success: the turn ended without finishing its work.
-        line.append(icon('i-stop', 'ico thinking-ico'), el('span', '', () => t("Stopped. ChatGPT no longer shows this turn running.")));
+        line.append(icon('i-stop', 'ico thinking-ico'), el('span', '', () => providerWording(t("Stopped. ChatGPT no longer shows this turn running."), sessionProvider(context?.id ?? selectedId))));
         return line;
       }
       const line = el(
@@ -9788,7 +9843,8 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   if (!visibleInputIds.has(entry.id)) row.classList.add('is-entering');
   visibleInputIds.add(entry.id);
   if (visibleInputIds.size > 100) visibleInputIds.delete(visibleInputIds.values().next().value!);
-  const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? t("ChatGPT asked to slow down · waits until it says") : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? t("Waiting for ChatGPT to finish its answer") : waiting === 'chatgpt-turn' ? t("Waiting for ChatGPT's page to end its turn") : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : gate ? queueGateText(gate) : (entry.state === 'failed' ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
+  const wording = (translated: string) => providerWording(translated, entry.provider ?? (isGeminiConversationId(entry.conversationId) ? 'gemini' : sessionProvider(entry.sessionId)));
+  const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? wording(t("ChatGPT asked to slow down · waits until it says")) : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? wording(t("Waiting for ChatGPT to finish its answer")) : waiting === 'chatgpt-turn' ? wording(t("Waiting for ChatGPT's page to end its turn")) : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : gate ? wording(queueGateText(gate)) : (entry.state === 'failed' ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
   if (undelivered) {
     // role="status" on the badge only: a queued row turning failed is announced, the rest of the chat is not.
     const badge = el('div', 'pending-message-badge', () => notTaken ? t('Failed') : entry.state === 'browser' ? t("Delivery confirmation pending") : t('Queued'));
@@ -10395,7 +10451,14 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn' | 'after
   }
   const discoveryGeneration = ++composerDiscoveryGeneration;
   const discoverySelection = selectionGeneration, discoverySession = selectedId, discoveryDraft = authoredComposerText();
-  const modelSettings = composerSendModel() ?? await ensureComposerModel();
+  const currentProvider = sessionProvider(selectedId);
+  const modelSettings = currentProvider === 'gemini'
+    ? (() => {
+        const active = selectedId ? sessions.find(row => row.id === selectedId) : undefined;
+        const observed = active?.selectedModel?.model?.trim();
+        return { model: observed || null, reasoningEffort: null };
+      })()
+    : composerSendModel() ?? await ensureComposerModel();
   // Discovery can outlive navigation or draft edits. Only the latest unchanged
   // authored send may continue; a second click must never send the same text twice.
   if (discoveryGeneration !== composerDiscoveryGeneration || discoverySelection !== selectionGeneration || discoverySession !== selectedId ||
@@ -10427,7 +10490,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn' | 'after
     ? { sessionId: newChatBranch.sessionId, conversationId: newChatBranch.conversationId, messageId: newChatBranch.messageId }
     : reserved?.origin?.branchOf && reserved.origin.fromSessionId && !reserved.conversationId
       ? { sessionId: reserved.origin.fromSessionId, ...reserved.origin.branchOf } : undefined;
-  setStartingInput(id, { id, sessionId, projectId, text, ...attachmentPayload, ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', ...(afterGoal ? { afterGoal: true } : {}),
+  setStartingInput(id, { id, sessionId, projectId, text, ...(currentProvider === 'gemini' ? { provider: 'gemini' as const } : {}), ...attachmentPayload, ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', ...(afterGoal ? { afterGoal: true } : {}),
     dueAt, ...modelSettings, state: 'queued', owner: null, createdAt: dueAt, conversationId: null });
   replaceComposerDraft();
   input.value = ''; inputDrafts.delete(key);
@@ -10447,7 +10510,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn' | 'after
   void refreshInputQueue();
   paintDeliveryControls();
   try {
-    const result = await run(api.sendInput({ id, sessionId, projectId, text, ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', ...(afterGoal ? { afterGoal: true } : {}), dueAt, ...modelSettings }));
+    const result = await run(api.sendInput({ id, sessionId, projectId, text, ...(currentProvider === 'gemini' ? { provider: 'gemini' as const } : {}), ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', ...(afterGoal ? { afterGoal: true } : {}), dueAt, ...modelSettings }));
     if (cancelledStarts.has(id)) return;
     if (!result) {
       // A disk failure after outbox commit still owns this input. Keep its exact
@@ -10708,9 +10771,15 @@ export function initChat(next: Deps): void {
     }
   });
   initChatModels(() => {
+    syncComposerProviderUi();
     paintLoopDelivery();
     const config = deps.state()?.config;
     if (config) paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
+  });
+  document.getElementById('composerProvider')?.addEventListener('change', () => {
+    const summary = sessions.find(row => row.id === selectedId);
+    applyComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, composerSessionSelection(summary) ?? null);
+    syncComposerProviderUi();
   });
   $('queueAtFinish').addEventListener('click', () => {
     if ($('queueAtFinish').hidden) return;
