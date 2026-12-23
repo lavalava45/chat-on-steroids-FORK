@@ -1,5 +1,5 @@
 // Narrow operation, not a generic CDP proxy. The only file is a verified
-// completed-receipt artifact supplied by the authenticated COS bridge.
+// completed-receipt or claimed-prompt artifact supplied by the authenticated COS bridge.
 export async function uploadGeminiResult(chrome, tabId, file, send, guard, cleanupChooser, probe, sleep = ms => new Promise(r => setTimeout(r, ms))) {
   let chooser = null;
   let armed = false;

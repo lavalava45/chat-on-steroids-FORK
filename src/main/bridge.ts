@@ -1,6 +1,6 @@
 import { CHAT_PROVIDERS, isGeminiConversationId, isProviderConversationId, providerChatUrl, providerNewChatUrl, type ChatProvider } from '../shared/provider.js';
 import { dispatchProviderTool, recoverProviderToolResult } from './mcp/provider-dispatch.js';
-import { stageGeminiResultFile } from './mcp/gemini-result-file.js';
+import { stageGeminiPromptFile, stageGeminiResultFile } from './mcp/gemini-result-file.js';
 import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
 import { nextWorkerArchive, onWorkerChatReady, readyForWake, settleWorkerArchive } from './worker-archive.js';
 import { considerTurnRotation, noteRotationDeclined, noteStopFallback, stopFallbackDue, type RotationDeps } from './turn-rotation.js';
@@ -3841,7 +3841,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (rateLimited()) return json(res, 429, { error: 'rate_limited' }, origin);
   if (companionProvider(req) !== 'gemini' && noteBrowserSeen(req)) changed();
 
-  if (companionProvider(req) === 'gemini' && !['/status', '/input/claim', '/input/ack', '/input/fail', '/input/answer', '/input/opening-unavailable', '/events', '/activity', '/goal/draft', '/goal/ack', '/provider-tool/step', '/repairs/claim', '/gemini/update'].includes(route))
+  if (companionProvider(req) === 'gemini' && !['/status', '/input/claim', '/input/ack', '/input/fail', '/input/answer', '/input/opening-unavailable', '/input/stage-prompt', '/events', '/activity', '/goal/draft', '/goal/ack', '/provider-tool/step', '/repairs/claim', '/gemini/update'].includes(route))
     return json(res, 403, { error: 'provider_route_not_available' }, origin);
 
   // Only an explicit login operation accepts a session. Never put cookies in diagnostics,
@@ -4401,7 +4401,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const outcome = await lostBrowserOpening(body.id, ownsOpening, `${browser}:${body.tab as number}`);
     return json(res, 200, { ok: outcome !== 'kept', ...(outcome === 'reopen' ? { reopen: true } : {}) }, origin);
   }
-  if (['/input/claim', '/input/bind', '/input/ack', '/input/fail', '/input/answer', '/input/progress', '/input/attachment'].includes(route) && req.method === 'POST') {
+  if (['/input/claim', '/input/bind', '/input/ack', '/input/fail', '/input/answer', '/input/progress', '/input/attachment', '/input/stage-prompt'].includes(route) && req.method === 'POST') {
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) || typeof body.owner !== 'string' || body.owner.length > 160) {
       return json(res, 400, { error: 'invalid_input_claim' }, origin);
@@ -4409,6 +4409,29 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (companionProvider(req) === 'gemini') {
       const row = (await listInputs()).find(entry => entry.id === body.id);
       if (row && !providerOwnsInput('gemini', row)) return json(res, 409, { error: 'wrong_provider' }, origin);
+    }
+    if (route === '/input/stage-prompt') {
+      // A local artifact must come from the desktop's frozen input, never from
+      // caller/model text or a caller-selected file path. Staging is not Send.
+      if (companionProvider(req) !== 'gemini') return json(res, 403, { error: 'provider_route_not_available' }, origin);
+      const target = body.conversationId === null ? null : providerConversationId(body.conversationId);
+      if (body.conversationId !== null && (!target || !isGeminiConversationId(target)))
+        return json(res, 400, { error: 'bad_conversation_id' }, origin);
+      const owned = async () => (await listInputs()).find(row => row.id === body.id &&
+        providerOwnsInput('gemini', row) && row.owner === body.owner && row.state === 'browser' &&
+        row.requiresAuthorization === true && row.sendAuthorizedAt === undefined &&
+        row.conversationId === target && row.purpose !== 'decision' && !row.lifetime &&
+        (!target || !isChatBlocked(target)) && lifecycle === bridgeLifecycleEpoch && !bridgeShutdownRequested);
+      const row = await owned();
+      if (!row) return json(res, 409, { error: 'input_not_owned' }, origin);
+      const text = row.deliveryText ?? row.text;
+      try {
+        const artifact = await stageGeminiPromptFile(row.id, text);
+        const current = await owned();
+        if (!current || (current.deliveryText ?? current.text) !== text)
+          return json(res, 409, { error: 'input_not_owned' }, origin);
+        return json(res, 200, artifact, origin);
+      } catch { return json(res, 500, { error: 'gemini_prompt_stage_failed' }, origin); }
     }
     if (route === '/input/attachment') {
       const rows = await listInputs();

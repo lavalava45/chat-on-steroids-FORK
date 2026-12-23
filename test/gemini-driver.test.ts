@@ -448,6 +448,77 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.calls.findIndex(c => c.type === 'gemini_authorize')).toBeLessThan(drv.calls.findIndex(c => c.type === 'gemini_ack'));
   });
 
+  it('attaches a long claimed opening before authorizing Send, without inserting the long text', async () => {
+    const full = 'Full instructions and task. '.repeat(2500);
+    let filename = '';
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div></body>`,
+      onMessage: (type, payload, doc) => {
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: full } } };
+        if (type === 'gemini_upload_result') {
+          expect(payload.kind).toBe('input');
+          expect(payload.conversationId).toBeNull();
+          filename = String(payload.filename);
+          const chip = doc.createElement('span'); chip.textContent = filename; doc.querySelector('#composer')!.append(chip);
+          return { ok: true };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      },
+      onSendClick: (doc, text) => {
+        appendUser(doc, text);
+        const chip = doc.createElement('span'); chip.textContent = filename;
+        doc.querySelector('section[data-test-id="user-query"]')!.append(chip);
+        doc.defaultView!.history.replaceState(null, '', '/app/aaaa1111bbbb2222');
+      }
+    });
+    await drv.flush(40);
+    expect(drv.calls.filter(c => c.type === 'gemini_upload_result')).toHaveLength(1);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.clickedSends[0]).toContain(filename);
+    expect(drv.clickedSends[0]!.length).toBeLessThan(3000);
+    expect(drv.calls.findIndex(c => c.type === 'gemini_upload_result')).toBeLessThan(drv.calls.findIndex(c => c.type === 'gemini_authorize'));
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(1);
+  });
+
+  it('never authorizes a long input when its exact attachment cannot be verified', async () => {
+    const drv = mountDriver({
+      url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div></body>`,
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'x'.repeat(66_000) } } }
+        : type === 'gemini_upload_result' ? { ok: false, error: 'gemini_file_chooser_unconfirmed' }
+          : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(40);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_authorize')).toBe(false);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toBe('gemini_file_chooser_unconfirmed');
+  });
+
+  it('does not acknowledge a recovered long opening from a text-only echo', async () => {
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK ${TAG} read attached file</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, echoPrefix: `COS-TASK ${TAG}`,
+        initialFilename: 'cos-task-exact.txt', sentEcho: false, deliveryPending: true, ackDone: false
+      }},
+      onMessage: () => ({ ok: true, status: 200, data: { ok: true } })
+    });
+    await drv.flush(30);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+    expect(drv.readState()?.active?.uncertain).toBe(true);
+    const chip = drv.doc.createElement('span');
+    chip.textContent = 'cos-task-exact.txt';
+    drv.doc.querySelector('section[data-test-id="user-query"]')!.append(chip);
+    await drv.runNextTick(20);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(1);
+    expect(drv.readState()?.active).toMatchObject({sentEcho:true,ackDone:true,uncertain:false});
+  });
+
   it('never clicks Send when Gemini opening authorization is refused', async () => {
     const drv = mountDriver({
       url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,

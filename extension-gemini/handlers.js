@@ -180,28 +180,39 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
   async gemini_upload_result(message, _sender, source) {
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     const cid = geminiConversationFromUrl(tab?.url);
-    if (!cid || cid !== message.conversationId || !ownsDocument(source) ||
+    const isInput = message.kind === 'input';
+    if (!tab || !isGeminiUrl(tab.url) || tab.pendingUrl || (!cid && !isInput) || cid !== message.conversationId || !ownsDocument(source) ||
         !activeTabs || !/^[a-f0-9]{64}$/.test(message.digest || '')) return { ok: false, error: 'gemini_upload_ownership_changed' };
+    if (isInput) {
+      if (!/^[a-f0-9-]{36}$/i.test(message.inputId || '')) return { ok: false, error: 'wrong_opening' };
+      if (!cid) {
+        const url = new URL(tab.url), q = url.searchParams.get('cos-input'), h = new URLSearchParams(url.hash.slice(1)).get('cos-input');
+        if ((q || h) !== message.inputId || (q && h && q !== h)) return { ok: false, error: 'wrong_opening' };
+      }
+    }
     const probe = async stage => {
       if (!ownsDocument(source)) return null;
-      return tabReply(source.tab, { type: 'clf-gemini-upload-probe', stage, conversationId: cid,
+      return tabReply(source.tab, { type: 'clf-gemini-upload-probe', stage, conversationId: cid, ...(isInput ? { kind: 'input' } : {}),
         inputId: message.inputId, turnId: message.turnId, owner: message.owner, filename: message.filename },
         { documentId: source.documentId });
     };
     const authorize = async () => {
       if (!ownsDocument(source)) return false;
       const proof = await probe('guard');
-      return proof?.safe === true && ownsDocument(source);
+      const current = await chrome.tabs.get(source.tab).catch(() => null);
+      return proof?.safe === true && ownsDocument(source) && current?.url === tab.url && !current.pendingUrl;
     };
     if (!(await authorize())) return { ok: false, error: 'gemini_upload_ownership_changed' };
-    const staged = await call('/provider-tool/step', {
+    const staged = await call(isInput ? '/input/stage-prompt' : '/provider-tool/step', {
       method: 'POST', isCurrent: () => ownsDocument(source),
-      body: JSON.stringify({ action: 'stage_result', conversationId: cid, inputId: message.inputId,
-        turnId: message.turnId, owner: message.owner, callIds: message.callIds })
+      body: JSON.stringify(isInput
+        ? { id: message.inputId, conversationId: cid, owner: message.owner }
+        : { action: 'stage_result', conversationId: cid, inputId: message.inputId,
+          turnId: message.turnId, owner: message.owner, callIds: message.callIds })
     });
     const artifact = staged.data;
     if (!staged.ok || artifact?.digest !== message.digest || artifact?.filename !== message.filename ||
-        typeof artifact.file !== 'string') return { ok: false, error: 'gemini_result_stage_failed' };
+        typeof artifact.file !== 'string') return { ok: false, error: isInput ? 'gemini_prompt_stage_failed' : 'gemini_result_stage_failed' };
     try {
       await activeTabs.geminiResultUpload(source.tab, tab.url, authorize, (send, guard, cleanup) =>
         uploadGeminiResult(chrome, source.tab, artifact.file, send, guard, cleanup, probe));

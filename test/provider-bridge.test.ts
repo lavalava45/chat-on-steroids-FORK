@@ -157,6 +157,33 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
 }
 
 describe('bridge provider-tool transport', () => {
+  it('stages exact long Gemini opening bytes only while the input is claimed and not authorized', async () => {
+    const id = randomUUID(), owner = 'gemini-opening-owner', text = 'Long task with instructions — שלום.\n'.repeat(1600);
+    await enqueueInput({ id, sessionId: null, projectId: null, mode: 'auto', text,
+      dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'gemini' });
+    const body = { id, owner, conversationId: null };
+    const stage = (override = {}, addon = true) => request('POST', '/input/stage-prompt',
+      { origin: EXT_ORIGIN, addon, body: { ...body, ...override } });
+    expect((await stage()).status).toBe(409);
+    const claim = await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: true,
+      body: { ...body, provider: 'gemini', requiresAuthorization: true } });
+    expect(claim.status).toBe(200);
+    expect((await stage({ owner: 'wrong-owner' })).status).toBe(409);
+    expect((await stage({ conversationId: GEMINI_CID })).status).toBe(409);
+    expect((await stage({}, false)).status).toBe(403);
+    const staged = await stage({ text: 'not the original', file: 'arbitrary.txt' });
+    expect(staged.status).toBe(200);
+    const filename = String(staged.body.filename), file = String(staged.body.file);
+    expect(filename).toMatch(/^cos-task-.*\.txt$/);
+    // The durable enqueue path trims the authored draft before claiming it.
+    expect(await fs.readFile(file, 'utf8')).toBe(text.trim());
+    expect(await fs.readFile(file, 'utf8')).toBe((claim.body.input as { text: string }).text);
+    const repeated = await stage();
+    expect(repeated.body).toEqual(staged.body);
+    const auth = await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: true, body: { ...body, authorize: true } });
+    expect(auth.body.ok).toBe(true);
+    expect((await stage()).status).toBe(409);
+  });
   it('partitions simultaneous fresh openings before either extension can take custody', async () => {
     const chatgpt = randomUUID(), gemini = randomUUID();
     await enqueueInput({ id: chatgpt, sessionId: null, projectId: null, mode: 'auto', text: 'ChatGPT only', dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'chatgpt' });

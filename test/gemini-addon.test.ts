@@ -48,6 +48,25 @@ describe('independent Gemini addon',()=>{
     expect(req?.[1].headers['x-extension-provider']).toBe('gemini');
     expect(JSON.parse(req?.[1].body).openConversations).toEqual([]);
   });
+  it('stages a long opening on its elected document only, and refuses a mismatched artifact before native upload',async()=>{
+    const f=fixture(),home='https://gemini.google.com/app?cos-input='+INPUT;
+    f.tabs.set(81,{id:81,url:home,status:'complete'});
+    await f.reg(81);
+    f.chrome.tabs.sendMessage.mockImplementation(async()=>({safe:true}));
+    f.fetcher.mockImplementation(async(url:string)=>url.startsWith('chrome-extension')?{text:async()=> '123456789abc'} as any:{ok:true,status:200,json:async()=>url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:url.endsWith('/input/stage-prompt')?{digest:'b'.repeat(64),filename:'other.txt',file:'wrong.txt'}:f.payload} as any);
+    const send=(inputId=INPUT)=>new Promise<any>(resolve=>f.addon.message({type:'gemini_upload_result',kind:'input',navigationEpoch:1,inputId,conversationId:null,owner:'owner',digest:'a'.repeat(64),filename:'expected.txt',file:'caller-controlled.txt'},{id:'addon',tab:{id:81},documentId:'doc-1',frameId:0,url:home},resolve));
+    // The production handler runs in Chrome's extension global; the VM-like
+    // addon fixture injects its chrome object separately.
+    vi.stubGlobal('chrome',f.chrome);
+    try {
+      expect(await send('87654321-1234-1234-1234-123456789012')).toMatchObject({ok:false,error:'wrong_opening'});
+      expect(await send()).toMatchObject({ok:false,error:'gemini_prompt_stage_failed'});
+      const stage=f.fetcher.mock.calls.filter(([url])=>url.endsWith('/input/stage-prompt'));
+      expect(stage).toHaveLength(1);
+      expect(JSON.parse(stage[0]![1].body)).toEqual({id:INPUT,conversationId:null,owner:'owner'});
+      expect(f.chrome.debugger.sendCommand).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
   it.each(['safe','draft','pinned','navigated','duplicate','wrong-document','wrong-chat'])('retires only a proven Gemini helper (%s)',async scenario=>{
     const f=fixture(); const tab={id:33,url:gem,status:'complete',pinned:scenario==='pinned'};f.tabs.set(33,tab);
     expect(await f.reg(33)).toMatchObject({ok:true});

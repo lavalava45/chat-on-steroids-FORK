@@ -82,7 +82,7 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     current.onmessage = e => { if (socket !== current) return; if (e.data === 'ping') current.send('pong'); else if (e.data === 'wake' || e.data === 'activity' || String(e.data).startsWith('activity:gemini-')) void pump().catch(() => {}); };
     current.onerror = () => { if (socket === current) closeSocket(); };
   }
-  const allowedRoute = /^\/(?:status|input\/(?:claim|ack|answer|fail|opening-unavailable)|events|activity|goal\/(?:draft|ack)|provider-tool\/step|repairs\/claim|gemini\/update)(?:\?|$)/;
+  const allowedRoute = /^\/(?:status|input\/(?:claim|ack|answer|fail|opening-unavailable|stage-prompt)|events|activity|goal\/(?:draft|ack)|provider-tool\/step|repairs\/claim|gemini\/update)(?:\?|$)/;
   async function call(route, init = {}) {
     if (!allowedRoute.test(route)) return {ok:false,status:403,error:'wrong_provider_route'};
     const candidate = await discover();
