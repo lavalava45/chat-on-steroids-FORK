@@ -1,73 +1,96 @@
-param([switch]$RequireMatch)
+param([switch]$RequireMatch, [string]$FixtureRoot)
 $ErrorActionPreference = 'Stop'
-$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$selected = Get-Content -LiteralPath (Join-Path $root 'releases/selected.json') -Raw | ConvertFrom-Json
-$selectedExt = Join-Path (Join-Path $root $selected.directory) 'resources/extension'
-$selectedStamp = (Get-Content -LiteralPath (Join-Path $selectedExt 'build-stamp.txt') -Raw).Trim()
-
-$runningPaths = @(Get-CimInstance Win32_Process -Filter "Name='Chat On Steroids.exe'" |
-  Where-Object { $_.ExecutablePath } | Select-Object -ExpandProperty ExecutablePath -Unique)
-$runningStamps = @()
-foreach ($exe in $runningPaths) {
-  $stampFile = Join-Path (Split-Path -Parent $exe) 'resources/extension/build-stamp.txt'
-  if (Test-Path -LiteralPath $stampFile) {
-    $runningStamps += (Get-Content -LiteralPath $stampFile -Raw).Trim()
-  } else { $runningStamps += '(missing)' }
+Set-StrictMode -Version Latest
+function Prop($object, [string]$name) {
+  if ($null -eq $object) { return $null }
+  $p = $object.PSObject.Properties[$name]
+  if ($null -ne $p) { return $p.Value }
+  return $null
 }
-
+function Same-Path([string]$left, [string]$right) {
+  return [IO.Path]::GetFullPath($left).TrimEnd('\') -ieq [IO.Path]::GetFullPath($right).TrimEnd('\')
+}
+function Tree-Matches([string]$expected, [string]$actual) {
+  if (!(Test-Path -LiteralPath $expected -PathType Container) -or !(Test-Path -LiteralPath $actual -PathType Container)) { return $false }
+  if ((Get-Item -LiteralPath $actual).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+  if (@(Get-ChildItem -LiteralPath $actual -Recurse -Directory -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { return $false }
+  $expectedFiles = @(Get-ChildItem -LiteralPath $expected -Recurse -File -Force)
+  $actualFiles = @(Get-ChildItem -LiteralPath $actual -Recurse -File -Force | Where-Object { $_.FullName -ine (Join-Path $actual '.chat-on-steroids-source') })
+  if ($expectedFiles.Count -eq 0 -or $expectedFiles.Count -ne $actualFiles.Count) { return $false }
+  foreach ($file in $expectedFiles) {
+    $relative = $file.FullName.Substring($expected.Length + 1)
+    $other = Join-Path $actual $relative
+    if (!(Test-Path -LiteralPath $other -PathType Leaf)) { return $false }
+    if ((Get-Item -LiteralPath $other).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $other).Hash) { return $false }
+  }
+  return $true
+}
+# Fixture mode reads only the isolated synthetic release tree, browser preferences and process list.
+$root = if ($FixtureRoot) { [IO.Path]::GetFullPath($FixtureRoot) } else { [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..')) }
+$chromeRoot = if ($FixtureRoot) { Join-Path $root 'chrome' } else { Join-Path $env:LOCALAPPDATA 'Google/Chrome/User Data' }
+$profileRoot = if ($FixtureRoot) { Join-Path $root 'profile' } else { Join-Path $env:APPDATA 'chat-on-steroids' }
+$selected = Get-Content -LiteralPath (Join-Path $root 'releases/selected.json') -Raw | ConvertFrom-Json
+$selectedDir = Join-Path $root $selected.directory
+$selectedExe = Join-Path $selectedDir 'Chat On Steroids.exe'
+$providers = @()
+foreach ($name in @('extension','extension-gemini')) {
+  $expected = Join-Path $selectedDir "resources/$name"
+  if ($name -eq 'extension-gemini' -and !(Test-Path -LiteralPath $expected -PathType Container)) { continue }
+  $stamp = (Get-Content -LiteralPath (Join-Path $expected 'build-stamp.txt') -Raw).Trim()
+  $mirror = Join-Path $profileRoot $name
+  $providers += [pscustomobject]@{ name=$name; expected=$expected; stamp=$stamp; mirror=$mirror; mirrorBytesMatch=(Tree-Matches $expected $mirror) }
+}
+$runningPaths = if ($FixtureRoot) { @(Get-Content -LiteralPath (Join-Path $root 'running.json') -Raw | ConvertFrom-Json) } else {
+  @(Get-Process -Name 'Chat On Steroids' -ErrorAction SilentlyContinue | Where-Object Path | Select-Object -ExpandProperty Path -Unique)
+}
+$runningPaths = @($runningPaths | Select-Object -Unique)
+$runningStamps = @($runningPaths | ForEach-Object {
+  $file = Join-Path (Split-Path -Parent $_) 'resources/extension/build-stamp.txt'
+  if (Test-Path -LiteralPath $file) { (Get-Content -LiteralPath $file -Raw).Trim() } else { '(missing)' }
+} | Select-Object -Unique)
+$runningSelected = $runningPaths.Count -eq 1 -and (Same-Path $runningPaths[0] $selectedExe)
 $profiles = @()
-$chromeRoot = Join-Path $env:LOCALAPPDATA 'Google/Chrome/User Data'
 if (Test-Path -LiteralPath $chromeRoot) {
-  foreach ($profile in @(Get-ChildItem -LiteralPath $chromeRoot -Directory |
-      Where-Object { $_.Name -eq 'Default' -or $_.Name -match '^Profile [0-9]+$' })) {
+  foreach ($profile in @(Get-ChildItem -LiteralPath $chromeRoot -Directory | Where-Object { $_.Name -eq 'Default' -or $_.Name -match '^Profile [0-9]+$' })) {
     $securePreferences = Join-Path $profile.FullName 'Secure Preferences'
     if (!(Test-Path -LiteralPath $securePreferences)) { continue }
     $preferences = Get-Content -LiteralPath $securePreferences -Raw | ConvertFrom-Json
-    if (!$preferences.extensions -or !$preferences.extensions.settings) { continue }
-    foreach ($extension in $preferences.extensions.settings.PSObject.Properties) {
+    $settings = Prop (Prop $preferences 'extensions') 'settings'
+    if (!$settings) { continue }
+    foreach ($extension in $settings.PSObject.Properties) {
       $entry = $extension.Value
-      $path = [string]$entry.path
-      if (!$path.StartsWith($root + [IO.Path]::DirectorySeparatorChar,
-          [StringComparison]::OrdinalIgnoreCase)) { continue }
-      $stampFile = Join-Path $path 'build-stamp.txt'
-      if (!(Test-Path -LiteralPath $stampFile)) { continue }
-      $stamp = (Get-Content -LiteralPath $stampFile -Raw).Trim()
-      $filesAgree = $true
-      foreach ($file in @(Get-ChildItem -LiteralPath $path -Recurse -File)) {
-        $relative = $file.FullName.Substring($path.Length + 1)
-        $expected = Join-Path $selectedExt $relative
-        if (!(Test-Path -LiteralPath $expected) -or
-            (Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $expected).Hash) {
-          $filesAgree = $false
-          break
-        }
-      }
-      $profiles += [pscustomobject]@{
-        profile = $profile.Name
-        stamp = $stamp
-        version = [string]$entry.service_worker_registration_info.version
-        selectedBytesMatch = $filesAgree -and ($stamp -eq $selectedStamp)
-      }
+      $registered = [string](Prop $entry 'path')
+      if (!$registered -or ![IO.Path]::IsPathRooted($registered)) { continue }
+      $registered = [IO.Path]::GetFullPath($registered).TrimEnd('\')
+      $name = Split-Path -Leaf $registered
+      $provider = @($providers | Where-Object { $_.name -eq $name }) | Select-Object -First 1
+      if (!$provider) { continue }
+      if (!(Same-Path $registered $provider.mirror) -and !$registered.StartsWith($root + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { continue }
+      $reasons = @(Prop $entry 'disable_reasons' | Where-Object { $null -ne $_ })
+      $enabled = ($reasons.Count -eq 0 -and (Prop $entry 'state') -ne 0)
+      $stampFile = Join-Path $registered 'build-stamp.txt'
+      $stamp = if (Test-Path -LiteralPath $stampFile) { (Get-Content -LiteralPath $stampFile -Raw).Trim() } else { '(missing)' }
+      $profiles += [pscustomobject]@{ profile=$profile.Name; id=$extension.Name; provider=$name; enabled=$enabled; stamp=$stamp;
+        version=[string](Prop (Prop $entry 'service_worker_registration_info') 'version'); selectedBytesMatch=($stamp -eq $provider.stamp -and (Tree-Matches $provider.expected $registered)) }
     }
   }
 }
-$mirror = Join-Path $env:APPDATA 'chat-on-steroids/extension/build-stamp.txt'
-$mirrorStamp = if (Test-Path -LiteralPath $mirror) { (Get-Content -LiteralPath $mirror -Raw).Trim() } else { '(missing)' }
-$runningUnique = @($runningStamps | Select-Object -Unique)
-$chromeUnique = @($profiles | ForEach-Object { $_.stamp } | Select-Object -Unique)
-$status = 'UNKNOWN'
-if ($runningUnique.Count -gt 1 -or $chromeUnique.Count -gt 1) { $status = 'MULTIPLE_VERSIONS' }
-elseif ($runningUnique.Count -eq 1 -and $chromeUnique.Count -eq 1) {
-  if ($runningUnique[0] -eq $chromeUnique[0] -and $mirrorStamp -eq $runningUnique[0]) {
-    $status = 'MATCH'
-  } else { $status = 'MISMATCH_ACTIVE' }
+$status='UNKNOWN'
+$enabledProfiles=@($profiles | Where-Object enabled)
+$duplicates=@($enabledProfiles | Group-Object profile,provider | Where-Object Count -gt 1)
+if ($runningPaths.Count -gt 1 -or $duplicates.Count -gt 0) { $status='MULTIPLE_VERSIONS' }
+elseif ($runningPaths.Count -eq 1 -and !$runningSelected) { $status='MISMATCH_ACTIVE' }
+elseif ($runningSelected) {
+  $status='MATCH'
+  foreach ($provider in $providers) {
+    $registered=@($enabledProfiles | Where-Object provider -eq $provider.name)
+    if ($registered.Count -eq 0) { if($status -eq 'MATCH'){ $status='UNKNOWN' }; continue }
+    if (!$provider.mirrorBytesMatch -or @($registered | Where-Object { !$_.selectedBytesMatch }).Count -gt 0) { $status='MISMATCH_ACTIVE' }
+  }
 }
-$result = [ordered]@{
-  status = $status
-  selectedStamp = $selectedStamp
-  runningStamps = $runningUnique
-  chromeProfiles = $profiles
-  mirrorStamp = $mirrorStamp
-}
+$result=[ordered]@{status=$status;selectedStamp=$providers[0].stamp;runningStamps=$runningStamps;runningSelected=$runningSelected;
+  chromeProfiles=$profiles;mirrorStamp=if(Test-Path -LiteralPath (Join-Path $providers[0].mirror 'build-stamp.txt')){(Get-Content -LiteralPath (Join-Path $providers[0].mirror 'build-stamp.txt') -Raw).Trim()}else{'(missing)'};
+  providers=@($providers | Select-Object name,stamp,mirrorBytesMatch);loadedState='NOT_PROVED_BY_DISK_OR_PREFERENCES'}
 $result | ConvertTo-Json -Depth 5
-if ($RequireMatch -and $status -ne 'MATCH') { throw 'Running COS and Chrome companion do not match' }
+if ($RequireMatch -and $status -ne 'MATCH') { throw 'Running selected COS and enabled companion files do not match' }

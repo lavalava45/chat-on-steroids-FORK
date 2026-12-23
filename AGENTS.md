@@ -620,6 +620,11 @@ from commit-pinned raw URLs and verified against Git blob hashes before publicat
 linked Skill keeps its own ID and existing files; the recorded origin revision describes those
 local files until an explicit update replaces them. Updates compare whole-package revisions,
 preserve local edits and swap through the managed-library owner.
+For a GitHub update whose strict local comparison cannot match the saved package baseline,
+the bounded fallback may omit only local CPython `__pycache__` bytecode with an ordinary
+adjacent source and verified file shape. It still must match the exact recorded revision,
+keeps all non-cache resources and all original byte bounds, refuses unknown files/links,
+and moves the entire previous folder (including the cache) to Trash after publication.
 When `CODEX_HOME` has a plugin cache (approved or as a user Skill area), that same read-only
 catalog may project Skills from the last `codex plugin list --json` installed/enabled snapshot.
 Only explicit `skills:library` inspection may create or refresh that runtime snapshot; session
@@ -7597,6 +7602,11 @@ on-disk backup, refusing an unknown third-party ref change. Do not publish a 'co
 release from the packaging command alone. Test with
 `scripts/test-register-local-cos.ps1` (isolated synthetic Git repository and packages).
 This is not a substitute for upstream's `release.yml` / `publish.yml` checks or live acceptance.
+The immutable build receipt records creation-time status; the selected/candidate/rollback
+registry, not that historical receipt label, owns current selection. The companion verifier
+checks both enabled provider registrations and exact stable-mirror bytes, independently of
+disabled copies; it does not certify the browser's currently loaded JavaScript. Its isolated
+fixtures are `scripts/test-verify-local-companion.ps1`.
 Interrupted in-place recovery of an unmarked legacy extension uses the durable sibling
 `userData/extension.recovery-incomplete` to refuse mixed bytes across lookups/restarts;
 clear it only after completed recovery or proof that the original legacy tree was unchanged.
