@@ -377,7 +377,7 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     });
     await drv.flush();
     const before = drv.calls.length;
-    expect(drv.wake({ type: 'clf-gemini-driver-ping' })).toEqual({ ok: true, geminiDriverVersion: 1, busy: false, deliveryUnsafe: false });
+    expect(drv.wake({ type: 'clf-gemini-driver-ping' })).toEqual({ ok: true, geminiDriverVersion: 1, documentUrl: 'https://gemini.google.com/app/aaaa1111bbbb2222', busy: false, deliveryUnsafe: false });
     expect(drv.calls).toHaveLength(before);
     expect(drv.clickedSends).toHaveLength(0);
   });

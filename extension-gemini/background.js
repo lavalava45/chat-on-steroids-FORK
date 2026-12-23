@@ -112,18 +112,29 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     })().finally(() => { pairing = null; });
     return pairing;
   }
-  function ownsDocument(source) { const d = docs.get(source?.tab); return !!d && d.documentId === source.documentId && d.navigationEpoch === source.navigationEpoch; }
+  function ownsDocument(source) { const d = docs.get(source?.tab); return !!d && d.documentId === source.documentId && d.navigationEpoch === source.navigationEpoch && d.url === source.url; }
   async function authorizeDocument(sender, message) {
     await load(); const id = sender?.tab?.id, doc = sender?.documentId;
     if (!Number.isInteger(id) || sender.frameId !== 0 || !doc || !isGeminiUrl(sender.url) || sender.documentLifecycle && sender.documentLifecycle !== 'active') return {ok:false,error:'document_identity_missing'};
     const tab = await chrome.tabs.get(id).catch(() => null);
-    if (!tab || tab.incognito || tab.pendingUrl || !isGeminiUrl(tab.url) || new URL(tab.url).href !== new URL(sender.url).href) return {ok:false,error:'wrong_provider'};
+    if (!tab || tab.incognito || tab.pendingUrl || !isGeminiUrl(tab.url)) return {ok:false,error:'wrong_provider'};
     const previous = docs.get(id), epoch = Number(message.navigationEpoch);
     if (!Number.isSafeInteger(epoch) || epoch < 0 || retired.get(id)?.has(doc) || previous?.documentId === doc && epoch < previous.navigationEpoch) return {ok:false,error:'stale_document'};
     // Only explicit registration may replace a document. Late handlers never replace a newer registration.
     if (message.type !== 'register_document' && previous?.documentId !== doc) return {ok:false,error:'document_unregistered'};
+    const currentUrl = new URL(tab.url).href;
+    if (new URL(sender.url).href !== currentUrl) {
+      // Chrome may retain the initial sender URL after Gemini's same-document /app -> /app/id transition.
+      // Do not accept an asserted URL alone: address the exact active document and ask it for its live
+      // location, then recheck the tab. The proof cannot come from a replacement document or other tab.
+      const proof=await tabReply(id,{type:'clf-gemini-driver-ping'},{documentId:doc});
+      const latest=await chrome.tabs.get(id).catch(()=>null);
+      if(proof?.ok!==true||proof.documentUrl!==currentUrl||!latest||latest.pendingUrl||
+        latest.url!==tab.url||!isGeminiUrl(latest.url))return {ok:false,error:'stale_document'};
+    }
+    if(message.type==='register_document'&&message.url&&new URL(message.url).href!==currentUrl)return {ok:false,error:'wrong_chat'};
     if (previous && previous.documentId !== doc) { const old = retired.get(id) || new Set(); old.add(previous.documentId); retired.set(id,new Set([...old].slice(-8))); }
-    const source = {ok:true,tab:id,documentId:doc,navigationEpoch:epoch}; docs.set(id,source); await saveDocs(); return source;
+    const source = {ok:true,tab:id,documentId:doc,navigationEpoch:epoch,url:currentUrl}; docs.set(id,source); await saveDocs(); return source;
   }
   async function tabReply(id, message, opts, ms = 3500) {
     let timer; try { return await Promise.race([chrome.tabs.sendMessage(id,message,opts), new Promise(resolve => {timer = setTimeout(() => resolve(null),ms);})]); }

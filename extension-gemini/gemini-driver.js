@@ -985,7 +985,7 @@
         !active?.uncertain && !active?.stopped;
       const deliveryUnsafe = Boolean(busy || active?.uncertain || (active?.pendingResult && !recoverablePreparation) ||
         (active?.deliveryPending && !active?.sentEcho) || active?.goalAwaiting?.prefix);
-      if (dom.isGeminiUrl(location.href)) reply({ ok: true, geminiDriverVersion: 1, deliveryUnsafe,
+      if (dom.isGeminiUrl(location.href)) reply({ ok: true, geminiDriverVersion: 1, documentUrl: location.href, deliveryUnsafe,
         busy: deliveryUnsafe || dom.turnState(document).generating });
       return;
     }

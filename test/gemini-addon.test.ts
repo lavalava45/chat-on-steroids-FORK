@@ -65,6 +65,16 @@ describe('independent Gemini addon',()=>{
     const f=fixture();f.tabs.set(4,{id:4,url:gem,status:'complete'});expect(await f.reg(4,'old')).toMatchObject({ok:true});expect(await f.reg(4,'new')).toMatchObject({ok:true});expect(await f.reg(4,'old')).toMatchObject({ok:false});
     f.tabs.set(5,{id:5,url:other,status:'complete'});expect(await f.reg(5,'foreign')).toMatchObject({ok:false});
   });
+  it.each(['same-document','wrong-proof','pending-navigation','foreign-origin'])('requires exact active document proof across Gemini SPA navigation (%s)',async scenario=>{
+    const f=fixture(),home='https://gemini.google.com/app?cos-input='+INPUT;
+    f.tabs.set(81,{id:81,url:home,status:'complete'});
+    expect(await f.reg(81,'same-doc',home)).toMatchObject({ok:true});
+    f.tabs.set(81,{id:81,url:gem,status:'complete',pendingUrl:scenario==='pending-navigation'?other:undefined});
+    f.chrome.tabs.sendMessage.mockImplementation(async()=>({ok:true,documentUrl:scenario==='wrong-proof'?home:gem}));
+    const response=await new Promise<any>(resolve=>f.addon.message({type:'register_document',navigationEpoch:1,url:gem},{id:'addon',tab:{id:81},documentId:'same-doc',frameId:0,url:scenario==='foreign-origin'?other:home},resolve));
+    expect(response.ok).toBe(scenario==='same-document');
+    if(scenario==='same-document')expect(f.chrome.tabs.sendMessage).toHaveBeenCalledWith(81,{type:'clf-gemini-driver-ping'},{documentId:'same-doc'});
+  });
   it('does not ask an unrelated installed COS to pair',async()=>{
     const f=fixture();f.fetcher.mockImplementation(async(url:string)=>url.startsWith('chrome-extension')?{text:async()=>''} as any:{ok:true,json:async()=>({app:'chat-on-steroids',bridge:15})} as any);
     expect(await f.addon.pair()).toMatchObject({ok:false,error:'app_not_found'});
