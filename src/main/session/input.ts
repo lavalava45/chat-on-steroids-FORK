@@ -125,6 +125,8 @@ const entrySchema = inputArgs.extend({
   recovery: z.object({ questionId: z.string(), episode: z.string().max(200).optional(), pro: z.boolean(), busyUntil: z.number(), phase: z.enum(['ready', 'stopping', 'reloading', 'resumed']), reloadOwner: z.string().optional(),
     /** First release of an unbroken run of pages withdrawing this Continue before Send (#820). */
     withdrawnSince: z.number().optional(),
+    /** Pace repeated pre-Send withdrawals without retiring the still-owed Continue. */
+    retryAt: z.number().int().nonnegative().optional().catch(undefined),
     /** A page refused this Continue before claiming it, so it ended unsent; see endRecoveryInput. */
     ended: z.literal('page-final').optional() }).optional(),
   /** Exact tool-free turn this explicit browser correction may interrupt. */
@@ -547,6 +549,8 @@ export function deliveryProof(row: Readonly<InputEntry>): DeliveryProof {
 }
 const preparable = (row: InputEntry): boolean => row.state === 'queued' ||
   (row.state === 'browser' && row.requiresAuthorization === true && row.sendAuthorizedAt === undefined);
+const recoveryClaimCoolingDown = (row: InputEntry): boolean => row.state === 'queued' &&
+  (row.recovery?.retryAt ?? 0) > Date.now();
 /** A schedule is appended behind authored work and may not jump its delivery custody. */
 async function hasPendingUserInput(rows: InputEntry[], sessionId: string, now = Date.now()): Promise<boolean> {
   const session = await queueGoalSession(rows, sessionId);
@@ -2493,7 +2497,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
         if (entry.scheduled && entry.scheduledPickupSince !== undefined) scheduledPickupPauses.add(entry.id);
       };
       if (companionOf(current, entry)) { pauseScheduledPickup(); continue; }
-      if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) { pauseScheduledPickup(); continue; }
+      if (!preparable(entry) || recoveryClaimCoolingDown(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) { pauseScheduledPickup(); continue; }
       if (entry.scheduled && entry.sessionId && await hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
       if (queuedFollowup(entry) && !(entry.state === 'browser' && entry.completedTurnId) && !(await completedStageBoundary(entry, current))) { pauseScheduledPickup(); continue; }
       if (!(await browserInputAllowed(entry))) { pauseScheduledPickup(); continue; }
@@ -2552,7 +2556,8 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
 }
 /**
  * Why a queued message is not on the offer list, in the order `pendingBrowserInputs` checks; null
- * when it is offered. A page cannot claim a message the app itself withholds, so reloading the page
+ * when it is offered (except for the short recovery-claim cooldown, which a reload can help resolve).
+ * That cooldown paces delivery attempts, not the independently owed shared pickup repair. A page cannot claim a message the app itself withholds, so reloading the page
  * for it changes nothing (2026-10-31: an automatic Continue sat withheld after a silence reload, the
  * pickup reloaded the chat for it and then gave up, and nothing anywhere said which gate held it).
  */
@@ -2930,7 +2935,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id);
-    if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    if (!entry || !preparable(entry) || recoveryClaimCoolingDown(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
     // An older browser that would Send immediately from claim cannot take this
     // automatic rotation: it must pass the separate durable Send fence.
     if (afterStopRotation(entry) && !requiresAuthorization) {
@@ -3285,11 +3290,11 @@ export function authorizeBrowserHelperRetry(id: string, sourceSessionId: string)
 /**
  * How long pages may keep withdrawing one automatic Continue before Send. Measured in #820: a page
  * that refuses for a reason it cannot get past released the same ticket about once a second for
- * many minutes, its text left in the composer. Past this, the Continue ends and the log says why.
+ * many minutes, its text left in the composer. Past this, pace claims instead of ending the ticket:
+ * the shared pickup schedule and its ordinary-message fallback still own the unfinished work.
  */
 export const RECOVERY_WITHDRAW_LIMIT_MS = 3 * 60_000;
-/** What the chat shows for a Continue that found no safe moment; the exact reason is in the log. */
-export const RECOVERY_WITHDRAWN_ERROR = 'Automatic Continue found no safe moment to send for 3 minutes. Send Continue yourself to go on.';
+export const RECOVERY_WITHDRAW_RETRY_MS = 60_000;
 
 /**
  * Ends an automatic Continue that a page refuses before ever claiming it, because ChatGPT shows
@@ -3428,15 +3433,13 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
       }
       const now = Date.now();
       const since = entry.recovery.withdrawnSince ?? now;
-      if (now - since >= RECOVERY_WITHDRAW_LIMIT_MS) {
-        logWarn(`input ${entry.id}: automatic Continue ended — pages withdrew it before Send for ` +
-          `${Math.round((now - since) / 60_000)} minutes (last: ${told.slice(0, 160)})`);
-        await commit(current.map(row => row === entry
-          ? { ...row, state: 'failed', owner: null, error: RECOVERY_WITHDRAWN_ERROR } : row));
-        return true;
-      }
-      await commit(current.map(row => row === entry
-        ? { ...releaseRecoveryClaim(row, error), recovery: { ...releaseRecoveryClaim(row, error).recovery!, withdrawnSince: since } } : row));
+      const cooling = now - since >= RECOVERY_WITHDRAW_LIMIT_MS;
+      const released = releaseRecoveryClaim(entry, error);
+      await commit(current.map(row => row === entry ? { ...released, recovery: { ...released.recovery!,
+        withdrawnSince: since, ...(cooling ? { retryAt: now + RECOVERY_WITHDRAW_RETRY_MS } : {}) } } : row));
+      if (cooling && entry.recovery.retryAt === undefined)
+        logWarn(`input ${entry.id}: automatic Continue slowed — pages withdrew it before Send for ` +
+          `${Math.round((now - since) / 60_000)} minutes; keeping the same ticket for pickup recovery (last: ${told.slice(0, 160)})`);
       return true;
     }
     // The document reports this only while its native Send has never been attempted.

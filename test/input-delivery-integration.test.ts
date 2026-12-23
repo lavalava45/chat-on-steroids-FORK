@@ -718,7 +718,7 @@ it('counts only messages a browser is sending, not one handed to a tool caller (
     .filter(state => inBrowserDelivery({ state } as never))).toEqual(['browser', 'decision']);
 });
 
-it('says why a page withdrew a Continue and ends it after three minutes of withdrawals (#820)', async () => {
+it('says why a page withdrew a Continue and slows claims without losing the recovery after three minutes (#820)', async () => {
   // Measured in #820: a page released the same automatic Continue about once a second for many
   // minutes, its text left in the composer, and the log never said why after the first time.
   let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -765,16 +765,31 @@ it('says why a page withdrew a Continue and ends it after three minutes of withd
       expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued',
         recovery: { withdrawnSince: firstRelease } });
     }
-    // Past three minutes of nothing but withdrawals the Continue ends, and the log says why.
+    // Past three minutes of withdrawals the same unsent ticket must remain owed to the
+    // shared pickup recovery, not end before its ten-minute ordinary-message fallback.
     now = firstRelease + input.RECOVERY_WITHDRAW_LIMIT_MS;
     expect(await input.claimBrowserInput(row.id, 'a-document', conversationId, true)).not.toBeNull();
     expect(await input.failBrowserInput(row.id, 'a-document', withdrawn, 'page-unreadable')).toBe(true);
-    // The chat shows one translated sentence that says what to do; the code stays in the log (#1586).
-    expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'failed',
-      error: input.RECOVERY_WITHDRAWN_ERROR });
-    expect(getLog().some(entry => entry.message.includes('automatic Continue ended') && entry.message.includes('page-unreadable'))).toBe(true);
+    const retryAt = now + input.RECOVERY_WITHDRAW_RETRY_MS;
+    expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued', owner: null,
+      recovery: { withdrawnSince: firstRelease, retryAt } });
+    expect(getLog().some(entry => entry.message.includes('automatic Continue slowed') && entry.message.includes('page-unreadable'))).toBe(true);
+    expect((await input.pendingBrowserInputs()).some(item => item.id === row.id)).toBe(false);
+    expect(await input.claimBrowserInput(row.id, 'stale-offer', conversationId, true)).toBeNull();
     input.resetInputForTests();
-    expect((await input.pendingBrowserInputs()).filter(item => item.id === row.id)).toEqual([]);
+    expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued', text: row.text,
+      recovery: { withdrawnSince: firstRelease, retryAt } });
+    expect((await input.pendingQueuedPickups()).some(item => item.inputId === row.id)).toBe(true);
+    expect(await input.queuedInputOfferBlocker(row.id)).toBeNull();
+    now = retryAt - 1;
+    expect(await input.claimBrowserInput(row.id, 'next-document', conversationId, true)).toBeNull();
+    now = retryAt;
+    expect((await input.pendingBrowserInputs()).some(item => item.id === row.id)).toBe(true);
+    expect(await input.claimBrowserInput(row.id, 'next-document', conversationId, true)).not.toBeNull();
+    expect(await input.failBrowserInput(row.id, 'next-document', withdrawn, 'page-unreadable')).toBe(true);
+    expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued',
+      recovery: { withdrawnSince: firstRelease, retryAt: now + input.RECOVERY_WITHDRAW_RETRY_MS } });
+    expect(getLog().filter(entry => entry.message.includes(`input ${row.id}: automatic Continue slowed`))).toHaveLength(1);
   } finally { clock.mockRestore(); }
 });
 
@@ -3233,19 +3248,33 @@ describe('native progress silence authority', () => {
     });
   });
 
-  it('sends an automatic Continue no page claims as an ordinary message after a reload and ten minutes, instead of stopping', async () => {
+  it.each(['unclaimed', 'withdrawn with Goal'] as const)('sends an automatic Continue (%s) as an ordinary message after a reload and ten minutes, instead of stopping', async scenario => {
     let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     try {
       const source = await open('gpt-5.6-sol');
+      if (scenario === 'withdrawn with Goal') await goal.setGoalSwitchNow(source.conversationId, 'goal', true);
       expect(await input.fileRecoveryInput(source.session.id, source.conversationId, source.turnId, false, () => true)).toBe(true);
       const ticket = (await input.listInputs()).find(row => row.recovery && row.state === 'queued')!;
       await post('/events', { conversationId: source.conversationId, events: [
         { kind: 'turn_end', turnId: source.turnId, outcome: 'stalled', time: now }
       ] });
-      // The page reloads on the pickup schedule and never claims the ticket.
+      const withdraw = async () => {
+        const claim = { id: ticket.id, owner: 'withdrawing-page', conversationId: source.conversationId };
+        expect((await post('/input/claim', { ...claim, requiresAuthorization: true })).body.input).toBeDefined();
+        expect((await post('/input/fail', { ...claim, error: 'After-turn pickup was withdrawn before Send.', detail: 'send-not-ready' })).body.ok).toBe(true);
+      };
+      if (scenario === 'withdrawn with Goal') await withdraw();
+      // The page reloads on the pickup schedule but does not deliver the ticket.
       let reloads = 0;
       for (let minute = 1; minute <= 16; minute++) {
         now += 60_000;
+        if (scenario === 'withdrawn with Goal' && minute === 3) {
+          await withdraw();
+          input.resetInputForTests();
+          expect((await input.listInputs()).find(row => row.id === ticket.id)).toMatchObject({
+            state: 'queued', recovery: { retryAt: now + input.RECOVERY_WITHDRAW_RETRY_MS }
+          });
+        }
         await (await bridge()).sweepStaleSwarm(now);
         const repairs = (await post('/status', { openConversations: [source.conversationId] })).body.repairs ?? [];
         for (const repair of repairs.filter((row: any) => row.conversationId === source.conversationId)) {
