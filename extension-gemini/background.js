@@ -26,7 +26,7 @@ const providerRow = row => uuid(row?.id) && row.provider === 'gemini' && (!row.c
 // Exported for isolated transport/ownership regression tests. No native API runs until start().
 export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.WebSocket) {
   const activeTabs = createActiveTabs(chrome);
-  let options, loading, port, socket, socketPort, pumpFlight, pumpAgain = false, pairing, discovery, connectionEpoch = 0;
+  let options, loading, port, socket, socketPort, pumpFlight, pumpAgain = false, pairing, pairingEpoch, discovery, connectionEpoch = 0;
   const docs = new Map(), retired = new Map(), queues = new Map(), revisions = new Map(), discardedWakes = new Map();
   let elections = {}, stateSaved = Promise.resolve(), electionSaved = Promise.resolve();
   const KEY = 'cosGeminiAddon';
@@ -76,6 +76,7 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     return discovery;
   }
   function closeSocket() { const old = socket; socket = null; socketPort = null; try { old?.close(); } catch {} }
+  const connected = epoch => epoch === connectionEpoch && !!options?.token && !options.disconnected;
   function connectWake() {
     if (!Socket || !port || !options.token || options.disconnected) return;
     if (socketPort === port && socket && socket.readyState <= 1) return;
@@ -87,32 +88,43 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
   const allowedRoute = /^\/(?:status|input\/(?:claim|ack|answer|fail|opening-unavailable|stage-prompt)|events|activity|goal\/(?:draft|ack)|provider-tool\/step|repairs\/claim|gemini\/update)(?:\?|$)/;
   async function call(route, init = {}) {
     if (!allowedRoute.test(route)) return {ok:false,status:403,error:'wrong_provider_route'};
+    await load(); const epoch = connectionEpoch;
     const candidate = await discover();
-    if (!candidate || !options.token || options.disconnected) return {ok:false,status:0,error:'gemini_addon_not_paired'};
+    if (!candidate || !connected(epoch)) return {ok:false,status:0,error:'gemini_addon_not_paired'};
+    const credential=options.token, current=()=>connected(epoch)&&credential===options.token&&candidate===port;
+    const stale={ok:false,status:0,error:'stale_connection'};
     const {timeoutMs = REQUEST_TIMEOUT_MS, isCurrent, ...rest} = init;
-    if (isCurrent && !isCurrent()) return {ok:false,status:0,error:'stale_document'};
     try {
-      const r = await bounded(`http://127.0.0.1:${candidate}${route}`, {...rest, headers: await headers(true)}, timeoutMs);
+      const requestHeaders=await headers(true);
+      if(!current())return stale;
+      if(isCurrent&&!isCurrent())return {ok:false,status:0,error:'stale_document'};
+      const r = await bounded(`http://127.0.0.1:${candidate}${route}`, {...rest, headers: requestHeaders}, timeoutMs);
       const data = await r.json().catch(() => ({}));
-      if (r.status === 401) { delete options.token; options.disconnected = true; await persist(); closeSocket(); }
+      if(!current())return stale;
+      if (r.status === 401) { connectionEpoch++;delete options.token; options.disconnected = true;closeSocket();await Promise.all([persist(),activeTabs.revoke().catch(()=>{})]); }
       if (r.ok) connectWake();
       return {ok:r.ok,status:r.status,data};
-    } catch { closeSocket(); port = null; return {ok:false,status:0,error:'bridge_unconfirmed'}; }
+    } catch { if(!current())return stale;closeSocket(); port = null; return {ok:false,status:0,error:'bridge_unconfirmed'}; }
   }
   // Pair explicitly in the app; never silently rotate a shared browser token.
   async function pair() {
-    if (pairing) return pairing;
-    pairing = (async () => {
-      const epoch = connectionEpoch, candidate = await discover();
+    await load();const epoch=connectionEpoch;
+    if (pairing&&pairingEpoch===epoch) return pairing;
+    const tracked = (async () => {
+      const candidate = await discover();
       if (!candidate) return {ok:false,error:'app_not_found'};
       try {
-        const res = await bounded(`http://127.0.0.1:${candidate}/pair`, {method:'POST',headers:await headers(),body:JSON.stringify({reuse:true,reconnect:true})}, 120000);
+        const requestHeaders=await headers();
+        if(connectionEpoch!==epoch)return {ok:false,error:'disconnected'};
+        const res = await bounded(`http://127.0.0.1:${candidate}/pair`, {method:'POST',headers:requestHeaders,body:JSON.stringify({reuse:true,reconnect:true})}, 120000);
         const body = await res.json().catch(() => ({}));
         if (!res.ok || !body.token || connectionEpoch !== epoch) return {ok:false,error:body.error || 'pairing_failed'};
-        options.token = body.token; options.disconnected = false; await persist(); connectWake(); void pump().catch(() => {}); return {ok:true};
+        const pairedEpoch=++connectionEpoch;closeSocket();options.token = body.token; options.disconnected = false; await persist();
+        if(!connected(pairedEpoch))return {ok:false,error:'disconnected'};
+        connectWake(); void pump().catch(() => {}); return {ok:true};
       } catch { return {ok:false,error:'pairing_unconfirmed'}; }
-    })().finally(() => { pairing = null; });
-    return pairing;
+    })().finally(() => { if(pairing===tracked){pairing=null;pairingEpoch=undefined;} });
+    pairing=tracked;pairingEpoch=epoch;return tracked;
   }
   function ownsDocument(source) { const d = docs.get(source?.tab); return !!d && d.documentId === source.documentId && d.navigationEpoch === source.navigationEpoch && d.url === source.url && (d.revision ?? 0) === (source.revision ?? 0) && (source.revision ?? 0) === (revisions.get(source.tab) ?? 0); }
   async function authorizeDocument(sender, message) {
@@ -146,14 +158,15 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
   }
   const handlers = createGeminiHandlers({ownsDocument,geminiConversationFromUrl,isGeminiUrl,call,activeTabs,tabReply,uploadGeminiResult,EVENTS_REQUEST_TIMEOUT_MS,REQUEST_TIMEOUT_MS});
   async function ownedSource(tab) { const source = docs.get(tab.id); return source && ownsDocument(source) ? source : null; }
-  async function ensureDriver(tab) {
+  async function ensureDriver(tab, epoch=connectionEpoch) {
+    await load();if(!connected(epoch))return;
     if (!isGeminiUrl(tab.url) || tab.pendingUrl || tab.incognito || tab.discarded || tab.status !== 'complete' || !Number.isInteger(tab.id)) return;
     if ((await tabReply(tab.id,{type:'clf-gemini-driver-ping'}))?.ok === true) return;
     const current = await chrome.tabs.get(tab.id).catch(()=>null);
-    if (!current || current.url !== tab.url || current.pendingUrl || current.discarded || current.status !== 'complete' || !isGeminiUrl(current.url)) return;
+    if (!connected(epoch)||!current || current.url !== tab.url || current.pendingUrl || current.discarded || current.status !== 'complete' || !isGeminiUrl(current.url)) return;
     await chrome.scripting.executeScript({target:{tabId:tab.id},files:['gemini-dom.js','gemini-driver.js']}).catch(()=>{});
   }
-  async function closeTerminal(row, tabs) {
+  async function closeTerminal(row, tabs, epoch=connectionEpoch) {
     if (tabs.length !== 1) return; const tab = tabs[0], source = await ownedSource(tab);
     if (!source || tab.pinned || tab.pendingUrl || tab.incognito || tab.discarded) return;
     const message = row.lifetime === 'temporary-planner' && row.conversationId && row.owner ? {type:'clf-close-temporary-planner',id:row.id,owner:row.owner} :
@@ -161,21 +174,21 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     if (!message) return;
     const proof = await tabReply(tab.id,message,{documentId:source.documentId});
     const current = await chrome.tabs.get(tab.id).catch(() => null);
-    if (proof?.safe === true && (message.type !== 'clf-close-temporary-planner' || proof.conversationId === row.conversationId) && ownsDocument(source) && current && current.url === tab.url && !current.pendingUrl && !current.pinned && !current.incognito && matches(row,current)) await chrome.tabs.remove(tab.id);
+    if (connected(epoch)&&proof?.safe === true && (message.type !== 'clf-close-temporary-planner' || proof.conversationId === row.conversationId) && ownsDocument(source) && current && current.url === tab.url && !current.pendingUrl && !current.pinned && !current.incognito && matches(row,current)) await chrome.tabs.remove(tab.id);
   }
-  async function deliver(row, list, background, allowWake = false) {
-    if (!providerRow(row)) return;
+  async function deliver(row, list, background, allowWake = false, epoch=connectionEpoch) {
+    if (!connected(epoch)||!providerRow(row)) return;
     const candidates = list.filter(tab => matches(row,tab) && !tab.incognito);
-    if (row.close) { await closeTerminal(row,candidates); return; }
+    if (row.close) { await closeTerminal(row,candidates,epoch); return; }
     if (candidates.length > 1) return; // Never choose among duplicated exact chats/drafts.
     let tab = candidates[0], elected = elections[row.id];
     if (tab && elected?.tab !== undefined && elected.tab !== tab.id) return;
     if (!tab && elected) {
       if (!row.conversationId && !row.lifetime && Number.isInteger(elected.tab) && elected.stage === 'ready') {
         const all = await chrome.tabs.query({}).catch(() => null);
-        if (all && !all.some(t=>t.id===elected.tab || matches(row,t))) {
+        if (connected(epoch)&&all && !all.some(t=>t.id===elected.tab || matches(row,t))) {
           const receipt = await call('/input/opening-unavailable',{method:'POST',body:JSON.stringify({id:row.id,tab:elected.tab,stage:'ready'})});
-          if (receipt.ok && receipt.data?.reopen) { delete elections[row.id]; await saveElections(); }
+          if (connected(epoch)&&receipt.ok && receipt.data?.reopen) { delete elections[row.id]; await saveElections(); }
         }
       }
       return; // No tab recreation after uncertain creation/Send.
@@ -188,12 +201,13 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
           const source = await ownedSource(home); if (!source) continue;
           const probe = ()=>tabReply(home.id,{type:'clf-gemini-reuse-home'},{documentId:source.documentId});
           if ((await probe())?.safe !== true || !ownsDocument(source)) continue;
+          if(!connected(epoch))return;
           elections[row.id]={tab:home.id,stage:'ready'}; await saveElections();
           const current=await chrome.tabs.get(home.id).catch(()=>null);
           if (!current || current.url!==home.url || current.pinned || current.pendingUrl || !ownsDocument(source) || (await probe())?.safe!==true) return;
           const latest=await chrome.tabs.query({}).catch(()=>null);
           const exact=latest?.filter(t=>!t.incognito&&matches(row,t));
-          if(!latest || exact.length){
+          if(!connected(epoch)||!latest || exact.length){
             // No navigation occurred. Retire the unused election so a later
             // pass can adopt the exact opening instead of borrowing this home.
             delete elections[row.id];await saveElections();return;
@@ -204,11 +218,12 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
         }
       }
       if (!tab && !elections[row.id]) {
+        if(!connected(epoch))return;
         elections[row.id]={stage:'creating'}; await saveElections(); // A crash cannot buy another opening.
         // The storage write yields; Chrome may have opened the exact chat in
         // the meantime. Query failure is not evidence of an empty browser.
         const latest=await chrome.tabs.query({}).catch(()=>null);
-        if(!latest){delete elections[row.id];await saveElections();return;}
+        if(!connected(epoch)||!latest){delete elections[row.id];await saveElections();return;}
         if(latest.some(t=>!t.incognito&&matches(row,t)))return;
         tab=await chrome.tabs.create({url,active:!background});
       }
@@ -220,10 +235,9 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     // tab or a live/claimed Send. The driver must still prove custody after load.
     if (tab.discarded === true) {
       if (!allowWake || !row.conversationId || row.directTurn || row.recovery || tab.pendingUrl || tab.frozen || discardedWakes.get(row.id) === tab.id) return;
-      const epoch = connectionEpoch;
       const current = await chrome.tabs.get(tab.id).catch(() => null);
       const exact = (await chrome.tabs.query({url:GEMINI})).filter(t => matches(row,t) && !t.incognito);
-      if (epoch !== connectionEpoch || !options.token || options.disconnected || exact.length !== 1 || exact[0].id !== tab.id ||
+      if (!connected(epoch) || exact.length !== 1 || exact[0].id !== tab.id ||
           !current || current.url !== tab.url || current.incognito || current.pendingUrl || current.frozen || current.discarded !== true ||
           exact[0].discarded !== true || exact[0].pendingUrl || exact[0].frozen || elections[row.id]?.tab !== tab.id) return;
       discardedWakes.set(row.id,tab.id);
@@ -233,29 +247,32 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     discardedWakes.delete(row.id);
     // The driver authorizes Send from the exact document; this message is only a wake hint.
     const source=await ownedSource(tab);
-    if (source && !tab.pendingUrl) await tabReply(tab.id,{type:'clf-desktop-input',id:row.id,conversationId:row.conversationId??null},{documentId:source.documentId});
+    if (connected(epoch)&&source && !tab.pendingUrl) await tabReply(tab.id,{type:'clf-desktop-input',id:row.id,conversationId:row.conversationId??null},{documentId:source.documentId});
   }
-  async function repair(row, list) {
+  async function repair(row, list, epoch=connectionEpoch) {
     // A queued Continue/Goal follow-up uses the same claimed reload protocol.
     // The exact idle document and server-side repair custody still gate it.
-    if (!geminiId(row.conversationId)||!['silence','goal'].includes(row.reason)||!row.requiresClaim) return;
+    if (!connected(epoch)||!geminiId(row.conversationId)||!['silence','goal'].includes(row.reason)||!row.requiresClaim) return;
     const candidates=list.filter(t=>!t.incognito&&matches(row,t));
     if(candidates.length!==1)return;const tab=candidates[0],source=await ownedSource(tab);
     if(!source||tab.pendingUrl||tab.incognito||tab.discarded||tab.frozen)return;
     const token=encodeURIComponent(row.token), probe=expected=>tabReply(tab.id,{type:'clf-repair-check',conversationId:row.conversationId,...(expected?{expected}:{})},{documentId:source.documentId});
-    const check=await probe();if(check?.safe!==true||check.conversationId!==row.conversationId){if(check?.safe===false)await call(`/status?repairHeld=${token}&why=${encodeURIComponent(check.why||'page-busy')}`);return;}
+    const check=await probe();if(!connected(epoch))return;if(check?.safe!==true||check.conversationId!==row.conversationId){if(check?.safe===false)await call(`/status?repairHeld=${token}&why=${encodeURIComponent(check.why||'page-busy')}`);return;}
     const claim=await call('/repairs/claim',{method:'POST',body:JSON.stringify({token:row.token})});if(!claim.ok||claim.data?.allowed!==true)return;
     const latest=await probe({revision:check.revision}),current=await chrome.tabs.get(tab.id).catch(()=>null);
+    if(!connected(epoch))return;
     if(!current||current.pendingUrl||current.url!==tab.url||!ownsDocument(source)||latest?.safe!==true||latest.conversationId!==row.conversationId||latest.revision!==check.revision){await call(`/status?repairFailed=${token}&repairAction=reloaded&why=changed`);return;}
-    try{await chrome.tabs.reload(tab.id);await call(`/status?repaired=${token}&repairAction=reloaded`);}catch{await call(`/status?repairFailed=${token}&repairAction=reloaded&why=error`);}
+    try{await chrome.tabs.reload(tab.id);if(connected(epoch))await call(`/status?repaired=${token}&repairAction=reloaded`);}catch{if(connected(epoch))await call(`/status?repairFailed=${token}&repairAction=reloaded&why=error`);}
   }
   async function pumpOnce() {
     await load(); if (!options.token || options.disconnected) { await activeTabs.revoke().catch(()=>{}); return; }
     const epoch = connectionEpoch;
     const list=await chrome.tabs.query({url:GEMINI});
-    for (const tab of list) await ensureDriver(tab);
+    for (const tab of list) {if(!connected(epoch))return;await ensureDriver(tab,epoch);}
+    if(!connected(epoch))return;
     const open=[...new Set(list.filter(t=>!t.incognito).flatMap(t=>[geminiConversationFromUrl(t.url),geminiConversationFromUrl(t.pendingUrl)]).filter(Boolean))];
     const status=await call('/status',{method:'POST',body:JSON.stringify({openConversations:[],geminiOpenConversations:open})});
+    if(!connected(epoch))return;
     if(!status.ok){await activeTabs.revoke().catch(()=>{});return;}const data=status.data||{};
     const offer=data.extensionUpdate;
     if(offer?.build && !offer.busy && options.lastReloadOffer!==offer.build &&
@@ -276,20 +293,22 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
         const proof=source&&await tabReply(tab.id,{type:'clf-gemini-driver-ping'},{documentId:source.documentId});
         if(!proof?.ok||proof.busy!==false||proof.deliveryUnsafe!==false||!ownsDocument(source)){idle=false;break;}
       }
+      if(!connected(epoch))return;
       if(idle) {
         const prepared=await call('/gemini/update',{method:'POST',body:'{}'});
-        if(prepared.ok&&prepared.data?.ready===true&&prepared.data.build===offer.build) {
-          options.lastReloadOffer=offer.build;await persist();chrome.runtime.reload();return;
+        if(connected(epoch)&&prepared.ok&&prepared.data?.ready===true&&prepared.data.build===offer.build) {
+          options.lastReloadOffer=offer.build;await persist();if(connected(epoch))chrome.runtime.reload();return;
         }
       }
     }
+    if(!connected(epoch))return;
     if(Array.isArray(data.inputOpeningIds)){const active=new Set(data.inputOpeningIds);for(const id of Object.keys(elections))if(!active.has(id))delete elections[id];for(const id of discardedWakes.keys())if(!active.has(id))discardedWakes.delete(id);await saveElections();}
-    for(const row of (data.inputs||[]).slice(0,50))await deliver(row,await chrome.tabs.query({url:GEMINI}),data.background===true,Array.isArray(data.inputSendingIds)&&!data.inputSendingIds.includes(row.id)).catch(()=>{});
-    for(const row of (data.repairs||[]).slice(0,40))await repair(row,await chrome.tabs.query({url:GEMINI})).catch(()=>{});
+    for(const row of (data.inputs||[]).slice(0,50)){if(!connected(epoch))return;await deliver(row,await chrome.tabs.query({url:GEMINI}),data.background===true,Array.isArray(data.inputSendingIds)&&!data.inputSendingIds.includes(row.id),epoch).catch(()=>{});}
+    for(const row of (data.repairs||[]).slice(0,40)){if(!connected(epoch))return;await repair(row,await chrome.tabs.query({url:GEMINI}),epoch).catch(()=>{});}
     // A Gemini-only rendering policy cannot hold any other provider's native debugger.
     const busy=new Set((data.conversations||[]).filter(row=>geminiId(row.conversationId)&&(row.generating||row.activeTurnId)).map(row=>row.conversationId));
     const renderTabs = await chrome.tabs.query({url:GEMINI});
-    if (epoch !== connectionEpoch || !options.token || options.disconnected) { await activeTabs.revoke().catch(()=>{}); return; }
+    if (!connected(epoch)) return;
     await activeTabs.set('gemini-policy',renderTabs.filter(t=>busy.has(geminiConversationFromUrl(t.url)))).catch(()=>{});
   }
   function pump(){if(pumpFlight){pumpAgain=true;return pumpFlight;}pumpFlight=(async()=>{do{pumpAgain=false;await pumpOnce();}while(pumpAgain);})().finally(()=>{pumpFlight=null;});return pumpFlight;}
@@ -297,7 +316,7 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     if(sender?.id!==chrome.runtime.id)return false;
     const run=async()=>{
       await load();
-      if(!sender.tab){if(input.type==='pair')return pair();if(input.type==='disconnect'){connectionEpoch++;delete options.token;options.disconnected=true;await persist();closeSocket();await activeTabs.revoke();return {ok:true};}if(input.type==='status')return {ok:true,paired:!!options.token&&!options.disconnected,port:await discover()};return {ok:false,error:'wrong_provider'};}
+      if(!sender.tab){if(input.type==='pair')return pair();if(input.type==='disconnect'){connectionEpoch++;delete options.token;options.disconnected=true;closeSocket();await Promise.all([persist(),activeTabs.revoke()]);return {ok:true};}if(input.type==='status')return {ok:true,paired:!!options.token&&!options.disconnected,port:await discover()};return {ok:false,error:'wrong_provider'};}
       if(input.type!=='register_document'&&!Object.hasOwn(handlers,input.type))return {ok:false,error:'wrong_provider'};
       const prior=docs.get(sender.tab.id);
       const source=await authorizeDocument(sender,input);if(!source.ok)return source;

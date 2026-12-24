@@ -17,6 +17,71 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
+  it('discards a delayed status handout after disconnect and reconnect',async()=>{
+    const f=fixture();await f.addon.pump();
+    let release!:()=>void,entered!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;}), reached=new Promise<void>(r=>{entered=r;});
+    let delayed=true;
+    f.fetcher.mockImplementation(async(url:string)=>{
+      if(url.endsWith('/status')&&delayed){delayed=false;entered();await gate;return {ok:true,status:200,json:async()=>({inputs:[{id:INPUT,provider:'gemini',conversationId:G}],inputOpeningIds:[INPUT]})} as any;}
+      return {ok:true,status:200,json:async()=>url.endsWith('/pair')?{token:'new-token'}:f.payload} as any;
+    });
+    const old=f.addon.pump();await reached;
+    const disconnect=()=>new Promise<any>(r=>f.addon.message({type:'disconnect'},{id:'addon'},r));
+    try{await disconnect();expect(await f.addon.pair()).toMatchObject({ok:true});}
+    finally{release();await old;}
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect(f.local.geminiOpeningElections?.[INPUT]).toBeUndefined();
+  });
+  it('does not clear a replacement credential on a stale 401 response',async()=>{
+    const f=fixture();await f.addon.pump();
+    let release!:()=>void,entered!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;}),reached=new Promise<void>(r=>{entered=r;});
+    f.fetcher.mockImplementation(async(url:string)=>{
+      if(url.endsWith('/activity')){entered();await gate;return {ok:false,status:401,json:async()=>({})} as any;}
+      return {ok:true,status:200,json:async()=>url.endsWith('/pair')?{token:'new-token'}:f.payload} as any;
+    });
+    const old=f.addon.call('/activity');await reached;
+    try{
+      await new Promise<any>(r=>f.addon.message({type:'disconnect'},{id:'addon'},r));
+      expect(await f.addon.pair()).toMatchObject({ok:true});
+    }finally{release();await old;}
+    expect(f.local.cosGeminiAddon).toMatchObject({token:'new-token',disconnected:false});
+  });
+  it('does not spend an opening after disconnect during its persisted election',async()=>{
+    const f=fixture();await f.addon.pump();
+    const original=f.chrome.storage.local.set.getMockImplementation();
+    let release!:()=>void,entered!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;}),reached=new Promise<void>(r=>{entered=r;});
+    f.chrome.storage.local.set.mockImplementation(async(v:any)=>{
+      await original(v);
+      if(v.geminiOpeningElections?.[INPUT]?.stage==='creating'){entered();await gate;}
+    });
+    const operation=f.addon.deliver({id:INPUT,provider:'gemini',conversationId:G},[],true);await reached;
+    try{await new Promise<any>(r=>f.addon.message({type:'disconnect'},{id:'addon'},r));}
+    finally{release();await operation;}
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect(f.local.geminiOpeningElections[INPUT]).toBeUndefined();
+  });
+  it('permits a new explicit pairing while a disconnected pairing is still on the wire',async()=>{
+    const f=fixture();await f.addon.pump();
+    let release!:()=>void,entered!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;}),reached=new Promise<void>(r=>{entered=r;});
+    let pairs=0;
+    f.fetcher.mockImplementation(async(url:string)=>{
+      if(url.endsWith('/pair')){
+        const index=++pairs;if(index===1){entered();await gate;}
+        return {ok:true,status:200,json:async()=>({token:index===1?'stale-token':'new-token'})} as any;
+      }
+      return {ok:true,status:200,json:async()=>f.payload} as any;
+    });
+    const old=f.addon.pair();await reached;
+    await new Promise<any>(r=>f.addon.message({type:'disconnect'},{id:'addon'},r));
+    const replacement=f.addon.pair();
+    try{expect(await Promise.race([replacement,new Promise(r=>setTimeout(()=>r('blocked'),50))])).toMatchObject({ok:true});}
+    finally{release();await old;await replacement;}
+    expect(pairs).toBe(2);expect(f.local.cosGeminiAddon).toMatchObject({token:'new-token',disconnected:false});
+  });
   it('explicitly requests reconnect after a user-side disconnect without an automatic Pair',async()=>{
     const f=fixture();
     f.local.cosGeminiAddon.disconnected=true;
