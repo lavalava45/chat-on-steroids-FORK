@@ -17,6 +17,45 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
+  it('releases its debugger lease when disconnected',async()=>{
+    const f=fixture();
+    f.tabs.set(1,{id:1,url:gem,status:'complete'});
+    f.payload.conversations=[{conversationId:G,generating:true}];
+    await f.addon.pump();
+    expect(f.chrome.debugger.attach).toHaveBeenCalledTimes(1);
+    const result=await new Promise<any>(resolve=>f.addon.message({type:'disconnect'},{id:'addon'},resolve));
+    expect(result).toMatchObject({ok:true});
+    expect(f.chrome.debugger.detach).toHaveBeenCalledWith({tabId:1});
+  });
+  it('releases its debugger lease when the COS status cannot be reached',async()=>{
+    const f=fixture();
+    f.tabs.set(1,{id:1,url:gem,status:'complete'});
+    f.payload.conversations=[{conversationId:G,generating:true}];
+    await f.addon.pump();
+    expect(f.chrome.debugger.attach).toHaveBeenCalledTimes(1);
+    f.fetcher.mockRejectedValue(new Error('offline'));
+    await f.addon.pump();
+    expect(f.chrome.debugger.detach).toHaveBeenCalledWith({tabId:1});
+  });
+  it('does not reacquire a stale rendering lease after disconnect during a status pass',async()=>{
+    const f=fixture();
+    f.tabs.set(1,{id:1,url:gem,status:'complete'});
+    f.payload.conversations=[{conversationId:G,generating:true}];
+    let queries=0, release!:()=>void, reached!:()=>void;
+    const waiting=new Promise<void>(resolve=>{release=resolve;});
+    const blocked=new Promise<void>(resolve=>{reached=resolve;});
+    f.chrome.tabs.query.mockImplementation(async()=>{
+      if(++queries===2){reached();await waiting;}
+      return [...f.tabs.values()];
+    });
+    const pump=f.addon.pump();
+    await blocked;
+    const result=await new Promise<any>(resolve=>f.addon.message({type:'disconnect'},{id:'addon'},resolve));
+    expect(result).toMatchObject({ok:true});
+    release();
+    await pump;
+    expect(f.chrome.debugger.attach).not.toHaveBeenCalled();
+  });
   it.each(['idle','discarded-other','queued-not-sending','busy','sending','missing','already-offered'])('reloads independently only with idle proof (%s)',async scenario=>{
     const f=fixture();
     if(scenario==='already-offered')f.local.cosGeminiAddon.lastReloadOffer='aaaaaaaaaaaa';

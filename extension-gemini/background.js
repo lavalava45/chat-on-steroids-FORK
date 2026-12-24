@@ -214,12 +214,13 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     try{await chrome.tabs.reload(tab.id);await call(`/status?repaired=${token}&repairAction=reloaded`);}catch{await call(`/status?repairFailed=${token}&repairAction=reloaded&why=error`);}
   }
   async function pumpOnce() {
-    await load(); if (!options.token || options.disconnected) return;
+    await load(); if (!options.token || options.disconnected) { await activeTabs.revoke().catch(()=>{}); return; }
+    const epoch = connectionEpoch;
     const list=await chrome.tabs.query({url:GEMINI});
     for (const tab of list) await ensureDriver(tab);
     const open=[...new Set(list.filter(t=>!t.incognito).map(t=>geminiConversationFromUrl(t.pendingUrl||t.url)).filter(Boolean))];
     const status=await call('/status',{method:'POST',body:JSON.stringify({openConversations:[],geminiOpenConversations:open})});
-    if(!status.ok)return;const data=status.data||{};
+    if(!status.ok){await activeTabs.revoke().catch(()=>{});return;}const data=status.data||{};
     const offer=data.extensionUpdate;
     if(offer?.build && !offer.busy && options.lastReloadOffer!==offer.build &&
       !data.inputSendingIds?.length && !queues.size) {
@@ -251,14 +252,16 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     for(const row of (data.repairs||[]).slice(0,40))await repair(row,await chrome.tabs.query({url:GEMINI})).catch(()=>{});
     // A Gemini-only rendering policy cannot hold any other provider's native debugger.
     const busy=new Set((data.conversations||[]).filter(row=>geminiId(row.conversationId)&&(row.generating||row.activeTurnId)).map(row=>row.conversationId));
-    await activeTabs.set('gemini-policy',(await chrome.tabs.query({url:GEMINI})).filter(t=>busy.has(geminiConversationFromUrl(t.url)))).catch(()=>{});
+    const renderTabs = await chrome.tabs.query({url:GEMINI});
+    if (epoch !== connectionEpoch || !options.token || options.disconnected) { await activeTabs.revoke().catch(()=>{}); return; }
+    await activeTabs.set('gemini-policy',renderTabs.filter(t=>busy.has(geminiConversationFromUrl(t.url)))).catch(()=>{});
   }
   function pump(){if(pumpFlight){pumpAgain=true;return pumpFlight;}pumpFlight=(async()=>{do{pumpAgain=false;await pumpOnce();}while(pumpAgain);})().finally(()=>{pumpFlight=null;});return pumpFlight;}
   function message(input,sender,reply){
     if(sender?.id!==chrome.runtime.id)return false;
     const run=async()=>{
       await load();
-      if(!sender.tab){if(input.type==='pair')return pair();if(input.type==='disconnect'){connectionEpoch++;delete options.token;options.disconnected=true;await persist();closeSocket();return {ok:true};}if(input.type==='status')return {ok:true,paired:!!options.token&&!options.disconnected,port:await discover()};return {ok:false,error:'wrong_provider'};}
+      if(!sender.tab){if(input.type==='pair')return pair();if(input.type==='disconnect'){connectionEpoch++;delete options.token;options.disconnected=true;await persist();closeSocket();await activeTabs.revoke();return {ok:true};}if(input.type==='status')return {ok:true,paired:!!options.token&&!options.disconnected,port:await discover()};return {ok:false,error:'wrong_provider'};}
       if(input.type!=='register_document'&&!Object.hasOwn(handlers,input.type))return {ok:false,error:'wrong_provider'};
       const prior=docs.get(sender.tab.id);
       const source=await authorizeDocument(sender,input);if(!source.ok)return source;

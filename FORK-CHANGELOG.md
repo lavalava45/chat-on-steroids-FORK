@@ -2,6 +2,7 @@
 
 ## 2026-12-24 — Gemini receipt, Stop and Goal follow-up (isolated audit branch)
 
+- Gemini disconnect and a failed COS status now revoke only the add-on's own debugger leases. A status pass rechecks its connection epoch before projecting fresh leases. Focused add-on tests cover disconnect, unavailable COS and disconnect during the status pass (30/30 pass).
 - The Gemini driver refuses a claimed input containing user files/images before authorization or Send, with an explicit error: native delivery of those user attachments remains unimplemented. This is a temporary protection against silent loss, not attachment support.
 - A fenced tool envelope surrounded by prose, or an unfenced envelope preceded by arbitrary prose, is rejected and gets the existing bounded format correction. Exact native JSON viewer code bytes and the known viewer labels remain supported; actual Gemini DOM, other surrounding content and localization still require live verification.
 - In the existing Gemini poll, honor the exact COS Stop even while receipt recovery or preparation is held. Preserve an exact server Stop turn id when the page has not yet observed that turn; acknowledge only when the same response is settled and no receipt or Send is uncertain.
