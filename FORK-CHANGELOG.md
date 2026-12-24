@@ -1,5 +1,13 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Gemini receipt, Stop and Goal follow-up (isolated audit branch)
+
+- In the existing Gemini poll, honor the exact COS Stop even while receipt recovery or preparation is held. Preserve an exact server Stop turn id when the page has not yet observed that turn; acknowledge only when the same response is settled and no receipt or Send is uncertain.
+- Recheck durable completed tool receipts without dispatching again when a held result has not reached Send. A missing, pruned or uncertain receipt stays held; no unexecuted batch member is invented or replayed.
+- Persist Goal continuation Send intent immediately before the click, rather than before preparation. A failed pre-click attempt can be retried with an empty or exactly matching composer; an attempted Send remains fenced.
+- Decision input confirmation requires the complete exact text in a new user-query section, rather than a prefix from any older message. Before binding an unacknowledged opening to a new URL, re-observe its echo in that document; the addon also requires the ACK conversation to match its current tab.
+- Regression evidence: six new driver tests failed before their respective fixes; nine Gemini/provider suites passed 123 tests, and typecheck passed. These are simulated browser tests, not live Gemini acceptance. The wider audit remains open, including user attachments, unexpected composer attachments, full navigation ownership, tool-envelope framing and mid-operation Stop/recovery.
+
 ## 2026-12-24 — Gemini attachment retention
 
 - Expire individual native-upload cache files 24 hours after their last successful staging. Reuse the existing startup/resume and periodic maintenance cadence, checking at most every 15 minutes; no dependency on producing another long prompt or receipt. Serialize staging with cleanup, skip links and unrecognized files, and remove only empty managed buckets. Errors are reported without paths or contents. The durable input, tool receipts and history are not affected; an expired transport copy can be regenerated from authorized source bytes with the same digest without re-running a tool.

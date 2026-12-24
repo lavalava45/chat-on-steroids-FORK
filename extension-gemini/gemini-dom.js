@@ -178,6 +178,14 @@
     );
   }
 
+  function hasNewExactUserEcho(doc, text, previousCount) {
+    if (typeof text !== 'string' || !Number.isInteger(previousCount) || previousCount < 0) return false;
+    const needle = norm(text);
+    if (!needle) return false;
+    const queries = sections(doc).filter(el => el.getAttribute('data-test-id') === 'user-query');
+    return queries.slice(previousCount).some(el => sectionBodyText(el) === needle);
+  }
+
   function hasResultEcho(doc, prefix, filename) {
     if (!filename) return hasUserEcho(doc, prefix);
     const needle = norm(prefix);
@@ -491,6 +499,7 @@
     isTurnSettled,
     turnState,
     hasUserEcho,
+    hasNewExactUserEcho,
     hasResultEcho,
     helperResponse,
     attachmentChipPresent,

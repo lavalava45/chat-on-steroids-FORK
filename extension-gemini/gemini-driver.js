@@ -201,9 +201,10 @@
     return !currentTurn || stopId === currentTurn;
   }
 
-  function haltForStop() {
+  function haltForStop(requestedTurnId = null) {
     if (active) {
       active.stopped = true;
+      if (requestedTurnId) active.stopRequestedTurnId = requestedTurnId;
       active.lastError = 'stopped_by_cos';
       saveState();
     }
@@ -213,7 +214,7 @@
 
   async function acknowledgeSettledStop(cid) {
     const ctx = active;
-    const turnId = ctx?.activeTurnId;
+    const turnId = ctx?.activeTurnId || ctx?.stopRequestedTurnId;
     if (!ctx?.stopped || !cid || ctx.conversationId !== cid || !turnId || ctx.uncertain || ctx.resultDeliveryPending) return;
     const provedSettled = () => {
       const state = dom.turnState(document);
@@ -242,7 +243,7 @@
       input && !dom.boxTexts(input).some(Boolean));
   }
 
-  async function deliverAndConfirm(text, echoPrefix, packet = null, authorize = null, beforeClick = null) {
+  async function deliverAndConfirm(text, echoPrefix, packet = null, authorize = null, beforeClick = null, confirmEcho = null) {
     let input = dom.editor(document);
     if (!input) throw new Error('gemini_editor_unavailable');
     if (packet) {
@@ -305,7 +306,7 @@
     if (beforeClick) beforeClick();
     buttons[0].click();
     for (let i = 0; i < 60; i++) {
-      if (dom.hasResultEcho(document, echoPrefix, packet?.filename)) return true;
+      if (confirmEcho ? confirmEcho() : dom.hasResultEcho(document, echoPrefix, packet?.filename)) return true;
       await sleep(150);
     }
     return false;
@@ -331,10 +332,16 @@
     saveState();
   }
 
+  function hasInitialEcho(ctx) {
+    if (ctx?.purpose === 'decision')
+      return dom.hasNewExactUserEcho(document, ctx.decisionText, ctx.baselineUserQueryCount);
+    return Boolean(ctx?.echoPrefix && dom.hasResultEcho(document, ctx.echoPrefix, ctx.initialFilename));
+  }
+
   async function handleInitialSendRecovery(cid) {
     if (!active || active.sentEcho) return false;
     if (active.deliveryPending) {
-      if (active.echoPrefix && dom.hasResultEcho(document, active.echoPrefix, active.initialFilename)) {
+      if (hasInitialEcho(active)) {
         active.sentEcho = true;
         active.deliveryPending = false;
         active.uncertain = false;
@@ -442,6 +449,11 @@
       return true;
     }
 
+    // Every receipt is now independently confirmed. Only the result delivery
+    // may proceed; none of the original tool calls is dispatched again.
+    active.uncertain = false;
+    active.lastError = null;
+    saveState();
     await deliverToolResult(cid, active.pendingTurnId, pkt);
     return true;
   }
@@ -565,15 +577,12 @@
     }
     if (draft.turnId !== awaiting.turnId || !draft.token) return;
     if (draft.stage !== 'ready' || !draft.reply || goal.pending?.turnId !== awaiting.turnId) return;
-    const editor = dom.editor(document);
-    if (!editor || dom.boxTexts(editor).some(Boolean)) return;
     const prefix = `COS-GOAL ${active.tag} ${draft.token}`;
-    awaiting.prefix = prefix;
-    awaiting.token = draft.token;
-    awaiting.reply = draft.reply;
-    saveState();
+    const outgoing = `${prefix}\n${buildExecutorPrompt(active.tag, draft.reply)}`;
+    const editor = dom.editor(document);
+    if (!editor || (dom.boxTexts(editor).some(Boolean) && !dom.composerTextMatches(editor, outgoing))) return;
     try {
-      await deliverAndConfirm(`${prefix}\n${buildExecutorPrompt(active.tag, draft.reply)}`, prefix, null, async () => {
+      await deliverAndConfirm(outgoing, prefix, null, async () => {
         const view = unwrap(await send('gemini_activity', { conversationId: cid }));
         const current = view.data?.goal;
         const latest = dom.turnState(document);
@@ -583,6 +592,13 @@
           current?.hasKey === true && (current.enabled === true || (current.own !== true && current.objective)) &&
           current.pending?.turnId === awaiting.turnId && current.draft?.token === draft.token &&
           current.draft.stage === 'ready' && current.draft.reply === draft.reply;
+      }, () => {
+        // Persist the attempted click, not preparation, so a refused insertion
+        // or authorization can be retried without pretending Send happened.
+        awaiting.prefix = prefix;
+        awaiting.token = draft.token;
+        awaiting.reply = draft.reply;
+        saveState();
       });
     } catch (err) {
       active.lastError = String(err?.message || err);
@@ -613,25 +629,9 @@
         if (result.ok) reportedModel = model;
       }
 
-      // Halt check: if previously uncertain only due to unconfirmed delivery, allow passive hydration to resolve it.
-      if (active && active.stopped) { await acknowledgeSettledStop(cid); return; }
-      if (active?.preparationFailed) return;
-      if (active && active.uncertain) {
-        if (active.pendingResult && active.resultDeliveryPending && active.resultEchoPrefix && dom.hasResultEcho(document, active.resultEchoPrefix, active.resultFilename)) {
-          clearPendingResultAfterConfirmedEcho(active.pendingTurnId, active.resultEchoPrefix);
-          return;
-        }
-        if (!active.sentEcho && active.deliveryPending && active.echoPrefix &&
-            dom.hasResultEcho(document, active.echoPrefix, active.initialFilename)) {
-          await handleInitialSendRecovery(cid);
-          return;
-        }
-        return;
-      }
-
-      // 1. Honor Stop if COS requested cancellation of the active turn (`/activity` returns `stopTurn`).
+      // Stop must remain visible even while result preparation or a receipt is held.
       let activityData = null;
-      if (active && cid && active.purpose !== 'decision') {
+      if (active && cid && active.purpose !== 'decision' && !active.stopped) {
         const actRes = unwrap(await send('gemini_activity', { conversationId: cid }));
         if (actRes.ok && actRes.data) {
           activityData = actRes.data;
@@ -640,11 +640,28 @@
             const stopId = typeof stopTurn.turnId === 'string' ? stopTurn.turnId : null;
             const currentTurn = active.activeTurnId || state.lastTurnId || null;
             if (!stopId || !currentTurn || stopId === currentTurn) {
-              haltForStop();
+              haltForStop(stopId);
               return;
             }
           }
         }
+      }
+
+      // If previously uncertain only due to unconfirmed delivery, allow passive hydration to resolve it.
+      if (active && active.stopped) { await acknowledgeSettledStop(cid); return; }
+      if (active?.preparationFailed) return;
+      if (active && active.uncertain) {
+        if (active.pendingResult && active.resultDeliveryPending && active.resultEchoPrefix && dom.hasResultEcho(document, active.resultEchoPrefix, active.resultFilename)) {
+          clearPendingResultAfterConfirmedEcho(active.pendingTurnId, active.resultEchoPrefix);
+          return;
+        }
+        if (!active.sentEcho && active.deliveryPending && hasInitialEcho(active)) {
+          await handleInitialSendRecovery(cid);
+          return;
+        }
+        if (cid && active.pendingResult && !active.resultDeliveryPending && active.pendingTurnId && !active.pendingFormatError)
+          await handleReloadRecovery(cid);
+        return;
       }
 
       // 2. Recover interrupted initial send without double-sending.
@@ -659,6 +676,9 @@
 
       // Retry idempotent ack if echo succeeded before reload but ack had not completed.
       if (active && active.sentEcho && !active.ackDone) {
+        // A newly assigned URL is not proof that this is the opening we sent.
+        // Re-observe its own echo in the current document before first binding.
+        if (!active.conversationId && cid && !hasInitialEcho(active)) return;
         const finalCid = cid || active.conversationId;
         const ack = unwrap(await send('gemini_ack', {
           id: active.inputId,
@@ -716,6 +736,7 @@
           inputId: inp.id,
           conversationId: cid || inp.conversationId || null,
           purpose: isDecision ? 'decision' : 'user',
+          ...(isDecision ? { decisionText: inp.text } : {}),
           tag,
           echoPrefix,
           lastConfirmedPrefix: null,
@@ -761,7 +782,7 @@
             attempted = true;
             active.deliveryPending = true;
             saveState();
-          });
+          }, isDecision ? () => hasInitialEcho(active) : null);
         } catch (err) {
           active.lastError = String(err && err.message ? err.message : err);
           const failure = attempted ? 'Native Send receipt was not confirmed.' :
@@ -780,6 +801,15 @@
           await send('gemini_fail', { id: inp.id, owner, error: 'Native Send receipt was not confirmed.' });
           active.uncertain = true;
           active.lastError = 'initial_delivery_unconfirmed';
+          saveState();
+          return;
+        }
+
+        // The page can navigate after the echo was seen but before its URL is
+        // read. Never bind an opening to a document that no longer shows it.
+        if (!active.conversationId && !hasInitialEcho(active)) {
+          active.uncertain = true;
+          active.lastError = 'initial_echo_document_changed';
           saveState();
           return;
         }

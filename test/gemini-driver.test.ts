@@ -184,6 +184,108 @@ const BASE_COMPOSER = `
 `;
 
 describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
+  it('settles Stop requested before the driver saw the active response', async () => {
+    const turn = 'r_stop_before_response';
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<button data-test-id="stop-button">Stop</button><section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK ${TAG} task</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, echoPrefix: `COS-TASK ${TAG}`,
+        ackDone: true, sentEcho: true, activeTurnId: null, uncertain: false, stopped: false
+      } }, onMessage: type => type === 'gemini_activity'
+        ? { ok: true, status: 200, data: { stopTurn: { turnId: turn } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(20);
+    expect(drv.clickedStops.length).toBeGreaterThan(0);
+    drv.doc.querySelector('[data-test-id="stop-button"]')!.remove();
+    appendModel(drv.doc, turn, 'Stopped');
+    await drv.runNextTick(20);
+    expect(drv.calls.some(c => c.type === 'gemini_events' && JSON.stringify(c.payload).includes('"outcome":"stopped"'))).toBe(true);
+    expect(drv.readState()?.active).toBeNull();
+  });
+  it('does not bind an unacknowledged opening to a different chat without its echo', async () => {
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/cccc3333dddd4444',
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="user-query"><div data-testid="user-prompt-content">a different chat</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: null, purpose: 'user', tag: TAG,
+        echoPrefix: `COS-TASK ${TAG}`, sentEcho: true, ackDone: false, uncertain: false, stopped: false
+      } }, onMessage: () => ({ ok: true, status: 200, data: { ok: true } })
+    });
+    await drv.flush(25);
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(0);
+    expect(drv.readState()?.active?.conversationId).toBeNull();
+  });
+  it('does not acknowledge a decision when only an old matching user message exists', async () => {
+    const prompt = 'Decide next step for this task with the same shared prefix and exact content';
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="user-query"><div data-testid="user-prompt-content">${prompt}</div></section></body>`,
+      onSendClick: () => {},
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'decision', text: prompt } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(100);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(0);
+    expect(drv.readState()?.active?.uncertain).toBe(true);
+  });
+  it('honors Stop even when a tool receipt is uncertain', async () => {
+    const turn = 'r_uncertain_stop';
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<button data-test-id="stop-button">Stop</button></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG,
+        ackDone: true, sentEcho: true, activeTurnId: turn, pendingTurnId: turn,
+        pendingResult: true, uncertain: true, stopped: false
+      } },
+      onMessage: type => type === 'gemini_activity'
+        ? { ok: true, status: 200, data: { stopTurn: { turnId: turn } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(20);
+    expect(drv.clickedStops.length).toBeGreaterThan(0);
+    expect(drv.readState()?.active).toMatchObject({ stopped: true, uncertain: true });
+    expect(drv.calls.filter(c => c.type === 'gemini_tool_step')).toHaveLength(0);
+  });
+
+  it('recovers a completed receipt after a timeout without repeating dispatch', async () => {
+    const turn = 'r_late_receipt';
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="${turn}">request</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, ackDone: true, sentEcho: true,
+        activeTurnId: turn, pendingTurnId: turn, pendingResult: true, resultDeliveryPending: false,
+        pendingCalls: [{ callId: 'call_late', tool: 'read', surface: 'core' }], uncertain: true, stopped: false
+      } },
+      onMessage: (type, payload) => type === 'gemini_tool_step' && payload.action === 'recover'
+        ? { ok: true, status: 200, data: { status: 'completed', tool: 'read', surface: 'core', result: { content: [{ type: 'text', text: 'late result' }] } } }
+        : { ok: true, status: 200, data: { ok: true } },
+      onSendClick: (doc, text) => appendUser(doc, text)
+    });
+    await drv.flush(30);
+    expect(drv.calls.filter(c => c.type === 'gemini_tool_step').map(c => c.payload.action)).toEqual(['recover']);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.clickedSends[0]).toContain('late result');
+    expect(drv.readState()?.active?.uncertain).toBe(false);
+  });
+
+  it('does not mark a Goal continuation as clicked when preparation failed', async () => {
+    const turn = 'r_goal_prepare';
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222', nativeEditRefused: true,
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="${turn}">done</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, ackDone: true, sentEcho: true,
+        goalAwaiting: { turnId: turn }, uncertain: false, stopped: false
+      } },
+      onMessage: type => type === 'gemini_activity' ? { ok: true, status: 200, data: { goal: {
+        enabled: true, hasKey: true, pending: { turnId: turn },
+        draft: { turnId: turn, token: 'goal-token', stage: 'ready', reply: 'continue' }
+      } } } : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(30);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect((drv.readState()?.active?.goalAwaiting as { prefix?: string }).prefix).toBeUndefined();
+  });
   it('reports the exact native Gemini picker for an owned chat without invoking the ChatGPT catalog', async () => {
     const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
       html: `<!doctype html><body>${BASE_COMPOSER}<button data-test-id="bard-mode-menu-button">Gemini Pro</button></body>`,
