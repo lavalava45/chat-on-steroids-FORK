@@ -18,7 +18,9 @@ export function geminiConversationFromUrl(value) {
 const geminiId = value => typeof value === 'string' && /^gemini-[0-9a-z_-]{8,128}$/i.test(value);
 const marker = value => { try { const url = new URL(value), q = url.searchParams.get('cos-input'), h = new URLSearchParams(url.hash.slice(1)).get('cos-input'); return isGeminiUrl(value) && (!q || !h || q === h) && uuid(q || h) ? q || h : null; } catch { return null; } };
 const urlFor = row => row.conversationId ? `https://gemini.google.com/app/${encodeURIComponent(row.conversationId.slice(7))}` : `https://gemini.google.com/app?cos-input=${encodeURIComponent(row.id)}#cos-input=${encodeURIComponent(row.id)}`;
-const matches = (row, tab) => isGeminiUrl(tab.pendingUrl || tab.url) && (row.conversationId ? geminiConversationFromUrl(tab.pendingUrl || tab.url) === row.conversationId : marker(tab.pendingUrl || tab.url) === row.id);
+// During navigation either the committed or pending URL may still own work.
+// Neither a loading replacement nor a departing exact page proves absence.
+const matches = (row, tab) => [tab.url, tab.pendingUrl].some(url => isGeminiUrl(url) && (row.conversationId ? geminiConversationFromUrl(url) === row.conversationId : marker(url) === row.id));
 const providerRow = row => uuid(row?.id) && row.provider === 'gemini' && (!row.conversationId || geminiId(row.conversationId));
 
 // Exported for isolated transport/ownership regression tests. No native API runs until start().
@@ -189,11 +191,25 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
           elections[row.id]={tab:home.id,stage:'ready'}; await saveElections();
           const current=await chrome.tabs.get(home.id).catch(()=>null);
           if (!current || current.url!==home.url || current.pinned || current.pendingUrl || !ownsDocument(source) || (await probe())?.safe!==true) return;
+          const latest=await chrome.tabs.query({}).catch(()=>null);
+          const exact=latest?.filter(t=>!t.incognito&&matches(row,t));
+          if(!latest || exact.length){
+            // No navigation occurred. Retire the unused election so a later
+            // pass can adopt the exact opening instead of borrowing this home.
+            delete elections[row.id];await saveElections();return;
+          }
+          const homeNow=latest.find(t=>t.id===home.id);
+          if(!homeNow||homeNow.url!==home.url||homeNow.pendingUrl||homeNow.pinned||homeNow.incognito||!ownsDocument(source))return;
           tab=await chrome.tabs.update(home.id,{url}); break;
         }
       }
       if (!tab && !elections[row.id]) {
         elections[row.id]={stage:'creating'}; await saveElections(); // A crash cannot buy another opening.
+        // The storage write yields; Chrome may have opened the exact chat in
+        // the meantime. Query failure is not evidence of an empty browser.
+        const latest=await chrome.tabs.query({}).catch(()=>null);
+        if(!latest){delete elections[row.id];await saveElections();return;}
+        if(latest.some(t=>!t.incognito&&matches(row,t)))return;
         tab=await chrome.tabs.create({url,active:!background});
       }
       if (!tab) return;
@@ -223,7 +239,7 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     // A queued Continue/Goal follow-up uses the same claimed reload protocol.
     // The exact idle document and server-side repair custody still gate it.
     if (!geminiId(row.conversationId)||!['silence','goal'].includes(row.reason)||!row.requiresClaim) return;
-    const candidates=list.filter(t=>geminiConversationFromUrl(t.url)===row.conversationId);
+    const candidates=list.filter(t=>!t.incognito&&matches(row,t));
     if(candidates.length!==1)return;const tab=candidates[0],source=await ownedSource(tab);
     if(!source||tab.pendingUrl||tab.incognito||tab.discarded||tab.frozen)return;
     const token=encodeURIComponent(row.token), probe=expected=>tabReply(tab.id,{type:'clf-repair-check',conversationId:row.conversationId,...(expected?{expected}:{})},{documentId:source.documentId});
@@ -238,7 +254,7 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     const epoch = connectionEpoch;
     const list=await chrome.tabs.query({url:GEMINI});
     for (const tab of list) await ensureDriver(tab);
-    const open=[...new Set(list.filter(t=>!t.incognito).map(t=>geminiConversationFromUrl(t.pendingUrl||t.url)).filter(Boolean))];
+    const open=[...new Set(list.filter(t=>!t.incognito).flatMap(t=>[geminiConversationFromUrl(t.url),geminiConversationFromUrl(t.pendingUrl)]).filter(Boolean))];
     const status=await call('/status',{method:'POST',body:JSON.stringify({openConversations:[],geminiOpenConversations:open})});
     if(!status.ok){await activeTabs.revoke().catch(()=>{});return;}const data=status.data||{};
     const offer=data.extensionUpdate;

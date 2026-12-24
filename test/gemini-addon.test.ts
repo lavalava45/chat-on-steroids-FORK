@@ -65,6 +65,55 @@ describe('independent Gemini addon',()=>{
     expect(f.chrome.tabs.reload).toHaveBeenCalledTimes(scenario==='unique-discarded'?1:0);
     expect(f.chrome.tabs.create).not.toHaveBeenCalled();
   });
+  it.each(['chat','opening'])('does not replace a %s while its exact tab is navigating away',async kind=>{
+    const f=fixture(); await f.addon.pump();
+    const row={id:INPUT,provider:'gemini',conversationId:kind==='chat'?G:null};
+    const url=kind==='chat'?gem:'https://gemini.google.com/app?cos-input='+INPUT;
+    const tab={id:1,url,pendingUrl:other,status:'loading'};f.tabs.set(1,tab);
+    await f.addon.deliver(row,[tab],true);
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect(f.chrome.tabs.update).not.toHaveBeenCalled();
+  });
+  it('rechecks tab occupancy after persisting an opening election before creating a tab',async()=>{
+    const f=fixture();await f.addon.pump();
+    const original=f.chrome.storage.local.set.getMockImplementation();
+    f.chrome.storage.local.set.mockImplementation(async(v:any)=>{
+      await original(v);
+      if(v.geminiOpeningElections?.[INPUT]?.stage==='creating')f.tabs.set(1,{id:1,url:gem,status:'loading'});
+    });
+    await f.addon.deliver({id:INPUT,provider:'gemini',conversationId:G},[],true);
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect(f.tabs.size).toBe(1);
+    await f.addon.deliver({id:INPUT,provider:'gemini',conversationId:G},[...f.tabs.values()],true);
+    expect(f.local.geminiOpeningElections[INPUT]).toEqual({tab:1,stage:'ready'});
+  });
+  it('does not create on an unknown fresh inventory and may retry an unspent election',async()=>{
+    const f=fixture();await f.addon.pump();
+    const row={id:INPUT,provider:'gemini',conversationId:null};
+    f.chrome.tabs.query.mockRejectedValueOnce(new Error('inventory unavailable'));
+    await f.addon.deliver(row,[],true);
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect(f.local.geminiOpeningElections[INPUT]).toBeUndefined();
+    await f.addon.deliver(row,[],true);
+    expect(f.chrome.tabs.create).toHaveBeenCalledTimes(1);
+  });
+  it('does not navigate a borrowed home if an exact opening appeared during its proof',async()=>{
+    const f=fixture(),home='https://gemini.google.com/app',target=home+'?cos-input='+INPUT;
+    const tab={id:1,url:home,status:'complete'};f.tabs.set(1,tab);
+    await f.reg(1);await f.addon.pump();
+    f.chrome.tabs.sendMessage.mockImplementation(async(_id:number,msg:any)=>{
+      if(msg.type==='clf-gemini-reuse-home'){
+        f.tabs.set(2,{id:2,url:target,status:'loading'});return {safe:true};
+      }
+      return {ok:true};
+    });
+    await f.addon.deliver({id:INPUT,provider:'gemini',conversationId:null},[tab],true);
+    expect(f.chrome.tabs.update).not.toHaveBeenCalled();
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect(f.tabs.get(1).url).toBe(home);
+    await f.addon.deliver({id:INPUT,provider:'gemini',conversationId:null},[...f.tabs.values()],true);
+    expect(f.local.geminiOpeningElections[INPUT]).toEqual({tab:2,stage:'ready'});
+  });
   it.each(['one-chat','two-chats','one-opening','duplicate-opening'])('checks send custody for %s',async scenario=>{
     const f=fixture(), opening='https://gemini.google.com/app?cos-input='+INPUT;
     const url=scenario.includes('opening')?opening:gem;
