@@ -189,10 +189,10 @@
   }
 
   async function isStopRequested(cid, turnId = null) {
-    if (!cid || !active || active.purpose === 'decision') return false;
-    const raw = await send('gemini_activity', { conversationId: cid });
+    if (!cid || !active || active.purpose === 'decision') return null;
+    const raw = await send('gemini_activity', { conversationId: cid }).catch(() => null);
     const res = unwrap(raw);
-    if (!res.ok || !res.data) return false;
+    if (!res.ok || !res.data) return null;
     const stopTurn = res.data.stopTurn;
     if (!stopTurn || typeof stopTurn !== 'object') return false;
     const stopId = typeof stopTurn.turnId === 'string' ? stopTurn.turnId : null;
@@ -497,7 +497,8 @@
       if (!sameSettledTurn()) throw new Error('gemini_result_turn_changed');
       delivered = await deliverAndConfirm(pkt.inline, pkt.prefix, pkt.packet, async () => {
         if (!sameSettledTurn()) return false;
-        if (await isStopRequested(cid, turnId)) { haltForStop(); return false; }
+        const stop = await isStopRequested(cid, turnId);
+        if (stop !== false) { if (stop === true) haltForStop(); return false; }
         return sameSettledTurn();
       }, () => {
         active.resultDeliveryPending = true;

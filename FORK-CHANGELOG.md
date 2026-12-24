@@ -2,6 +2,7 @@
 
 ## 2026-12-24 — Gemini receipt, Stop and Goal follow-up (isolated audit branch)
 
+- A recovered result is not sent when the COS activity request fails: unknown Stop state is no longer treated as proof that Stop is absent. The confirmed receipt remains held. Nine Gemini/provider suites pass 142 tests and typecheck passes after this change.
 - The addon admits a replacement document without waiting for an outstanding old tool transport, checks document revision after asynchronous handlers, and invalidates the old revision on tab navigation, including A → B → A. Before a browser Send it checks that the same chat or opening marker exists in exactly one non-incognito tab and that the original page URL and active input still match. This cannot undo a tool already dispatched and is tested with simulated Chrome, not live navigation.
 - The driver refuses detectable unrelated composer attachments and rechecks after authorization. Existing artifact chips are not accepted by filename alone. Detection is limited to selected file inputs and recognized removal labels; coverage of real Gemini markup and localization remains unverified. A native code-viewer projection must match its exact code bytes apart from whitespace, avoiding execution of a valid code block followed by prose.
 - Validation of this follow-up: 141 tests in nine targeted Gemini/provider suites and typecheck pass. User-file upload and live Chrome acceptance remain open.

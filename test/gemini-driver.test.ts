@@ -184,6 +184,26 @@ const BASE_COMPOSER = `
 `;
 
 describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
+  it('holds a recovered result when COS activity cannot confirm that Stop is absent', async () => {
+    const turn = 'r_stop_status_unavailable';
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="${turn}">request</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, ackDone: true, sentEcho: true,
+        activeTurnId: turn, pendingTurnId: turn, pendingResult: true, resultDeliveryPending: false,
+        pendingCalls: [{ callId: 'call_late', tool: 'read', surface: 'core' }], uncertain: false, stopped: false
+      } },
+      onMessage: (type, payload) => type === 'gemini_activity'
+        ? { ok: false, status: 0, error: 'offline' }
+        : type === 'gemini_tool_step' && payload.action === 'recover'
+          ? { ok: true, status: 200, data: { status: 'completed', tool: 'read', surface: 'core', result: { content: [{ type: 'text', text: 'saved' }] } } }
+          : { ok: true, status: 200, data: { ok: true } },
+      onSendClick: (doc, text) => appendUser(doc, text)
+    });
+    await drv.flush(40);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.readState()?.active?.pendingResult).toBe(true);
+  });
   it('does not send when the page navigates during the final tab custody check', async () => {
     const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
       html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
