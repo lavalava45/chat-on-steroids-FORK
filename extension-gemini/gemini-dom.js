@@ -126,14 +126,20 @@
     return text ? text.slice(0, 400) : null;
   }
 
+  const settledObservations = new WeakMap();
   function isTurnSettled(doc, modelSection) {
     if (!modelSection || modelSection.getAttribute('data-test-id') !== 'model-response') return false;
-    if (stopButtons(doc).length > 0) return false;
+    if (stopButtons(doc).length > 0) { settledObservations.delete(modelSection); return false; }
     const status = modelSection.getAttribute('data-turn-status');
     if (status === 'settled') return true;
-    if (status === 'streaming' || status === 'pending' || status === 'generating') return false;
-    // Fallback when Gemini omits data-turn-status: no stop button + non-empty text.
-    return Boolean(sectionBodyText(modelSection));
+    if (status === 'streaming' || status === 'pending' || status === 'generating') { settledObservations.delete(modelSection); return false; }
+    // Missing status is not instant settlement: require unchanged visible text
+    // across two polling intervals, resetting when generation or DOM changes.
+    const text = sectionBodyText(modelSection);
+    const now = Date.now();
+    const previous = settledObservations.get(modelSection);
+    if (!text || previous?.text !== text) { settledObservations.set(modelSection, { text, at: now }); return false; }
+    return now - previous.at >= 3000;
   }
 
   function turnState(doc) {
@@ -186,12 +192,12 @@
     return queries.slice(previousCount).some(el => sectionBodyText(el) === needle);
   }
 
-  function hasResultEcho(doc, prefix, filename) {
-    if (!filename) return hasUserEcho(doc, prefix);
+  function hasResultEcho(doc, prefix, filename, previousCount = 0) {
+    const names = Array.isArray(filename) ? filename : filename ? [filename] : [];
     const needle = norm(prefix);
-    return Boolean(needle) && sections(doc).some(el =>
-      el.getAttribute('data-test-id') === 'user-query' && sectionBodyText(el).startsWith(needle) &&
-      attachmentChipPresent(el, filename));
+    return Boolean(needle) && sections(doc).filter(el => el.getAttribute('data-test-id') === 'user-query')
+      .slice(previousCount).some(el => sectionBodyText(el).startsWith(needle) &&
+        names.every(name => attachmentChipPresent(el, name)));
   }
 
   // Structured Gemini helper output can be rendered by the JSON viewer. Never turn
@@ -221,7 +227,7 @@
   function attachmentChipPresent(scope, filename) {
     if (!scope || !filename) return false;
     return [...scope.querySelectorAll('[title],[aria-label],span')].filter(isVisible).some(node =>
-      !node.closest('[contenteditable="true"]') &&
+      !node.closest('[contenteditable="true"],[data-testid="user-prompt-content"],[data-test-id="user-prompt-content"]') &&
       [node.getAttribute('title'), node.getAttribute('aria-label'), node.textContent].some(
         v => v === filename || v === `Remove ${filename}` || v === `View file ${filename}`
       )
@@ -234,20 +240,25 @@
   function hasUnexpectedComposerAttachment(doc, expectedName = null) {
     const scope = composerAttachmentScope(doc);
     if (!scope) return false;
+    const names = Array.isArray(expectedName) ? expectedName : expectedName ? [expectedName] : [];
     const lists = [...scope.querySelectorAll('ul[aria-label="Attached files"]')].filter(isVisible);
     const entries = lists.flatMap(list => [...list.children].filter(isVisible));
     const tiles = [...scope.querySelectorAll('[data-test-id="attachment-tile"]')]
       .filter(tile => isVisible(tile) && !lists.some(list => list.contains(tile)));
     const attachments = [...entries, ...tiles];
-    if (attachments.length && (!expectedName || attachments.length !== 1 ||
-        !attachmentChipPresent(attachments[0], expectedName))) return true;
+    const seen = new Set();
+    for (const tile of attachments) {
+      const matching = names.filter(name => attachmentChipPresent(tile, name));
+      if (matching.length !== 1 || seen.has(matching[0])) return true;
+      seen.add(matching[0]);
+    }
     for (const input of scope.querySelectorAll('input[type="file"]')) {
-      for (const file of input.files ?? []) if (!expectedName || file.name !== expectedName) return true;
+      for (const file of input.files ?? []) if (!names.includes(file.name)) return true;
     }
     for (const button of scope.querySelectorAll('button[aria-label],[role="button"][aria-label]')) {
       if (!isVisible(button)) continue;
       const match = /^(?:Remove|Удалить|הסר|הסרת)\s+(.+)$/i.exec(norm(button.getAttribute('aria-label')));
-      if (match && (!expectedName || match[1] !== expectedName)) return true;
+      if (match && !names.includes(match[1])) return true;
     }
     return false;
   }
@@ -309,12 +320,14 @@
 
   function attachmentReady(doc, filename) {
     const scope = composerAttachmentScope(doc);
-    return Boolean(scope && attachmentChipPresent(scope, filename) &&
+    const names = Array.isArray(filename) ? filename : [filename];
+    return Boolean(scope && names.length && names.every(name => attachmentChipPresent(scope, name)) &&
+      !hasUnexpectedComposerAttachment(doc, names) &&
       ![...scope.querySelectorAll('[role="progressbar"],[aria-busy="true"],[role="alert"]')].some(isVisible));
   }
 
   async function waitForAttachment(doc, filename, guard, sleep) {
-    for (let i = 0; i < 100 && guard(); i++) {
+    for (let i = 0; i < (Array.isArray(filename) ? 1200 : 100) && guard(); i++) {
       if (attachmentReady(doc, filename)) return;
       await sleep(100);
     }

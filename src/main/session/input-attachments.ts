@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -160,6 +160,20 @@ async function validate(attachments: InputAttachment[]): Promise<void> {
     // until the new outbox row is published.
     const now = new Date(); await fs.utimes(file, now, now);
   }
+}
+/** Copy a frozen user-selected attachment to a native-upload staging path.
+ * The bridge must prove exact claimed outbox membership before calling this.
+ * No source pathname from the caller; serialize with existing attachment pruning. */
+export function copyInputAttachmentForUpload(attachment: InputAttachment, destination: string): Promise<void> {
+  const next = staging.then(async () => {
+    await validate([attachment]);
+    const source = fileFor(attachment.id);
+    if (!(await fs.lstat(source)).isFile()) throw new Error('Invalid attachment storage');
+    await fs.copyFile(source, destination, constants.COPYFILE_EXCL);
+    if ((await fs.lstat(destination)).size !== attachment.size) throw new Error('Attachment copy incomplete');
+  });
+  staging = next.catch(() => undefined);
+  return next;
 }
 /** Caller must first prove exact claimed input ownership and membership. */
 export async function readInputAttachmentChunk(attachment: InputAttachment, offset: number): Promise<string> {

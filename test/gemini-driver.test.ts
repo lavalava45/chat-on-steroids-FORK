@@ -219,6 +219,25 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.clickedSends).toHaveLength(0);
     expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
   });
+  it('does not click Send when the local intent cannot be persisted', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: appendUser,
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'hello' } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    const save = drv.storage.setItem;
+    drv.storage.setItem = (key, value) => {
+      if (JSON.parse(value).active?.deliveryPending) throw new Error('quota exceeded');
+      save(key,value);
+    };
+    await drv.flush(40);
+    expect(drv.calls.some(c => c.type === 'gemini_send_guard')).toBe(true);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+    expect(drv.calls.some(c => c.type === 'gemini_fail')).toBe(true);
+  });
   it('does not click Send if the exact chat has duplicate tabs', async () => {
     const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
       html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
@@ -292,6 +311,59 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.clickedSends).toHaveLength(0);
     expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
     expect(drv.calls.some(c => c.type === 'gemini_fail' && String(c.payload.error).includes('attachment'))).toBe(true);
+  });
+  it.each([false, true])('sends a user document and image with an exact native manifest (long=%s)', async long => {
+    const files = ['cos-user-owned-doc.txt', 'cos-user-owned-pic.webp'];
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div></body>`,
+      onMessage: (type, payload, doc) => {
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user',
+          text: long ? 'read long task '.repeat(3000) : 'inspect attached files',
+          attachments: [{ id: '22222222-2222-4222-8222-222222222222', name: 'file.txt', size: 3, mimeType: 'text/plain' }],
+          images: [{ name: 'pic.webp', dataUrl: 'data:image/webp;base64,AA==' }] } } };
+        if (type === 'gemini_upload_result') {
+          expect(payload.kind).toBe('input-files');
+          expect(payload.count).toBe(long ? 3 : 2);
+          if (long) files.unshift(String(payload.filename));
+          for (const name of files) {
+            const tile = doc.createElement('div'); tile.setAttribute('data-test-id', 'attachment-tile');
+            const label = doc.createElement('span'); label.textContent = name; tile.append(label);
+            doc.querySelector('#composer')!.append(tile);
+          }
+          return { ok: true, filenames: files };
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      },
+      onSendClick: (doc, text) => {
+        appendUser(doc, text);
+        doc.querySelector('section[data-test-id="user-query"]')!.append(...doc.querySelectorAll('[data-test-id="attachment-tile"]'));
+        doc.defaultView!.history.replaceState(null, '', '/app/aaaa1111bbbb2222');
+      }
+    });
+    await drv.flush(70);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(1);
+    expect(drv.calls.findIndex(c => c.type === 'gemini_upload_result')).toBeLessThan(drv.calls.findIndex(c => c.type === 'gemini_authorize'));
+  });
+  it('does not send a batch if an unexpected attachment replaces an expected file at authorization', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div></body>`,
+      onMessage: (type, _payload, doc) => {
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'inspect',
+          attachments: [{ id: '22222222-2222-4222-8222-222222222222', name: 'file.txt', size: 3, mimeType: 'text/plain' }] } } };
+        if (type === 'gemini_upload_result') {
+          const tile = doc.createElement('div'); tile.setAttribute('data-test-id', 'attachment-tile');
+          tile.innerHTML = '<span>owned.txt</span>'; doc.querySelector('#composer')!.append(tile);
+          return { ok: true, filenames: ['owned.txt'] };
+        }
+        if (type === 'gemini_authorize') doc.querySelector('[data-test-id="attachment-tile"] span')!.textContent = 'foreign.txt';
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(35);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toContain('withdrawn');
   });
   it('settles Stop requested before the driver saw the active response', async () => {
     const turn = 'r_stop_before_response';

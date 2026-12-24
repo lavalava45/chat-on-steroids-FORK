@@ -193,6 +193,31 @@ describe('bridge provider-tool transport', () => {
     expect(auth.body.ok).toBe(true);
     expect((await stage()).status).toBe(409);
   });
+  it('stages only frozen user attachments with a long prompt and rejects wrong owners and post-authorization staging', async () => {
+    const { stageInputAttachment } = await import('../src/main/session/input-attachments.js');
+    const first = await stageInputAttachment({ name: 'same.txt', bytes: Buffer.from('first') }, new Set());
+    const second = await stageInputAttachment({ name: 'same.txt', bytes: Buffer.from('second') }, new Set([first.id]));
+    const id = randomUUID(), owner = 'gemini-user-files-owner', text = 'inspect both files';
+    await enqueueInput({ id, sessionId: null, projectId: null, mode: 'auto', text, dueAt: Date.now(),
+      model: null, reasoningEffort: null, provider: 'gemini', attachments: [first, second] });
+    const body = { id, owner, conversationId: null };
+    const st = (override = {}) => request('POST', '/input/stage-prompt', { origin: EXT_ORIGIN, addon: true,
+      body: { ...body, kind: 'input-files', includePrompt: true, ...override } });
+    expect((await st()).status).toBe(409);
+    const claim = await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: true,
+      body: { ...body, provider: 'gemini', requiresAuthorization: true } });
+    expect(claim.status).toBe(200);
+    expect((await st({ owner: 'foreign' })).status).toBe(409);
+    const result = await st({ file: 'ignored', attachments: [{ name: 'unowned' }] });
+    expect(result.status).toBe(200);
+    const artifacts = result.body.artifacts as { filename: string; file: string }[];
+    expect(artifacts).toHaveLength(3);
+    expect(new Set(artifacts.map(a => a.filename)).size).toBe(3);
+    expect(await Promise.all(artifacts.map(a => fs.readFile(a.file, 'utf8')))).toEqual([text, 'first', 'second']);
+    const auth = await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: true, body: { ...body, authorize: true } });
+    expect(auth.body.ok).toBe(true);
+    expect((await st()).status).toBe(409);
+  });
   it('partitions simultaneous fresh openings before either extension can take custody', async () => {
     const chatgpt = randomUUID(), gemini = randomUUID();
     await enqueueInput({ id: chatgpt, sessionId: null, projectId: null, mode: 'auto', text: 'ChatGPT only', dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'chatgpt' });

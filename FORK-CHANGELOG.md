@@ -1,5 +1,12 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Native Gemini user files and final Send custody (isolated audit continuation)
+
+- Implemented native upload of the frozen user-selected attachment set and normalized images, together with the existing long-task artifact when needed. Staging copies the exact outbox-owned bytes under the existing attachment and artifact locks; per-input names distinguish identical original names, immutable cache reuse verifies SHA-256, and the native chooser must accept the whole batch. No arbitrary source path or attachment bytes from a model call. The shared stock ChatGPT Companion is unchanged.
+- The add-on requires the exact manifest, checks image/file chips before Send, refuses duplicates and unrelated recognized attachments, rechecks unique tab ownership and fresh echo, and never accepts the filename in the authored prompt as attachment proof. If the native chooser or DOM cannot prove the complete upload, the send is withheld. Readiness of actual image/file chips on current Gemini Web remains unqualified; tool-only image injection is not claimed supported.
+- Persist local Send intent before initial, result and Goal continuation clicks; prevent tool dispatch when its pending intent cannot be persisted. Require stable text for multiple polls when Gemini omits native turn status. Check exact Stop settlement even with retained uncertain receipts; only click a unique Stop control. Recover pre-click interrupted initial claims without replay, and retry only selected pre-Send receipt-preparation failures with no composer draft or leftover attachment. Changed-tab work stays fenced, not reassigned to an unrelated conversation.
+- 15 relevant suites (543/543), final DOM/driver rerun (64/64), typecheck and integrated development build passed. The separate test COS on port 3115 starts with an empty isolated profile; Chrome did not load the new add-on from the launch flags (only the old test extension was present), so native pairing and real provider acceptance are pending. No production profile, release selection, or stock browser extension changed.
+
 ## 2026-12-24 — Gemini receipt, Stop and Goal follow-up (isolated audit branch)
 
 - A recovered result is not sent when the COS activity request fails: unknown Stop state is no longer treated as proof that Stop is absent. The confirmed receipt remains held. Nine Gemini/provider suites pass 142 tests, typecheck and `npm run build` pass after this change; the build is not a packaged or live-qualified release.

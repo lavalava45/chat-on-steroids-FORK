@@ -52,7 +52,7 @@
   const STOP_ERRORS = new Set(['turn_stopped', 'chat_blocked']);
 
   let owner = '';
-  let navEpoch = 1;
+  let navEpoch = 1, lastObservedUrl = location.href;
   let busy = false;
   let active = null;
   let nativeEdit = null;
@@ -92,12 +92,14 @@
         STATE_KEY,
         JSON.stringify({ owner, active, completedDecision, observedModelChat, handledTurns: [...handledTurns].slice(-200) })
       );
+      return true;
     } catch {
-      /* ignore quota */
+      return false;
     }
   }
 
   function send(type, payload = {}) {
+    if (lastObservedUrl !== location.href) { lastObservedUrl = location.href; navEpoch++; }
     return chrome.runtime.sendMessage({ type, navigationEpoch: navEpoch, ...payload });
   }
 
@@ -157,7 +159,7 @@
   }
 
   function isCrossChatViolation(cid) {
-    return Boolean(active && active.conversationId && cid && cid !== active.conversationId);
+    return Boolean(active && active.conversationId && cid !== active.conversationId);
   }
 
   function isFreshModelResponse(state) {
@@ -209,13 +211,13 @@
       saveState();
     }
     const stopBtns = dom.stopButtons(document);
-    if (stopBtns.length > 0) stopBtns[0].click();
+    if (stopBtns.length === 1) stopBtns[0].click();
   }
 
   async function acknowledgeSettledStop(cid) {
     const ctx = active;
     const turnId = ctx?.activeTurnId || ctx?.stopRequestedTurnId;
-    if (!ctx?.stopped || !cid || ctx.conversationId !== cid || !turnId || ctx.uncertain || ctx.resultDeliveryPending) return;
+    if (!ctx?.stopped || !cid || ctx.conversationId !== cid || !turnId) return;
     const provedSettled = () => {
       const state = dom.turnState(document);
       return active === ctx && dom.geminiConversationIdFromUrl(location.href) === cid &&
@@ -225,7 +227,8 @@
     const request = unwrap(await send('gemini_activity', { conversationId: cid }));
     if (!request.ok || request.data?.stopTurn?.turnId !== turnId || !provedSettled()) return;
     // The exact native response is settled and the desktop still owes this
-    // Stop. End this browser turn, not any unknown or in-flight local tool.
+    // Stop. Local pending or uncertain receipts remain durable in COS;
+    // acknowledging the browser Stop never asserts their execution outcome.
     const recorded = unwrap(await send('gemini_events', { conversationId: cid, events: [{
       kind: 'turn_end', turnId, outcome: 'stopped', time: Date.now()
     }] }));
@@ -247,29 +250,39 @@
     const sendOwner = active, sendUrl = location.href, sendCid = dom.geminiConversationIdFromUrl(sendUrl);
     let input = dom.editor(document);
     if (!input) throw new Error('gemini_editor_unavailable');
-    if (dom.hasUnexpectedComposerAttachment(document, packet?.filename ?? null))
+    if (dom.hasUnexpectedComposerAttachment(document, packet?.kind === 'input-files' ? null : packet?.filename ?? null))
       throw new Error('gemini_unexpected_attachment');
     if (packet) {
       const ctx = active;
       const cid = ctx?.conversationId;
       const turnId = ctx?.pendingTurnId;
-      const isInput = packet.kind === 'input';
+      const isBatch = packet.kind === 'input-files';
+      const isInput = packet.kind === 'input' || isBatch;
       const guard = () => isInput ? initialUploadSafe(ctx, cid) : active === ctx && !ctx?.stopped && !ctx?.resultDeliveryPending &&
         dom.geminiConversationIdFromUrl(location.href) === cid && dom.turnState(document).lastTurnId === turnId &&
         !dom.turnState(document).generating && !dom.boxTexts(dom.editor(document)).some(Boolean);
       if (!guard() || (!isInput && authorize && !(await authorize()))) throw new Error('gemini_upload_ownership_changed');
-      if (dom.attachmentChipPresent(dom.composerAttachmentScope(document), packet.filename))
+      if (packet.filename && dom.attachmentChipPresent(dom.composerAttachmentScope(document), packet.filename))
         throw new Error('gemini_existing_attachment_unverified');
       {
         // No file path from the model. Only the background can stage the exact
         // saved receipts; require that the resulting bytes match this packet.
-        const digest = Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',
+        const digest = packet.text === undefined ? null : Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',
           new TextEncoder().encode(packet.text))), b => b.toString(16).padStart(2, '0')).join('');
         const result = unwrap(await send('gemini_upload_result', { conversationId: cid, inputId: ctx.inputId,
-          ...(isInput ? { kind: 'input' } : { turnId, callIds: ctx.pendingCalls.map(c => c.callId) }),
+          ...(isInput ? { kind: packet.kind, ...(isBatch ? { count: packet.count, includePrompt: !!packet.filename } : {}) } : { turnId, callIds: ctx.pendingCalls.map(c => c.callId) }),
           owner, digest, filename: packet.filename }));
         if (!result.ok) throw new Error(result.error || 'gemini_native_upload_failed');
-        await dom.waitForAttachment(document, packet.filename, guard, sleep);
+        if (isBatch) {
+          const names = result.data?.filenames;
+          if (!Array.isArray(names) || names.length !== packet.count || new Set(names).size !== names.length ||
+              names.some(name => typeof name !== 'string' || !name) || (packet.filename && !names.includes(packet.filename)))
+            throw new Error('gemini_attachment_manifest_unconfirmed');
+          packet.filenames = names;
+          ctx.initialFilenames = names;
+          saveState();
+        }
+        await dom.waitForAttachment(document, packet.filenames ?? packet.filename, guard, sleep);
       }
       if (!guard()) throw new Error('gemini_upload_ownership_changed');
       input = dom.editor(document);
@@ -308,17 +321,17 @@
       conversationId: sendCid }));
     if (!sendGuard.ok) throw new Error(sendGuard.error || 'gemini_send_owner_changed');
     if (active !== sendOwner || location.href !== sendUrl) throw new Error('gemini_send_owner_changed');
-    if (dom.hasUnexpectedComposerAttachment(document, packet?.filename ?? null))
+    if (dom.hasUnexpectedComposerAttachment(document, packet?.filenames ?? packet?.filename ?? null))
       throw new Error('gemini_unexpected_attachment');
     if (!dom.composerTextMatches(dom.editor(document), text) ||
-        (packet && !dom.attachmentReady(document, packet.filename)))
+        (packet && !dom.attachmentReady(document, packet.filenames ?? packet.filename)))
       throw mismatch();
     const buttons = dom.sendButtons(document);
     if (buttons.length !== 1) throw new Error('gemini_send_button_unavailable');
     if (beforeClick) beforeClick();
     buttons[0].click();
     for (let i = 0; i < 60; i++) {
-      if (confirmEcho ? confirmEcho() : dom.hasResultEcho(document, echoPrefix, packet?.filename)) return true;
+      if (confirmEcho ? confirmEcho() : dom.hasResultEcho(document, echoPrefix, packet?.filenames ?? packet?.filename)) return true;
       await sleep(150);
     }
     return false;
@@ -339,6 +352,7 @@
     active.resultEchoPrefix = null;
     active.resultFilename = null;
     active.preparationFailed = false;
+    active.preparationRetries = 0; active.preparationRetryAt = 0;
     active.uncertain = false;
     active.lastError = null;
     saveState();
@@ -347,7 +361,7 @@
   function hasInitialEcho(ctx) {
     if (ctx?.purpose === 'decision')
       return dom.hasNewExactUserEcho(document, ctx.decisionText, ctx.baselineUserQueryCount);
-    return Boolean(ctx?.echoPrefix && dom.hasResultEcho(document, ctx.echoPrefix, ctx.initialFilename));
+    return Boolean(ctx?.echoPrefix && dom.hasResultEcho(document, ctx.echoPrefix, ctx.initialFilenames ?? ctx.initialFilename, ctx.baselineUserQueryCount ?? 0));
   }
 
   async function handleInitialSendRecovery(cid) {
@@ -376,9 +390,12 @@
       saveState();
       return true;
     }
-    // Crash occurred before Send was clicked; mark uncertain rather than guessing.
-    active.uncertain = true;
-    active.lastError = 'initial_send_interrupted';
+    // The beforeClick barrier was never reached. Retire only this claim;
+    // do not click or erase a potentially user-edited draft on recovery.
+    const ctx = active;
+    const failed = unwrap(await send('gemini_fail', { id: ctx.inputId, owner, error: 'Gemini preparation interrupted before Send.' }).catch(() => null));
+    if (failed.ok && failed.data?.ok === true && active === ctx) active = null;
+    else { ctx.uncertain = true; ctx.lastError = 'initial_send_interrupted'; }
     saveState();
     return true;
   }
@@ -502,7 +519,7 @@
         return sameSettledTurn();
       }, () => {
         active.resultDeliveryPending = true;
-        saveState();
+        if (!saveState()) { active.resultDeliveryPending = false; throw new Error('gemini_local_intent_not_saved'); }
       });
     } catch (err) {
       if (active.stopped) return;
@@ -611,7 +628,7 @@
         awaiting.prefix = prefix;
         awaiting.token = draft.token;
         awaiting.reply = draft.reply;
-        saveState();
+        if (!saveState()) { delete awaiting.prefix; delete awaiting.token; delete awaiting.reply; throw new Error('gemini_local_intent_not_saved'); }
       });
     } catch (err) {
       active.lastError = String(err?.message || err);
@@ -662,13 +679,26 @@
 
       // If previously uncertain only due to unconfirmed delivery, allow passive hydration to resolve it.
       if (active && active.stopped) { await acknowledgeSettledStop(cid); return; }
-      if (active?.preparationFailed) return;
+      if (active?.preparationFailed) {
+        const ctx = active;
+        const retryable = ['gemini_upload_control_unavailable', 'gemini_file_chooser_unconfirmed', 'gemini_upload_transport_unavailable',
+          'gemini_native_edit_failed', 'gemini_attachment_unconfirmed'].includes(ctx.lastError);
+        if (!retryable || !cid || ctx.resultDeliveryPending || (ctx.preparationRetries ?? 0) >= 2 ||
+            dom.boxTexts(dom.editor(document)).some(Boolean) || dom.hasUnexpectedComposerAttachment(document) ||
+            (ctx.resultFilename && dom.attachmentChipPresent(dom.composerAttachmentScope(document), ctx.resultFilename))) return;
+        if (!ctx.preparationRetryAt) { ctx.preparationRetryAt = Date.now() + 5000; saveState(); return; }
+        if (Date.now() < ctx.preparationRetryAt) return;
+        ctx.preparationRetryAt = 0; ctx.preparationRetries = (ctx.preparationRetries ?? 0) + 1;
+        ctx.preparationFailed = false; saveState();
+        await handleReloadRecovery(cid);
+        return;
+      }
       if (active && active.uncertain) {
         if (active.pendingResult && active.resultDeliveryPending && active.resultEchoPrefix && dom.hasResultEcho(document, active.resultEchoPrefix, active.resultFilename)) {
           clearPendingResultAfterConfirmedEcho(active.pendingTurnId, active.resultEchoPrefix);
           return;
         }
-        if (!active.sentEcho && active.deliveryPending && hasInitialEcho(active)) {
+        if (!active.sentEcho && (!active.deliveryPending || hasInitialEcho(active))) {
           await handleInitialSendRecovery(cid);
           return;
         }
@@ -774,10 +804,10 @@
 
         let echoed = false, authorized = false, attempted = false;
         try {
-          // Until native user-file delivery is implemented, never silently
-          // acknowledge a text-only send for an input that includes files.
-          if ([inp.attachments, inp.images, inp.toolImages].some(items => Array.isArray(items) && items.length))
-            throw new Error('Gemini user attachments cannot be sent yet; the message was not sent.');
+          const fileCount = (inp.attachments?.length ?? 0) + (inp.images?.length ?? 0);
+          // Authored native files and images are the authority. A tool-only
+          // image projection must never be silently lost or sent twice.
+          if (inp.toolImages?.length && !fileCount) throw new Error('gemini_tool_attachment_unavailable');
           let taskPacket = null;
           // This is a transport choice, not a new length limit. The desktop's
           // full frozen input stays intact; the rich editor only gets a pointer.
@@ -790,16 +820,22 @@
             saveState();
             outgoing = buildExecutorPrompt(tag, `Read the complete COS task in the attached file ${filename}.`, filename);
           }
+          if (fileCount) {
+            if (isDecision) throw new Error('gemini_decision_attachment_unavailable');
+            taskPacket = { ...taskPacket, kind: 'input-files', count: fileCount + (taskPacket ? 1 : 0) };
+            active.initialUploadCount = taskPacket.count;
+            saveState();
+          }
           echoed = await deliverAndConfirm(outgoing, echoPrefix, taskPacket, async () => {
             if (dom.geminiConversationIdFromUrl(location.href) !== (cid ?? null)) return false;
             const res = unwrap(await send('gemini_authorize', { id: inp.id, owner, conversationId: cid ?? null }));
             authorized = res.ok && res.data?.ok === true;
             return authorized;
           }, () => {
-            attempted = true;
             active.deliveryPending = true;
-            saveState();
-          }, isDecision ? () => hasInitialEcho(active) : null);
+            if (!saveState()) { active.deliveryPending = false; throw new Error('gemini_local_intent_not_saved'); }
+            attempted = true;
+          }, () => hasInitialEcho(active));
         } catch (err) {
           active.lastError = String(err && err.message ? err.message : err);
           const failure = attempted ? 'Native Send receipt was not confirmed.' :
@@ -934,7 +970,7 @@
         active.pendingResult = true;
         active.resultEchoPrefix = null;
         active.resultDeliveryPending = false;
-        saveState();
+        if (!saveState()) { active.uncertain = true; active.lastError = 'gemini_local_intent_not_saved'; return; }
 
         const results = [];
         for (const call of env.calls) {
@@ -1099,10 +1135,15 @@
       const cid = dom.geminiConversationIdFromUrl(location.href);
       const state = dom.turnState(document);
       const editor = dom.editor(document);
-      const safe = message.kind === 'input' ? Boolean(
-        message.owner === owner && active?.inputId === message.inputId && active.initialFilename === message.filename &&
+      const batch = message.kind === 'input-files';
+      const safe = message.kind === 'input' || batch ? Boolean(
+        message.owner === owner && active?.inputId === message.inputId &&
+        (batch ? active.initialUploadCount === message.filenames?.length &&
+          !dom.hasUnexpectedComposerAttachment(document) &&
+          !message.filenames.some(name => dom.attachmentChipPresent(dom.composerAttachmentScope(document), name))
+          : active.initialFilename === message.filename) &&
         cid === message.conversationId && initialUploadSafe(active, cid) &&
-        (!dom.sendButtons(document).length || dom.attachmentChipPresent(dom.composerAttachmentScope(document), message.filename)))
+        (batch || !dom.sendButtons(document).length || dom.attachmentChipPresent(dom.composerAttachmentScope(document), message.filename)))
         : Boolean(busy && active?.ackDone && active.pendingResult && !active.resultDeliveryPending &&
         !active.stopped && active.purpose !== 'decision' && cid === message.conversationId &&
         active.conversationId === cid && active.inputId === message.inputId && active.pendingTurnId === message.turnId &&

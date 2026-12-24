@@ -3,8 +3,8 @@ import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 const source = fs.readFileSync('extension-gemini/gemini-upload.js', 'utf8').replace('export async function', 'async function');
-type Listener = (source: { tabId: number }, method: string, params: { backendNodeId: number }) => void;
-function setup(eventTab: number | null) {
+type Listener = (source: { tabId: number }, method: string, params: { backendNodeId: number; mode?: string }) => void;
+function setup(eventTab: number | null, mode?: string, files: string | string[] = 'owned-result.txt') {
   let listener: Listener | undefined;
   const chrome = { debugger: { onEvent: {
     addListener: vi.fn((fn: Listener) => { listener = fn; }),
@@ -12,7 +12,7 @@ function setup(eventTab: number | null) {
   } } };
   const send = vi.fn(async (method: string, params: Record<string, unknown>) => {
     if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && eventTab !== null)
-      listener?.({ tabId: eventTab }, 'Page.fileChooserOpened', { backendNodeId: 88 });
+      listener?.({ tabId: eventTab }, 'Page.fileChooserOpened', { backendNodeId: 88, mode });
   });
   const guard = vi.fn(async () => true);
   const cleanup = vi.fn(async () => {});
@@ -23,7 +23,7 @@ function setup(eventTab: number | null) {
     return { safe: true };
   });
   const upload = vm.runInNewContext(`${source}; uploadGeminiResult`, { Number, Error, setTimeout });
-  return { chrome, send, guard, cleanup, probe, run: () => upload(chrome, 7, 'owned-result.txt', send, guard, cleanup, probe, async () => {}) };
+  return { chrome, send, guard, cleanup, probe, run: () => upload(chrome, 7, files, send, guard, cleanup, probe, async () => {}) };
 }
 describe('native Gemini exact result upload', () => {
   it('uses only a freshly opened chooser from the expected tab and always releases interception', async () => {
@@ -32,6 +32,15 @@ describe('native Gemini exact result upload', () => {
     expect(s.send).toHaveBeenCalledWith('DOM.setFileInputFiles', { backendNodeId: 88, files: ['owned-result.txt'] });
     expect(s.cleanup).toHaveBeenCalledTimes(1);
     expect(s.chrome.debugger.onEvent.removeListener).toHaveBeenCalledTimes(1);
+  });
+  it('uses one exact multi-file chooser for the whole batch and refuses a single-file chooser', async () => {
+    const files = ['task.txt', 'image.webp'];
+    const valid = setup(7, 'selectMultiple', files);
+    await valid.run();
+    expect(valid.send).toHaveBeenCalledWith('DOM.setFileInputFiles', { backendNodeId: 88, files });
+    const single = setup(7, 'selectSingle', files);
+    await expect(single.run()).rejects.toThrow('gemini_attachment_multiple_unavailable');
+    expect(single.send.mock.calls.some(([method]) => method === 'DOM.setFileInputFiles')).toBe(false);
   });
   it.each([null, 8])('does not guess a stale file input when the chooser event is missing/wrong-tab (%s)', async tab => {
     const s = setup(tab);

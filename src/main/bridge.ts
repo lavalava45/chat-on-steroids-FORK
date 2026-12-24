@@ -1,6 +1,6 @@
 import { CHAT_PROVIDERS, isGeminiConversationId, isProviderConversationId, providerChatUrl, providerNewChatUrl, type ChatProvider } from '../shared/provider.js';
 import { dispatchProviderTool, recoverProviderToolResult } from './mcp/provider-dispatch.js';
-import { stageGeminiPromptFile, stageGeminiResultFile } from './mcp/gemini-result-file.js';
+import { stageGeminiPromptFile, stageGeminiResultFile, stageGeminiUserFiles } from './mcp/gemini-result-file.js';
 import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
 import { nextWorkerArchive, onWorkerChatReady, readyForWake, settleWorkerArchive } from './worker-archive.js';
 import { considerTurnRotation, noteRotationDeclined, noteStopFallback, stopFallbackDue, type RotationDeps } from './turn-rotation.js';
@@ -4426,6 +4426,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!row) return json(res, 409, { error: 'input_not_owned' }, origin);
       const text = row.deliveryText ?? row.text;
       try {
+        if (body.kind === 'input-files') {
+          const companion = row.companionInputId ? (await listInputs()).find(other => other.id === row.companionInputId &&
+            other.state === 'browser' && other.owner === row.owner && other.sessionId === row.sessionId &&
+            other.conversationId === row.conversationId && other.sendAuthorizedAt === undefined &&
+            other.completedTurnId === row.completedTurnId) : undefined;
+          if (row.companionInputId && !companion) return json(res, 409, { error: 'input_not_owned' }, origin);
+          const files = [...row.attachments ?? [], ...companion?.attachments ?? []];
+          const images = [...row.images ?? [], ...companion?.images ?? []];
+          if (!files.length && !images.length) return json(res, 400, { error: 'no_user_files' }, origin);
+          const artifacts = await stageGeminiUserFiles(row.id, files, images);
+          if (body.includePrompt === true) artifacts.unshift(await stageGeminiPromptFile(row.id, text));
+          const current = await owned();
+          if (!current || (current.deliveryText ?? current.text) !== text ||
+              JSON.stringify(current.attachments) !== JSON.stringify(row.attachments) ||
+              JSON.stringify(current.images) !== JSON.stringify(row.images) ||
+              current.companionInputId !== row.companionInputId)
+            return json(res, 409, { error: 'input_not_owned' }, origin);
+          const latestCompanion = companion && (await listInputs()).find(other => other.id === companion.id);
+          if (companion && JSON.stringify(latestCompanion) !== JSON.stringify(companion))
+            return json(res, 409, { error: 'input_not_owned' }, origin);
+          return json(res, 200, { artifacts }, origin);
+        }
         const artifact = await stageGeminiPromptFile(row.id, text);
         const current = await owned();
         if (!current || (current.deliveryText ?? current.text) !== text)

@@ -2,10 +2,11 @@
 // completed-receipt or claimed-prompt artifact supplied by the authenticated COS bridge.
 export async function uploadGeminiResult(chrome, tabId, file, send, guard, cleanupChooser, probe, sleep = ms => new Promise(r => setTimeout(r, ms))) {
   let chooser = null;
+  let chooserMode = null;
   let armed = false;
   const onEvent = (source, method, params) => {
     if (armed && source?.tabId === tabId && !source.sessionId && method === 'Page.fileChooserOpened' &&
-        Number.isInteger(params?.backendNodeId)) chooser = params.backendNodeId;
+        Number.isInteger(params?.backendNodeId)) { chooser = params.backendNodeId; chooserMode = params.mode; }
   };
   const click = async (point) => {
     if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y) || !(await guard()))
@@ -41,7 +42,9 @@ export async function uploadGeminiResult(chrome, tabId, file, send, guard, clean
       await sleep(100);
     }
     if (!chooser) throw new Error('gemini_file_chooser_unconfirmed');
-    await send('DOM.setFileInputFiles', { backendNodeId: chooser, files: [file] });
+    const files = Array.isArray(file) ? file : [file];
+    if (files.length > 1 && chooserMode !== 'selectMultiple') throw new Error('gemini_attachment_multiple_unavailable');
+    await send('DOM.setFileInputFiles', { backendNodeId: chooser, files });
   } finally {
     chrome.debugger.onEvent.removeListener(onEvent);
     await cleanupChooser();

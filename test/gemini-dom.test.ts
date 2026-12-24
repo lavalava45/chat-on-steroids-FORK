@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { JSDOM } from 'jsdom';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 interface GeminiDomApi {
   INLINE_EDITOR_CHARS_HINT: number;
@@ -11,6 +11,7 @@ interface GeminiDomApi {
   inputMarkerFromUrl(value: string): string | null;
   turnState(doc: Document): { settled: boolean; generating: boolean; modelLabel: string | null; lastTurnId: string | null };
   hasUserEcho(doc: Document, prefix: string): boolean;
+  hasResultEcho(doc: Document, prefix: string, filename: string): boolean;
   errorBanner(doc: Document): string | null;
   parseToolEnvelope(rawText: string, expectedTag: string, turnId?: string): unknown;
   formatToolResultsPacket(tag: string, inputId: string, turnId: string, results: unknown[]): unknown;
@@ -30,6 +31,7 @@ function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
     document: window.document,
     URL,
     URLSearchParams,
+    Date,
     setTimeout,
     Event: window.Event,
     InputEvent: window.InputEvent,
@@ -41,6 +43,30 @@ function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
 }
 
 describe('extension-gemini/gemini-dom.js', () => {
+  it('does not settle a partial reply just because the Stop button disappeared', () => {
+    const dom = new JSDOM('<section data-test-id="model-response"><div data-model-response-turn-id="turn">Partial</div></section>');
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+    const doc = dom.window.document;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      expect(api.turnState(doc).settled).toBe(false);
+      clock.mockReturnValue(3500);
+      expect(api.turnState(doc).settled).toBe(false);
+      doc.querySelector('[data-model-response-turn-id]')!.textContent = 'Complete';
+      clock.mockReturnValue(4000);
+      expect(api.turnState(doc).settled).toBe(false);
+      clock.mockReturnValue(7000);
+      expect(api.turnState(doc).settled).toBe(true);
+    } finally { clock.mockRestore(); }
+  });
+  it('does not recognize the filename in the authored prompt as attachment echo', () => {
+    const dom = new JSDOM('<section data-test-id="user-query"><div data-testid="user-prompt-content">COS-TASK abc <span>task.txt</span></div></section>');
+    const doc = dom.window.document;
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+    expect(api.hasResultEcho(doc, 'COS-TASK abc', 'task.txt')).toBe(false);
+    doc.querySelector('section')!.insertAdjacentHTML('beforeend', '<span title="task.txt"></span>');
+    expect(api.hasResultEcho(doc, 'COS-TASK abc', 'task.txt')).toBe(true);
+  });
   it('does not treat an enabled Send button as proof that a file upload has finished', () => {
     const dom = new JSDOM('<!doctype html><body><div id="composer"><ul aria-label="Attached files"><li><div data-test-id="attachment-tile"><button aria-label="Remove task.txt"></button><div role="progressbar"></div></div></li></ul><div data-test-id="prompt-input" contenteditable="true"></div><button data-test-id="send-button"></button></div></body>');
     const doc = dom.window.document;

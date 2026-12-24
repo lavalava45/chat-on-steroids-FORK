@@ -1,6 +1,6 @@
 // Gemini provider adapter. These native handlers were qualified in the integrated prototype.
 export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, isGeminiUrl, call, activeTabs, tabReply, uploadGeminiResult, EVENTS_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS}) {
-  return {
+  const handlers = {
   async gemini_send_guard(message, _sender, source) {
     if (!ownsDocument(source) || !/^[a-f0-9-]{36}$/i.test(message.inputId || '') || typeof message.owner !== 'string')
       return { ok: false, error: 'gemini_send_owner_changed' };
@@ -204,9 +204,10 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
   async gemini_upload_result(message, _sender, source) {
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     const cid = geminiConversationFromUrl(tab?.url);
-    const isInput = message.kind === 'input';
+    const isBatch = message.kind === 'input-files';
+    const isInput = message.kind === 'input' || isBatch;
     if (!tab || !isGeminiUrl(tab.url) || tab.pendingUrl || (!cid && !isInput) || cid !== message.conversationId || !ownsDocument(source) ||
-        !activeTabs || !/^[a-f0-9]{64}$/.test(message.digest || '')) return { ok: false, error: 'gemini_upload_ownership_changed' };
+        !activeTabs || ((!isBatch || message.includePrompt) && !/^[a-f0-9]{64}$/.test(message.digest || ''))) return { ok: false, error: 'gemini_upload_ownership_changed' };
     if (isInput) {
       if (!/^[a-f0-9-]{36}$/i.test(message.inputId || '')) return { ok: false, error: 'wrong_opening' };
       if (!cid) {
@@ -214,36 +215,47 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
         if ((q || h) !== message.inputId || (q && h && q !== h)) return { ok: false, error: 'wrong_opening' };
       }
     }
+    let batchArtifacts = null;
     const probe = async stage => {
       if (!ownsDocument(source)) return null;
-      return tabReply(source.tab, { type: 'clf-gemini-upload-probe', stage, conversationId: cid, ...(isInput ? { kind: 'input' } : {}),
-        inputId: message.inputId, turnId: message.turnId, owner: message.owner, filename: message.filename },
+      return tabReply(source.tab, { type: 'clf-gemini-upload-probe', stage, conversationId: cid, ...(isInput ? { kind: message.kind } : {}),
+        inputId: message.inputId, turnId: message.turnId, owner: message.owner, filename: message.filename,
+        ...(batchArtifacts ? { filenames: batchArtifacts.map(a => a.filename) } : {}) },
         { documentId: source.documentId });
     };
     const authorize = async () => {
       if (!ownsDocument(source)) return false;
       const proof = await probe('guard');
+      if (proof?.safe !== true || !(await handlers.gemini_send_guard(message, _sender, source)).ok) return false;
       const current = await chrome.tabs.get(source.tab).catch(() => null);
       return proof?.safe === true && ownsDocument(source) && current?.url === tab.url && !current.pendingUrl;
     };
-    if (!(await authorize())) return { ok: false, error: 'gemini_upload_ownership_changed' };
+    if (!isBatch && !(await authorize())) return { ok: false, error: 'gemini_upload_ownership_changed' };
     const staged = await call(isInput ? '/input/stage-prompt' : '/provider-tool/step', {
-      method: 'POST', isCurrent: () => ownsDocument(source),
+      method: 'POST', isCurrent: () => ownsDocument(source), ...(isBatch ? { timeoutMs: EVENTS_REQUEST_TIMEOUT_MS } : {}),
       body: JSON.stringify(isInput
-        ? { id: message.inputId, conversationId: cid, owner: message.owner }
+        ? { id: message.inputId, conversationId: cid, owner: message.owner, ...(isBatch ? { kind: message.kind, includePrompt: message.includePrompt === true } : {}) }
         : { action: 'stage_result', conversationId: cid, inputId: message.inputId,
           turnId: message.turnId, owner: message.owner, callIds: message.callIds })
     });
     const artifact = staged.data;
-    if (!staged.ok || artifact?.digest !== message.digest || artifact?.filename !== message.filename ||
+    if (isBatch) {
+      batchArtifacts = artifact?.artifacts;
+      if (!staged.ok || !Array.isArray(batchArtifacts) || batchArtifacts.length !== message.count ||
+          !batchArtifacts.every(a => typeof a.file === 'string' && typeof a.filename === 'string' && /^[a-f0-9]{64}$/.test(a.digest)) ||
+          new Set(batchArtifacts.map(a => a.filename)).size !== batchArtifacts.length ||
+          (message.includePrompt && !batchArtifacts.some(a => a.filename === message.filename && a.digest === message.digest)) ||
+          !(await authorize())) return { ok: false, error: 'gemini_attachment_stage_failed' };
+    } else if (!staged.ok || artifact?.digest !== message.digest || artifact?.filename !== message.filename ||
         typeof artifact.file !== 'string') return { ok: false, error: isInput ? 'gemini_prompt_stage_failed' : 'gemini_result_stage_failed' };
     try {
       await activeTabs.geminiResultUpload(source.tab, tab.url, authorize, (send, guard, cleanup) =>
-        uploadGeminiResult(chrome, source.tab, artifact.file, send, guard, cleanup, probe));
-      return { ok: true };
+        uploadGeminiResult(chrome, source.tab, isBatch ? batchArtifacts.map(a => a.file) : artifact.file, send, guard, cleanup, probe));
+      return { ok: true, ...(isBatch ? { filenames: batchArtifacts.map(a => a.filename) } : {}) };
     } catch (err) {
       return { ok: false, error: /^gemini_[a-z_]+$/.test(err?.message || '') ? err.message : 'gemini_native_upload_failed' };
     }
   },
   };
+  return handlers;
 }
