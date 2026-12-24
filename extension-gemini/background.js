@@ -25,7 +25,7 @@ const providerRow = row => uuid(row?.id) && row.provider === 'gemini' && (!row.c
 export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.WebSocket) {
   const activeTabs = createActiveTabs(chrome);
   let options, loading, port, socket, socketPort, pumpFlight, pumpAgain = false, pairing, discovery, connectionEpoch = 0;
-  const docs = new Map(), retired = new Map(), queues = new Map();
+  const docs = new Map(), retired = new Map(), queues = new Map(), revisions = new Map();
   let elections = {}, stateSaved = Promise.resolve(), electionSaved = Promise.resolve();
   const KEY = 'cosGeminiAddon';
   const stamp = fetcher(chrome.runtime.getURL('build-stamp.txt')).then(r => r.text()).then(s => s.trim()).catch(() => '');
@@ -112,16 +112,17 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     })().finally(() => { pairing = null; });
     return pairing;
   }
-  function ownsDocument(source) { const d = docs.get(source?.tab); return !!d && d.documentId === source.documentId && d.navigationEpoch === source.navigationEpoch && d.url === source.url; }
+  function ownsDocument(source) { const d = docs.get(source?.tab); return !!d && d.documentId === source.documentId && d.navigationEpoch === source.navigationEpoch && d.url === source.url && (d.revision ?? 0) === (source.revision ?? 0) && (source.revision ?? 0) === (revisions.get(source.tab) ?? 0); }
   async function authorizeDocument(sender, message) {
     await load(); const id = sender?.tab?.id, doc = sender?.documentId;
     if (!Number.isInteger(id) || sender.frameId !== 0 || !doc || !isGeminiUrl(sender.url) || sender.documentLifecycle && sender.documentLifecycle !== 'active') return {ok:false,error:'document_identity_missing'};
+    const revision = revisions.get(id) ?? 0;
     const tab = await chrome.tabs.get(id).catch(() => null);
     if (!tab || tab.incognito || tab.pendingUrl || !isGeminiUrl(tab.url)) return {ok:false,error:'wrong_provider'};
     const previous = docs.get(id), epoch = Number(message.navigationEpoch);
     if (!Number.isSafeInteger(epoch) || epoch < 0 || retired.get(id)?.has(doc) || previous?.documentId === doc && epoch < previous.navigationEpoch) return {ok:false,error:'stale_document'};
     // Only explicit registration may replace a document. Late handlers never replace a newer registration.
-    if (message.type !== 'register_document' && previous?.documentId !== doc) return {ok:false,error:'document_unregistered'};
+    if (message.type !== 'register_document' && (previous?.documentId !== doc || (previous?.revision ?? 0) !== revision)) return {ok:false,error:'document_unregistered'};
     const currentUrl = new URL(tab.url).href;
     if (new URL(sender.url).href !== currentUrl) {
       // Chrome may retain the initial sender URL after Gemini's same-document /app -> /app/id transition.
@@ -133,8 +134,9 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
         latest.url!==tab.url||!isGeminiUrl(latest.url))return {ok:false,error:'stale_document'};
     }
     if(message.type==='register_document'&&message.url&&new URL(message.url).href!==currentUrl)return {ok:false,error:'wrong_chat'};
+    if ((revisions.get(id) ?? 0) !== revision) return {ok:false,error:'stale_document'};
     if (previous && previous.documentId !== doc) { const old = retired.get(id) || new Set(); old.add(previous.documentId); retired.set(id,new Set([...old].slice(-8))); }
-    const source = {ok:true,tab:id,documentId:doc,navigationEpoch:epoch,url:currentUrl}; docs.set(id,source); await saveDocs(); return source;
+    const source = {ok:true,tab:id,documentId:doc,navigationEpoch:epoch,url:currentUrl,revision}; docs.set(id,source); await saveDocs(); return ownsDocument(source) ? source : {ok:false,error:'stale_document'};
   }
   async function tabReply(id, message, opts, ms = 3500) {
     let timer; try { return await Promise.race([chrome.tabs.sendMessage(id,message,opts), new Promise(resolve => {timer = setTimeout(() => resolve(null),ms);})]); }
@@ -266,14 +268,18 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
       const prior=docs.get(sender.tab.id);
       const source=await authorizeDocument(sender,input);if(!source.ok)return source;
       if(input.type==='register_document'){if(prior?.documentId!==source.documentId)void pump().catch(()=>{});return source;}
-      return handlers[input.type](input,sender,source);
+      const result=await handlers[input.type](input,sender,source);
+      return ownsDocument(source)?result:{ok:false,error:'stale_document'};
     };
     const id=sender.tab?.id;
-    const operation=Number.isInteger(id)?(queues.get(id)||Promise.resolve()).catch(()=>{}).then(run):run();
-    if(Number.isInteger(id)){queues.set(id,operation);void operation.finally(()=>{if(queues.get(id)===operation)queues.delete(id);}).catch(()=>{});}
+    // Document registration is identity evidence, not a tab operation. It
+    // must retire an old document even while its long tool call is in flight.
+    const queued=Number.isInteger(id)&&input.type!=='register_document';
+    const operation=queued?(queues.get(id)||Promise.resolve()).catch(()=>{}).then(run):run();
+    if(queued){queues.set(id,operation);void operation.finally(()=>{if(queues.get(id)===operation)queues.delete(id);}).catch(()=>{});}
     operation.then(reply,()=>reply({ok:false,error:'gemini_addon_operation_failed'}));return true;
   }
-  function start(){chrome.runtime.onMessage.addListener(message);chrome.tabs.onRemoved.addListener(id=>{docs.delete(id);retired.delete(id);void saveDocs();});chrome.debugger.onDetach.addListener(source=>void activeTabs.detached(source).catch(()=>{}));chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name==='gemini-cos-poll')void pump().catch(()=>{});});chrome.alarms.create('gemini-cos-poll',{periodInMinutes:0.5});void pump().catch(()=>{});}
+  function start(){chrome.runtime.onMessage.addListener(message);chrome.tabs.onUpdated?.addListener((id,change)=>{if(!docs.has(id)||(!change.url&&change.status!=='loading'))return;revisions.set(id,(revisions.get(id)??0)+1);void activeTabs.navigation(id).catch(()=>{});});chrome.tabs.onRemoved.addListener(id=>{docs.delete(id);retired.delete(id);revisions.delete(id);void saveDocs();});chrome.debugger.onDetach.addListener(source=>void activeTabs.detached(source).catch(()=>{}));chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name==='gemini-cos-poll')void pump().catch(()=>{});});chrome.alarms.create('gemini-cos-poll',{periodInMinutes:0.5});void pump().catch(()=>{});}
   return {start,pump,call, message, deliver, pair, ensureDriver, closeTerminal, repair};
 }
 

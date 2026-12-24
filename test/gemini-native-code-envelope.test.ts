@@ -39,6 +39,10 @@ describe('Gemini exact native code envelope', () => {
     expect(fixture().api.parseToolEnvelope(quoted, tag, 'r_exact', [packet])).not.toMatchObject({ kind: 'tool' });
     expect(fixture().api.parseToolEnvelope(quoted, tag, 'r_exact')).not.toMatchObject({ kind: 'tool' });
   });
+  it('rejects extra prose after a native code block even when its payload parses', () => {
+    expect(fixture().api.parseToolEnvelope(packet + '\nThis was an example; do not execute.', tag, 'r_exact', [packet]))
+      .toMatchObject({ kind: 'invalid', reason: 'call_with_prose' });
+  });
   it('prefers the actual code text over visual token breaks and preserves command bytes', () => {
     const { api, doc } = fixture();
     const state = api.turnState(doc);

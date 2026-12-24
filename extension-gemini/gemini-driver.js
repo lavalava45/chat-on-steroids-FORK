@@ -244,8 +244,11 @@
   }
 
   async function deliverAndConfirm(text, echoPrefix, packet = null, authorize = null, beforeClick = null, confirmEcho = null) {
+    const sendOwner = active, sendUrl = location.href, sendCid = dom.geminiConversationIdFromUrl(sendUrl);
     let input = dom.editor(document);
     if (!input) throw new Error('gemini_editor_unavailable');
+    if (dom.hasUnexpectedComposerAttachment(document, packet?.filename ?? null))
+      throw new Error('gemini_unexpected_attachment');
     if (packet) {
       const ctx = active;
       const cid = ctx?.conversationId;
@@ -255,7 +258,9 @@
         dom.geminiConversationIdFromUrl(location.href) === cid && dom.turnState(document).lastTurnId === turnId &&
         !dom.turnState(document).generating && !dom.boxTexts(dom.editor(document)).some(Boolean);
       if (!guard() || (!isInput && authorize && !(await authorize()))) throw new Error('gemini_upload_ownership_changed');
-      if (!dom.attachmentChipPresent(dom.composerAttachmentScope(document), packet.filename)) {
+      if (dom.attachmentChipPresent(dom.composerAttachmentScope(document), packet.filename))
+        throw new Error('gemini_existing_attachment_unverified');
+      {
         // No file path from the model. Only the background can stage the exact
         // saved receipts; require that the resulting bytes match this packet.
         const digest = Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',
@@ -298,6 +303,13 @@
     if (!dom.composerTextMatches(dom.editor(document), text))
       throw mismatch();
     if (authorize && !(await authorize())) throw new Error('gemini_send_authority_withdrawn');
+    if (active !== sendOwner || location.href !== sendUrl) throw new Error('gemini_send_owner_changed');
+    const sendGuard = unwrap(await send('gemini_send_guard', { inputId: sendOwner?.inputId, owner,
+      conversationId: sendCid }));
+    if (!sendGuard.ok) throw new Error(sendGuard.error || 'gemini_send_owner_changed');
+    if (active !== sendOwner || location.href !== sendUrl) throw new Error('gemini_send_owner_changed');
+    if (dom.hasUnexpectedComposerAttachment(document, packet?.filename ?? null))
+      throw new Error('gemini_unexpected_attachment');
     if (!dom.composerTextMatches(dom.editor(document), text) ||
         (packet && !dom.attachmentChipPresent(dom.composerAttachmentScope(document), packet.filename)))
       throw mismatch();

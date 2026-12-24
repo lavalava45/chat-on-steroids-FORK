@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { webcrypto } from 'node:crypto';
+import { webcrypto, createHash } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -184,6 +184,81 @@ const BASE_COMPOSER = `
 `;
 
 describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
+  it('does not send when the page navigates during the final tab custody check', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: (type, _payload, doc) => {
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'hello' } } };
+        if (type === 'gemini_send_guard') doc.defaultView!.history.replaceState(null, '', '/app/cccc3333dddd4444');
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(40);
+    expect(drv.calls.some(c => c.type === 'gemini_send_guard')).toBe(true);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+  });
+  it('does not click Send if the exact chat has duplicate tabs', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'hello' } } }
+        : type === 'gemini_send_guard' ? { ok: false, error: 'gemini_duplicate_tabs' }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(40);
+    expect(drv.calls.some(c => c.type === 'gemini_send_guard')).toBe(true);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+  });
+  it('does not trust a pre-existing attachment merely because its filename matches the task artifact', async () => {
+    const task = 'A long task. '.repeat(3000);
+    const filename = `cos-task-${INPUT_ID}-${createHash('sha256').update(task).digest('hex').slice(0, 12)}.txt`;
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}<span>${filename}</span></div></body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: task } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(50);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toBe('gemini_existing_attachment_unverified');
+  });
+  it('does not send an unrelated attachment already present in the Gemini composer', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}<div><button aria-label="Remove private.pdf">x</button></div></div></body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'hello' } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(30);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+    expect(drv.calls.find(c => c.type === 'gemini_fail')?.payload.error).toBe('gemini_unexpected_attachment');
+  });
+  it('rechecks for an unexpected file after send authorization', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div></body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: (type, _payload, doc) => {
+        if (type === 'gemini_claim') return { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'hello' } } };
+        if (type === 'gemini_authorize') {
+          const button = doc.createElement('button'); button.setAttribute('aria-label', 'Remove private.pdf');
+          doc.querySelector('#composer')!.append(button);
+        }
+        return { ok: true, status: 200, data: { ok: true } };
+      }
+    });
+    await drv.flush(30);
+    expect(drv.calls.some(c => c.type === 'gemini_authorize')).toBe(true);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+  });
   it('does not send or acknowledge a claimed input whose user file cannot be delivered', async () => {
     const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
       html: `<!doctype html><body>${BASE_COMPOSER}</body>`,

@@ -228,6 +228,23 @@
     );
   }
 
+  // Only visible, explicitly identified removal controls and selected native
+  // file inputs are evidence here. Unknown provider markup still needs live
+  // verification; never treat a generic upload button as an attached file.
+  function hasUnexpectedComposerAttachment(doc, expectedName = null) {
+    const scope = composerAttachmentScope(doc);
+    if (!scope) return false;
+    for (const input of scope.querySelectorAll('input[type="file"]')) {
+      for (const file of input.files ?? []) if (!expectedName || file.name !== expectedName) return true;
+    }
+    for (const button of scope.querySelectorAll('button[aria-label],[role="button"][aria-label]')) {
+      if (!isVisible(button)) continue;
+      const match = /^(?:Remove|Удалить|הסר|הסרת)\s+(.+)$/i.exec(norm(button.getAttribute('aria-label')));
+      if (match && (!expectedName || match[1] !== expectedName)) return true;
+    }
+    return false;
+  }
+
   // Prefer the smallest composer container; never use a common ancestor that
   // also contains the conversation transcript (an old attachment is not proof).
   function uploadOpeners(scope) {
@@ -431,6 +448,13 @@
       const prefix = marker < 0 ? '' : raw.slice(0, marker).trim();
       if (prefix && !/^(?:(?:JSON|Copy code)\s*)+$/i.test(prefix))
         return { kind: 'invalid', reason: 'call_with_prose' };
+      // Code viewer projections can introduce whitespace inside syntax spans.
+      // That is not permission to ignore extra text outside the code block.
+      // Execute the exact code bytes only when the whole visible projection
+      // matches those bytes apart from whitespace.
+      if (rawCodes.length === 1 && marker >= 0 &&
+          raw.slice(marker).replace(/\s/g, '') !== rawCodes[0].replace(/\s/g, ''))
+        return { kind: 'invalid', reason: 'call_with_prose' };
     }
     let payload = null;
     if (rawCodes.length > 1) {
@@ -515,6 +539,7 @@
     hasResultEcho,
     helperResponse,
     attachmentChipPresent,
+    hasUnexpectedComposerAttachment,
     composerAttachmentScope,
     uploadControl,
     uploadControlElement,

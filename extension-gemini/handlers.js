@@ -1,6 +1,27 @@
 // Gemini provider adapter. These native handlers were qualified in the integrated prototype.
 export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, isGeminiUrl, call, activeTabs, tabReply, uploadGeminiResult, EVENTS_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS}) {
   return {
+  async gemini_send_guard(message, _sender, source) {
+    if (!ownsDocument(source) || !/^[a-f0-9-]{36}$/i.test(message.inputId || '') || typeof message.owner !== 'string')
+      return { ok: false, error: 'gemini_send_owner_changed' };
+    const tab = await chrome.tabs.get(source.tab).catch(() => null);
+    if (!tab || tab.pendingUrl || !isGeminiUrl(tab.url) || !ownsDocument(source)) return { ok: false, error: 'gemini_send_owner_changed' };
+    const cid = geminiConversationFromUrl(tab.url);
+    if (cid !== (message.conversationId ?? null)) return { ok: false, error: 'gemini_send_owner_changed' };
+    const matches = url => {
+      if (!isGeminiUrl(url)) return false;
+      if (cid) return geminiConversationFromUrl(url) === cid;
+      const u = new URL(url), q = u.searchParams.get('cos-input'), h = new URLSearchParams(u.hash.slice(1)).get('cos-input');
+      return (!q || !h || q === h) && (q || h) === message.inputId;
+    };
+    if (!matches(tab.url)) return { ok: false, error: 'gemini_send_owner_changed' };
+    const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' }).catch(() => null);
+    const latest = await chrome.tabs.get(source.tab).catch(() => null);
+    if (!tabs || !latest || latest.pendingUrl || latest.url !== tab.url || !ownsDocument(source)) return { ok: false, error: 'gemini_send_owner_changed' };
+    const peers = tabs.filter(t => !t.incognito && (matches(t.url) || (t.pendingUrl && matches(t.pendingUrl))));
+    if (peers.length !== 1 || peers[0].id !== source.tab) return { ok: false, error: 'gemini_duplicate_tabs' };
+    return { ok: true };
+  },
   /** Isolated Gemini Web handlers — strict document + origin + exact chat binding. */
   async gemini_claim(message, _sender, source) {
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
@@ -160,7 +181,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     if (!tabCid || (message.conversationId && message.conversationId !== tabCid)) {
       return { ok: false, error: 'wrong_chat' };
     }
-    return call('/provider-tool/step', {
+    const result = await call('/provider-tool/step', {
       method: 'POST',
       // Dispatch executes the local tool and persists its receipt. An ordinary
       // 10s read deadline can expire before exec_command returns its process id.
@@ -178,6 +199,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
         callId: message.callId
       })
     });
+    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },
   async gemini_upload_result(message, _sender, source) {
     const tab = await chrome.tabs.get(source.tab).catch(() => null);

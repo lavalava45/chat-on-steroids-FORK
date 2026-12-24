@@ -8,7 +8,7 @@ function fixture() {
   const storage=(obj:any)=>({get:vi.fn(async (keys:any)=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,obj[k]]))),set:vi.fn(async v=>{Object.assign(obj,structuredClone(v));})});
   const listener=()=>({addListener:vi.fn()});
   const chrome:any={runtime:{id:'addon',getManifest:()=>({version:'0.1.0'}),getURL:(p:string)=>'chrome-extension://addon/'+p,onMessage:listener(),reload:vi.fn()},storage:{local:storage(local),session:storage(session)},
-    tabs:{query:vi.fn(async (q:any)=>[...tabs.values()].filter(t=>!q.url||t.url.startsWith('https://gemini.google.com/'))),get:vi.fn(async(id:number)=>tabs.get(id)),create:vi.fn(async ({url}:any)=>{const tab={id:tabs.size+10,url,status:'complete'};tabs.set(tab.id,tab);return tab;}),update:vi.fn(async(id:number,{url}:any)=>{const t={...tabs.get(id),url};tabs.set(id,t);return t;}),remove:vi.fn(async(id:number)=>{tabs.delete(id);}),reload:vi.fn(async()=>{}),sendMessage:vi.fn(async()=>null),onRemoved:listener()},
+    tabs:{query:vi.fn(async (q:any)=>[...tabs.values()].filter(t=>!q.url||t.url.startsWith('https://gemini.google.com/'))),get:vi.fn(async(id:number)=>tabs.get(id)),create:vi.fn(async ({url}:any)=>{const tab={id:tabs.size+10,url,status:'complete'};tabs.set(tab.id,tab);return tab;}),update:vi.fn(async(id:number,{url}:any)=>{const t={...tabs.get(id),url};tabs.set(id,t);return t;}),remove:vi.fn(async(id:number)=>{tabs.delete(id);}),reload:vi.fn(async()=>{}),sendMessage:vi.fn(async()=>null),onRemoved:listener(),onUpdated:listener()},
     debugger:{attach:vi.fn(async()=>{}),detach:vi.fn(async()=>{}),getTargets:vi.fn(async()=>[]),sendCommand:vi.fn(async()=>({})),onDetach:listener()},scripting:{executeScript:vi.fn(async()=>{})},alarms:{create:vi.fn(),onAlarm:listener()}};
   const payload:any={inputs:[],repairs:[],inputOpeningIds:[],conversations:[]};
   const fetcher=vi.fn(async(url:string,_init:any)=>{if(url.startsWith('chrome-extension'))return {text:async()=> '123456789abc'};const body=url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:url.includes('/repairs/claim')?{allowed:true}:url.includes('/status')?payload:{};return {ok:true,status:200,json:async()=>body};});
@@ -17,6 +17,74 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
+  it.each(['one-chat','two-chats','one-opening','duplicate-opening'])('checks send custody for %s',async scenario=>{
+    const f=fixture(), opening='https://gemini.google.com/app?cos-input='+INPUT;
+    const url=scenario.includes('opening')?opening:gem;
+    f.tabs.set(1,{id:1,url,status:'complete'});
+    if(scenario==='two-chats')f.tabs.set(2,{id:2,url:'https://gemini.google.com/app/another12345',status:'complete'});
+    if(scenario==='duplicate-opening')f.tabs.set(2,{id:2,url,status:'complete'});
+    await f.reg(1);
+    vi.stubGlobal('chrome',f.chrome);
+    try {
+      const result=await new Promise<any>(resolve=>f.addon.message({type:'gemini_send_guard',navigationEpoch:1,inputId:INPUT,conversationId:scenario.includes('opening')?null:G,owner:'owner'},{id:'addon',tab:{id:1},documentId:'doc-1',frameId:0,url},resolve));
+      expect(result.ok).toBe(scenario!=='duplicate-opening');
+    } finally {vi.unstubAllGlobals();}
+  });
+  it('refuses a send guard if a second tab shows the same Gemini chat',async()=>{
+    const f=fixture();f.tabs.set(1,{id:1,url:gem,status:'complete'});f.tabs.set(2,{id:2,url:gem,status:'complete'});
+    await f.reg(1);
+    vi.stubGlobal('chrome',f.chrome);
+    try {
+      const result=await new Promise<any>(resolve=>f.addon.message({type:'gemini_send_guard',navigationEpoch:1,inputId:INPUT,conversationId:G,owner:'owner'},{id:'addon',tab:{id:1},documentId:'doc-1',frameId:0,url:gem},resolve));
+      expect(result).toMatchObject({ok:false,error:'gemini_duplicate_tabs'});
+    } finally {vi.unstubAllGlobals();}
+  });
+  it('retires an in-flight document when a tab navigates A to B to A',async()=>{
+    const f=fixture();f.tabs.set(1,{id:1,url:gem,status:'complete'});f.addon.start();
+    await f.addon.pump();await f.reg(1,'same-doc');
+    let release!:()=>void, started!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const reached=new Promise<void>(resolve=>{started=resolve;});
+    f.fetcher.mockImplementation(async(url:string)=>{
+      if(url.startsWith('chrome-extension'))return {text:async()=> '123456789abc'} as any;
+      if(url.endsWith('/provider-tool/step')){started();await gate;return {ok:true,status:200,json:async()=>({ok:true})} as any;}
+      return {ok:true,status:200,json:async()=>url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:f.payload} as any;
+    });
+    vi.stubGlobal('chrome',f.chrome);
+    try {
+      const step=new Promise<any>(resolve=>f.addon.message({type:'gemini_tool_step',navigationEpoch:1,action:'dispatch',conversationId:G,inputId:INPUT,turnId:'turn-old',owner:'owner',callId:'call-old'},{id:'addon',tab:{id:1},documentId:'same-doc',frameId:0,url:gem},resolve));
+      await reached;
+      const onUpdated=f.chrome.tabs.onUpdated.addListener.mock.calls[0]?.[0];
+      if(onUpdated){onUpdated(1,{url:'https://gemini.google.com/app/another12345'});onUpdated(1,{url:gem});}
+      await f.reg(1,'same-doc');
+      release();
+      expect(onUpdated).toBeTypeOf('function');
+      expect(await step).toMatchObject({ok:false,error:'stale_document'});
+    } finally { release();vi.unstubAllGlobals(); }
+  });
+  it('allows a replacement document to retire an outstanding tool transport before its reply',async()=>{
+    const f=fixture(); f.tabs.set(1,{id:1,url:gem,status:'complete'});
+    await f.reg(1,'old');
+    let release!:()=>void, started!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const reached=new Promise<void>(resolve=>{started=resolve;});
+    f.fetcher.mockImplementation(async(url:string)=>{
+      if(url.startsWith('chrome-extension'))return {text:async()=> '123456789abc'} as any;
+      if(url.endsWith('/provider-tool/step')){started();await gate;return {ok:true,status:200,json:async()=>({ok:true})} as any;}
+      return {ok:true,status:200,json:async()=>url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:f.payload} as any;
+    });
+    vi.stubGlobal('chrome',f.chrome);
+    try {
+      const step=new Promise<any>(resolve=>f.addon.message({type:'gemini_tool_step',navigationEpoch:1,action:'dispatch',conversationId:G,inputId:INPUT,turnId:'turn-old',owner:'owner',callId:'call-old'},{id:'addon',tab:{id:1},documentId:'old',frameId:0,url:gem},resolve));
+      await reached;
+      const registration=f.reg(1,'new');
+      const early=await Promise.race([registration.then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),50))]);
+      release();
+      await registration;
+      expect(early).toBe(true);
+      expect(await step).toMatchObject({ok:false,error:'stale_document'});
+    } finally { release();vi.unstubAllGlobals(); }
+  });
   it('releases its debugger lease when disconnected',async()=>{
     const f=fixture();
     f.tabs.set(1,{id:1,url:gem,status:'complete'});
