@@ -566,7 +566,7 @@
     const goal = activity.goal;
     const ack = async token => unwrap(await send('gemini_goal_ack', { conversationId: cid, token }));
     if (awaiting.prefix) {
-      if (!dom.hasUserEcho(document, awaiting.prefix)) return;
+      if (!dom.hasGoalEcho(document, awaiting.turnId, awaiting.prefix)) return;
       const result = await ack(awaiting.token);
       if (!result.ok || result.data?.acknowledged !== true) return;
       const recorded = unwrap(await send('gemini_events', { conversationId: cid, events: [{
@@ -629,7 +629,7 @@
         awaiting.token = draft.token;
         awaiting.reply = draft.reply;
         if (!saveState()) { delete awaiting.prefix; delete awaiting.token; delete awaiting.reply; throw new Error('gemini_local_intent_not_saved'); }
-      });
+      }, () => dom.hasGoalEcho(document, awaiting.turnId, prefix));
     } catch (err) {
       active.lastError = String(err?.message || err);
       saveState();

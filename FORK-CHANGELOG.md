@@ -290,3 +290,11 @@
 - Upstream #2330 принят автором и уже включён в базу; не накладывать повторно. PR A #2347 OPEN/CLEAN по последней проверке; B 895c49a5 подготовлена локально, ещё не отправлена (UP-01). Исторические доказательства и точные коммиты — в FORK-PATCHES, BUILD-MAP и upstream tracker.
 
 История выше — начальное наполнение по уже проверенным результатам сессий и локальным документам; она не является утверждением о полном закрытии текущей интеграции или об успешном релизе.
+
+
+## 2026-12-24 — Main consolidation and Claude audit follow-up
+
+- Fast-forwarded main from 2320bc570 to 67a6f4232: all twelve Gemini audit and native-input attachment commits, without modifying the original ChatGPT Companion.
+- Claude packet 1 (4724a96a): R1 receipt-only polling, R2 Stop priority and exact-turn settlement, R3 pre-click retry, R4 exact opening echo, R5 attachment set, R6 decision freshness, R7 authored file/image transport, R8 navigation/document fencing, R9 exact envelope and stable settled fallback are addressed by the integrated changes. These source/test checks are not real Gemini DOM acceptance.
+- Additional fail-first regression: an old matching Goal query could acknowledge a continuation after reload. Require the matching echo after the exact source model turn (including during send confirmation); retain uncertain intent if no such echo exists. Driver and DOM: 65/65.
+- Open: real Chrome/Gemini tests for file/image upload, localized DOM, navigation and service-worker suspension; tool-only image delivery; account-specific URL identity, explicit provider error handling, terminal/manual recovery of unprovable receipt or interrupted batch, and abandoned native drafts. Do not erase user drafts or replay uncertain mutations. No claim of complete live acceptance.

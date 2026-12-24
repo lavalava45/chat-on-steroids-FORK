@@ -184,6 +184,18 @@
     );
   }
 
+  // A continuation can only be acknowledged by its own query after the
+  // exact source model turn, never by a matching query in older history.
+  function hasGoalEcho(doc, turnId, prefix) {
+    if (!turnId || !prefix) return false;
+    const list = sections(doc);
+    const index = list.findIndex(el => el.getAttribute('data-test-id') === 'model-response' &&
+      ((el.querySelector('[data-model-response-turn-id]') ?? el).getAttribute('data-model-response-turn-id') ??
+        el.getAttribute('data-turn-id')) === turnId);
+    return index >= 0 && list.slice(index + 1).some(el =>
+      el.getAttribute('data-test-id') === 'user-query' && sectionBodyText(el).startsWith(norm(prefix)));
+  }
+
   function hasNewExactUserEcho(doc, text, previousCount) {
     if (typeof text !== 'string' || !Number.isInteger(previousCount) || previousCount < 0) return false;
     const needle = norm(text);
@@ -564,6 +576,7 @@
     turnState,
     hasUserEcho,
     hasNewExactUserEcho,
+    hasGoalEcho,
     hasResultEcho,
     helperResponse,
     attachmentChipPresent,

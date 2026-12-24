@@ -450,6 +450,23 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.readState()?.active?.uncertain).toBe(false);
   });
 
+  it('does not acknowledge a Goal send from an older matching user-query', async () => {
+    const turn = 'r_goal_stale_echo', token = 'goal-token';
+    const prefix = `COS-GOAL ${TAG} ${token}`;
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="user-query"><div data-testid="user-prompt-content">${prefix} old</div></section><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="${turn}">done</div></section></body>`,
+      initialState: {owner:'gem-owner-1', handledTurns:[], active:{inputId:INPUT_ID,conversationId:CID_A,purpose:'user',tag:TAG,ackDone:true,sentEcho:true,goalAwaiting:{turnId:turn,prefix,token,reply:'continue',echoBaseline:1},uncertain:false,stopped:false}},
+      onMessage: type => type === 'gemini_goal_ack' ? {ok:true,status:200,data:{acknowledged:true}} : {ok:true,status:200,data:{}}
+    });
+    await drv.flush(20);
+    expect(drv.calls.filter(c=>c.type==='gemini_goal_ack')).toHaveLength(0);
+    expect(drv.clickedSends).toHaveLength(0);
+    appendUser(drv.doc, prefix+' fresh');
+    await drv.runNextTick(20);
+    expect(drv.calls.filter(c=>c.type==='gemini_goal_ack')).toHaveLength(1);
+  });
+
   it('does not mark a Goal continuation as clicked when preparation failed', async () => {
     const turn = 'r_goal_prepare';
     const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222', nativeEditRefused: true,
