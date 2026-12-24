@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Gemini attachment retention
+
+- Expire individual native-upload cache files 24 hours after their last successful staging. Reuse the existing startup/resume and periodic maintenance cadence, checking at most every 15 minutes; no dependency on producing another long prompt or receipt. Serialize staging with cleanup, skip links and unrecognized files, and remove only empty managed buckets. Errors are reported without paths or contents. The durable input, tool receipts and history are not affected; an expired transport copy can be regenerated from authorized source bytes with the same digest without re-running a tool.
+- Fail-first: the previous code did not renew an individual file's timestamp when staging it again. Five cache tests and the related Gemini suites (104 tests) passed; the bridge suite was then extended to expire and recreate both claimed input and completed-receipt files with exact bytes and one recorded tool invocation (16 target tests including cache tests passed). Typecheck passed. No active profile or installed build changed; full verify and live browser acceptance remain separate.
+
 ## 2026-12-23 — Gemini long startup prompts
 
 - Live input failed safely before Send: COS prepared 65,893 characters (including an auto-selected 63 KB Skill); Gemini's composer held only roughly 32,000. Do not shorten the user's Skill or loosen exact-draft comparison. For non-helper Gemini inputs whose executor envelope reaches 30,000 characters, keep the complete frozen input as a SHA-256-verified local text artifact and use the existing native file chooser transport. The short inline message identifies the exact attachment as the original task and retains the COS tool-call/finish contract. The threshold selects the transport, not a new input permission or size limit.

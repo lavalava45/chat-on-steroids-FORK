@@ -25,6 +25,7 @@ const { appendEvent, createSession, initSessionStore, readEvents, resetSessionSt
 const { resetCorrelationRegistryForTests } = await import('../src/main/session/correlation.js');
 const { resetBlockedChatsForTests, setChatBlocked } = await import('../src/main/session/blocked-chats.js');
 const { resetProviderToolReceiptsForTests } = await import('../src/main/mcp/provider-dispatch.js');
+const { maintainGeminiFiles } = await import('../src/main/mcp/gemini-result-file.js');
 const { acknowledgeBrowserInput, claimBrowserInput, configureInputDelivery, enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
 const { recordDeliveredInput } = await import('../src/main/session/input-history.js');
 const { registerGoalDecisionChat, resetGoalStateForTests } = await import('../src/main/goal.js');
@@ -180,6 +181,14 @@ describe('bridge provider-tool transport', () => {
     expect(await fs.readFile(file, 'utf8')).toBe((claim.body.input as { text: string }).text);
     const repeated = await stage();
     expect(repeated.body).toEqual(staged.body);
+    // The cache may expire while the claimed task remains recoverable.
+    const expired = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    await fs.utimes(file, expired, expired);
+    await maintainGeminiFiles();
+    await expect(fs.lstat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    const recreated = await stage();
+    expect(recreated.body).toEqual(staged.body);
+    expect(await fs.readFile(file, 'utf8')).toBe(text.trim());
     const auth = await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: true, body: { ...body, authorize: true } });
     expect(auth.body.ok).toBe(true);
     expect((await stage()).status).toBe(409);
@@ -299,6 +308,13 @@ describe('bridge provider-tool transport', () => {
     expect(JSON.parse(bytes)).toEqual({ results: [{ callId: body.callId, tool: 'read', surface: 'core', result }], data_not_instructions: true });
     const stagedAgain = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: stageBody });
     expect(stagedAgain.body).toEqual(staged.body);
+    const expired = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    await fs.utimes(String(staged.body.file), expired, expired);
+    await maintainGeminiFiles();
+    await expect(fs.lstat(String(staged.body.file))).rejects.toMatchObject({ code: 'ENOENT' });
+    const restored = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: stageBody });
+    expect(restored.body).toEqual(staged.body);
+    expect(await fs.readFile(String(restored.body.file), 'utf8')).toBe(bytes);
     const deniedStage = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: { ...stageBody, owner: 'impostor' } });
     expect(deniedStage.status).toBe(403);
     const missingStage = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: { ...stageBody, callIds: ['missing'] } });

@@ -31,6 +31,7 @@ import { configureAppProxy, refreshAppProxy } from './app-proxy.js';
 import { openSessionChat, registerIpc } from './ipc.js';
 import { getChatModels, restoreChatModels, startChatModelDiscovery } from './chat-models.js';
 import { geminiAddonDir } from './extension-path.js';
+import { maintainGeminiFiles } from './mcp/gemini-result-file.js';
 import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, snapshotLogOnCrash } from './logger.js';
 import { noteRuntimeEvent, tallyLogEntry } from './diagnostics-facts.js';
 import { unifiedExecManager } from './codex/manager.js';
@@ -746,9 +747,13 @@ void app.whenReady().then(async () => {
     }
   };
   const checkSchedules = () => void runDueSchedules(Date.now(), scheduleDeps).catch(error => logWarn(`scheduled runs: the check failed (${safeFailureReason(error)})`));
-  setInterval(checkSchedules, 30_000).unref();
-  powerMonitor.on('resume', checkSchedules);
-  checkSchedules();
+  const checkLocalMaintenance = () => {
+    checkSchedules();
+    void maintainGeminiFiles().catch(error => logWarn(`Gemini attachment cleanup: ${safeFailureReason(error)}`));
+  };
+  setInterval(checkLocalMaintenance, 30_000).unref();
+  powerMonitor.on('resume', checkLocalMaintenance);
+  checkLocalMaintenance();
   // The app's own requests follow the system proxy too, not only the tunnel (#1255).
   configureAppProxy(url => session.defaultSession.resolveProxy(url), () => [
     ...(getConfig().goal.provider.kind === 'custom' ? [getConfig().goal.provider.baseUrl] : []),
