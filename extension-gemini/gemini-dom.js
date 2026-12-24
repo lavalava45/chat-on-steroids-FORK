@@ -231,7 +231,25 @@
     const needle = norm(text);
     if (!needle) return false;
     const queries = sections(doc).filter(el => el.getAttribute('data-test-id') === 'user-query');
-    return queries.slice(previousCount).some(el => sectionBodyText(el) === needle);
+    return queries.slice(previousCount).some(el => {
+      if (sectionBodyText(el) === needle) return true;
+      // Gemini's native multiline user prompt renders one plain <p> per
+      // authored line, including a single space/NBSP in empty paragraphs.
+      // innerText inserts layout line breaks; textContent drops them. Decode
+      // only this observed shape, preserving every non-empty line verbatim.
+      // No prefix, broad whitespace collapse, or older query can prove Send.
+      const contents = el.querySelectorAll('[data-testid="user-prompt-content"]');
+      if (contents.length !== 1) return false;
+      const content = contents[0];
+      const paragraphs = [...content.children];
+      if (!paragraphs.length || paragraphs.some(p => p.tagName !== 'P' || p.children.length || !isVisible(p)) ||
+          [...content.childNodes].some(node => node.nodeType !== 1 && (node.nodeType !== 3 || node.textContent.trim()))) return false;
+      const rendered = paragraphs.map(p => {
+        const line = p.textContent ?? '';
+        return line === ' ' || line === '\u00a0' ? '' : line;
+      }).join('\n');
+      return norm(rendered) === needle;
+    });
   }
 
   function hasResultEcho(doc, prefix, filename, previousCount = 0) {

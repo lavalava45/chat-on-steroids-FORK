@@ -410,6 +410,25 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(0);
     expect(drv.readState()?.active?.uncertain).toBe(true);
   });
+  it('recovers a sent decision from native paragraph echo and returns its fresh answer without another Send', async () => {
+    const prompt = 'Write an instruction to the executor.\n\n- Keep  exact spacing.\nContinue only unfinished work.';
+    const answer = '{"action":"continue","reply":"Continue the audit."}';
+    const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body>${BASE_COMPOSER}<section data-test-id="user-query"><div data-testid="user-prompt-content"><p>Write an instruction to the executor.</p><p>&nbsp;</p><p>- Keep  exact spacing.</p><p>Continue only unfinished work.</p></div></section><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_fresh_helper">${answer}</div></section></body>`,
+      initialState: { owner:'gem-owner-1', handledTurns:[], active:{
+        inputId:INPUT_ID, conversationId:null, purpose:'decision', decisionText:prompt, tag:TAG,
+        baselineUserQueryCount:0, baselineSectionCount:0, baselineTurnId:null, sentEcho:false,
+        deliveryPending:true, ackDone:false, uncertain:true, stopped:false, lastError:'initial_delivery_unconfirmed'
+      } },
+      onMessage: () => ({ ok:true, status:200, data:{ok:true} })
+    });
+    await drv.flush(25);
+    await drv.runNextTick(25);
+    expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(1);
+    expect(drv.calls.filter(c => c.type === 'gemini_answer').map(c => c.payload.response)).toEqual([answer]);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.filter(c => c.type === 'gemini_tool_step')).toHaveLength(0);
+  });
   it('honors Stop even when a tool receipt is uncertain', async () => {
     const turn = 'r_uncertain_stop';
     const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',

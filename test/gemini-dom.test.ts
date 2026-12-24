@@ -11,6 +11,7 @@ interface GeminiDomApi {
   inputMarkerFromUrl(value: string): string | null;
   turnState(doc: Document): { settled: boolean; generating: boolean; modelLabel: string | null; lastTurnId: string | null };
   hasUserEcho(doc: Document, prefix: string): boolean;
+  hasNewExactUserEcho(doc: Document, text: string, previousCount: number): boolean;
   hasResultEcho(doc: Document, prefix: string, filename: string): boolean;
   errorBanner(doc: Document): string | null;
   parseToolEnvelope(rawText: string, expectedTag: string, turnId?: string): unknown;
@@ -43,6 +44,19 @@ function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
 }
 
 describe('extension-gemini/gemini-dom.js', () => {
+  it('recognizes Gemini native paragraph echo without conflating changed or stale prompts', () => {
+    const dom = new JSDOM('<section data-test-id="user-query"><div data-testid="user-prompt-content"><p>Decide next step.</p><p>&nbsp;</p><p>- Keep  exact spacing.</p><p>Continue only unfinished work.</p></div></section>');
+    const doc = dom.window.document;
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+    const prompt = 'Decide next step.\n\n- Keep  exact spacing.\nContinue only unfinished work.';
+    expect(api.hasNewExactUserEcho(doc, prompt, 0)).toBe(true);
+    expect(api.hasNewExactUserEcho(doc, prompt, 1)).toBe(false);
+    expect(api.hasNewExactUserEcho(doc, prompt.replace('Keep  exact', 'Keep exact'), 0)).toBe(false);
+    expect(api.hasNewExactUserEcho(doc, prompt.replace('\n\n', '\n'), 0)).toBe(false);
+    expect(api.hasNewExactUserEcho(doc, prompt.replace('unfinished', 'all'), 0)).toBe(false);
+    doc.querySelector('p')!.insertAdjacentHTML('afterend', '<p hidden>different prompt</p>');
+    expect(api.hasNewExactUserEcho(doc, prompt, 0)).toBe(false);
+  });
   it('does not settle a partial reply just because the Stop button disappeared', () => {
     const dom = new JSDOM('<section data-test-id="model-response"><div data-model-response-turn-id="turn">Partial</div></section>');
     const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
