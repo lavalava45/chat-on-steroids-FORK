@@ -220,7 +220,9 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     if (source && !tab.pendingUrl) await tabReply(tab.id,{type:'clf-desktop-input',id:row.id,conversationId:row.conversationId??null},{documentId:source.documentId});
   }
   async function repair(row, list) {
-    if (!geminiId(row.conversationId)||row.reason!=='silence'||!row.requiresClaim) return;
+    // A queued Continue/Goal follow-up uses the same claimed reload protocol.
+    // The exact idle document and server-side repair custody still gate it.
+    if (!geminiId(row.conversationId)||!['silence','goal'].includes(row.reason)||!row.requiresClaim) return;
     const candidates=list.filter(t=>geminiConversationFromUrl(t.url)===row.conversationId);
     if(candidates.length!==1)return;const tab=candidates[0],source=await ownedSource(tab);
     if(!source||tab.pendingUrl||tab.incognito||tab.discarded||tab.frozen)return;

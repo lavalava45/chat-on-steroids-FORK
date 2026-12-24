@@ -17,6 +17,23 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
+  it.each(['safe','draft','changed','duplicate'] as const)('claims an exact queued follow-up recovery only with unchanged safe document (%s)',async scenario=>{
+    const f=fixture(), tab={id:90,url:gem,status:'complete'};
+    f.tabs.set(90,tab); if(scenario==='duplicate')f.tabs.set(91,{...tab,id:91});
+    expect(await f.reg(90)).toMatchObject({ok:true});
+    // Registration schedules a pump; finish its empty status pass first.
+    await f.addon.pump();
+    f.payload.repairs=[{conversationId:G,token:'followup-token',reason:'goal',requiresClaim:true}];
+    f.chrome.tabs.sendMessage.mockImplementation(async(_id:number,msg:any)=>{
+      if(msg.type==='clf-gemini-driver-ping')return {ok:true};
+      if(msg.type==='clf-repair-check')return {safe:scenario!=='draft',why:'draft',conversationId:G,revision:msg.expected&&scenario==='changed'?'changed':'stable'};
+      return null;
+    });
+    await f.addon.pump();
+    expect(f.chrome.tabs.reload).toHaveBeenCalledTimes(scenario==='safe'?1:0);
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+    expect(f.fetcher.mock.calls.filter(([url])=>url.endsWith('/repairs/claim'))).toHaveLength(['safe','changed'].includes(scenario)?1:0);
+  });
   it.each(['unique-discarded','duplicate','sending','navigated','frozen','healthy'])('wakes only a unique discarded queued Gemini tab (%s)',async scenario=>{
     const f=fixture();
     f.tabs.set(1,{id:1,url:gem,status:scenario==='healthy'?'complete':'unloaded',discarded:scenario!=='healthy',frozen:scenario==='frozen'});

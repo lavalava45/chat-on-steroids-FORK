@@ -178,7 +178,7 @@ import {
   turnEndedDurably,
   requestTurnOwnershipCutoff
 } from './session/store.js';
-import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
+import { exactInFlightToolCalls, inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
 import { idlePageCloseAfterMs, selectIdlePages, type IdlePageFacts } from './idle-page-close.js';
 import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
@@ -9564,6 +9564,11 @@ function silenceHeldByCalls(conversationId: string, grant: ActivityGrant | undef
 /** The input outbox's check for an automatic Continue: the same bounded hold, over settling calls too. */
 export function recoveryHeldByCalls(conversationId: string): boolean {
   if (approvalCardWaiting(conversationId)) return true;
+  // Gemini's authenticated relay establishes custody before dispatch. Unlike
+  // ChatGPT's connector request-id join, an anonymous external call cannot be
+  // a Gemini tool call waiting for attribution. Retain the hold for exact
+  // running and settling work, as well as the outbox's other identity fences.
+  if (isGeminiConversationId(conversationId)) return exactInFlightToolCalls(conversationId) > 0;
   if (inFlightToolCalls(conversationId) === 0) return false;
   if (runningToolProgress(conversationId)) return true;
   const grant = activeUntil.get(conversationId);
@@ -12678,6 +12683,10 @@ function repairCandidates(): UnattributedCandidate[] {
   // be one of the exact chats whose request-id join may have failed.
   for (const entry of live.values()) if (entry.activeTurnId) candidates.add(entry.conversationId);
   return [...candidates].flatMap((conversationId) => {
+    // Gemini calls enter through the authenticated provider-tool relay with
+    // exact durable input/owner/turn identity, not the ChatGPT MCP request-id
+    // join. An unknown external connector request cannot be its missing call.
+    if (isGeminiConversationId(conversationId)) return [];
     const sessionId =
       live.get(conversationId)?.sessionId ?? activeUntil.get(conversationId)?.sessionId ?? null;
     return sessionId

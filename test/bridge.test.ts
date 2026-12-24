@@ -12939,6 +12939,25 @@ describe('unattributed activity recovery', () => {
     expect(unattributedRepairEta()).toBeNull();
   });
 
+  it('does not assign an external MCP attribution repair to a Gemini relay turn', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const gemini = 'gemini-aaaa1111bbbb2222';
+      const addon = { addon: true, host: 'gemini', browser: 'f7'.repeat(16), extensionVersion: APP_VERSION };
+      await createSession({ conversationId: gemini, provider: 'gemini' });
+      expect((await request('POST', '/events', { ...addon, body: { conversationId: gemini, events: [openTurn('r_gemini_relay')] } })).status).toBe(200);
+      expect(unattributedRepairEta()).toBeNull();
+      await events(PRIME, [openTurn('chatgpt-attribution')]);
+      expect(unattributedRepairEta()).toBe(15);
+      await unattributed();
+      await vi.advanceTimersByTimeAsync(15_000);
+      const status = await request('POST', '/status', { ...addon, body: { openConversations: [], geminiOpenConversations: [gemini] } });
+      expect(status.status).toBe(200);
+      expect(status.body.repairs).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('keeps both tool counts available when /activity has no live recorder attachment', async () => {
     await pair();
     let release!: () => void;
@@ -14907,6 +14926,19 @@ describe('unattributed activity recovery', () => {
       input.configureInputDelivery(null as never);
       await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers(); await saveConfig(previous);
     }
+  });
+
+  it('holds Gemini recovery for its own calls, not anonymous external connector calls', async () => {
+    const { recoveryHeldByCalls } = await import('../src/main/bridge.js');
+    const gemini = 'gemini-aaaa1111bbbb2222';
+    const context = { startedAt: Date.now(), transportKey: null, agent: null, outcome: null, evidence: emptyEvidence() };
+    await trackInFlight({ ...context, caller: { conversationId: null, requestId: 'external-unattributed', transportKey: null } }, async () => {
+      expect(recoveryHeldByCalls(gemini)).toBe(false);
+      expect(recoveryHeldByCalls(PRIME)).toBe(true);
+      await trackInFlight({ ...context, caller: { conversationId: gemini, requestId: 'gemini-relay', transportKey: null } }, async () => {
+        expect(recoveryHeldByCalls(gemini)).toBe(true);
+      });
+    });
   });
 
   it('lets calls of no known chat hold a silent chat only for a while, then recovers it anyway (#1086)', async () => {

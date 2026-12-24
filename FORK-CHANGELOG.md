@@ -1,5 +1,11 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Gemini automatic Continue recovery
+
+- Allow the separate Gemini Addon to claim a queued follow-up recovery using the existing unique-document, idle, revision and server-claim checks. Do not reload drafts or ambiguous deliveries.
+- Exclude Gemini relay turns from ChatGPT's anonymous connector attribution repair cohort, and hold Gemini recovery only for its exact running or settling calls. Preserve ChatGPT's existing bounded unknown-call hold and all other outbox identity checks.
+- Fail-first tests reproduced both attribution defects and the ignored follow-up repair. Eight focused regressions and TypeScript passed; live recovery and complete audit still pending. Stock Companion unchanged.
+
 ## 2026-12-24 — Gemini background upload and discarded-tab recovery
 
 - Live package-2 audit executed the first read successfully, but the browser retained the 367,798-character receipt before Send: the unique native upload menu was outside a zero-sized background viewport. Add a guarded keyboard activation of the exact focused native file menu item if no hit-tested point exists; retain fresh chooser, receipt and Send custody. Never guess a file input or re-execute a completed tool.

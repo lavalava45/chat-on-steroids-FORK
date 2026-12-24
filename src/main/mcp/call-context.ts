@@ -271,6 +271,11 @@ export function inFlightToolCalls(conversationId: string | null = null): number 
   return countFor(seen, conversationId);
 }
 
+/** Running or settling work with a proven owner, excluding anonymous connector calls. */
+export function exactInFlightToolCalls(conversationId: string): number {
+  return [...new Set([...running, ...settling])].filter(call => exactOwner(call) === conversationId).length;
+}
+
 /**
  * Keeps a finished call observable while its record is still being written.
  *
