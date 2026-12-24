@@ -23,7 +23,7 @@ function fixture() {
   const span = doc.createElement('span');
   span.textContent = JSON.stringify({ calls }, null, 2);
   code.append(span);
-  Object.defineProperty(body, 'innerText', { value: visual });
+  Object.defineProperty(body, 'innerText', { value: visual, configurable: true });
   vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../extension-gemini/gemini-dom.js'), 'utf8'),
     vm.createContext({ globalThis: dom.window, window: dom.window, document: doc, URL, URLSearchParams, setTimeout }));
   const api = (dom.window as unknown as { COSGeminiDom: {
@@ -34,6 +34,26 @@ function fixture() {
 }
 
 describe('Gemini exact native code envelope', () => {
+  it('accepts a sole native envelope with real Gemini code-viewer header icons', () => {
+    const { api, doc } = fixture();
+    const body = doc.querySelector('[data-model-response-turn-id]')!;
+    const code = doc.querySelector('code')!;
+    body.innerHTML = '<div data-stream-block="assistant_boq_bard_application_ast_Code"><div data-testid="json-yaml-tree-view"><div data-testid="code-block-header-shell" data-mode="code"><div><span data-testid="code-block-header-label">JSON</span><button data-testid="code-block-header-download-button"><span aria-hidden="true">arrow_circle_down</span></button><button data-testid="code-block-header-copy-button"><span aria-hidden="true">content_copy</span></button></div><div data-testid="code-block-header-code-pane"><pre></pre></div></div></div></div>';
+    body.querySelector('pre')!.append(code);
+    const rendered = 'JSON\narrow_circle_down\ncontent_copy\n' + corrupt;
+    Object.defineProperty(body, 'innerText', { value: rendered, configurable: true });
+    const state = api.turnState(doc);
+    expect(api.parseToolEnvelope(state.lastText, tag, state.lastTurnId, state.codeTexts)).toEqual({ kind: 'tool', calls });
+    for (const before of [true, false]) {
+      const prose = doc.createElement('p');
+      prose.textContent = 'This is an example, do not execute.';
+      if (before) body.prepend(prose); else body.append(prose);
+      Object.defineProperty(body, 'innerText', { value: before ? prose.textContent + '\n' + rendered : rendered + '\n' + prose.textContent, configurable: true });
+      const quoted = api.turnState(doc);
+      expect(api.parseToolEnvelope(quoted.lastText, tag, quoted.lastTurnId, quoted.codeTexts)).not.toMatchObject({ kind: 'tool' });
+      prose.remove();
+    }
+  });
   it('does not execute a quoted tool envelope accompanied by ordinary prose', () => {
     const quoted = 'Do not execute this example:\n```json\n' + packet + '\n```';
     expect(fixture().api.parseToolEnvelope(quoted, tag, 'r_exact', [packet])).not.toMatchObject({ kind: 'tool' });

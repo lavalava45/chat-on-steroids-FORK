@@ -1,5 +1,9 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Live Gemini native code viewer regression
+
+- The live audit reached Gemini, but three correctly formatted exclusive tool calls were rejected as call_with_prose because the native download and copy button icon text appeared in innerText. Only a structurally proven sole code block with precisely recognized viewer chrome now projects its exact code bytes; surrounding prose still fails closed. Reproduced before the fix; 115 focused Gemini tests pass. Live retest pending; stock ChatGPT Companion unchanged.
+
 ## 2026-12-24 — Native Gemini user files and final Send custody (isolated audit continuation)
 
 - Implemented native upload of the frozen user-selected attachment set and normalized images, together with the existing long-task artifact when needed. Staging copies the exact outbox-owned bytes under the existing attachment and artifact locks; per-input names distinguish identical original names, immutable cache reuse verifies SHA-256, and the native chooser must accept the whole batch. No arbitrary source path or attachment bytes from a model call. The shared stock ChatGPT Companion is unchanged.

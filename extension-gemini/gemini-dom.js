@@ -82,6 +82,36 @@
     return norm(inner?.innerText ?? inner?.textContent ?? '');
   }
 
+  // The live Gemini native code viewer includes its Download/Copy icon text
+  // in innerText. Only DOM-proven chrome may be excluded, never model prose.
+  function soleNativeToolText(section) {
+    const body = section?.querySelector('[data-model-response-turn-id]');
+    if (!body) return null;
+    const blocks = [...body.querySelectorAll('[data-stream-block]')];
+    if (blocks.length !== 1 ||
+        blocks[0].getAttribute('data-stream-block') !== 'assistant_boq_bard_application_ast_Code') return null;
+    const shells = blocks[0].querySelectorAll('[data-testid="code-block-header-shell"][data-mode="code"]');
+    if (shells.length !== 1) return null;
+    const shell = shells[0];
+    const codes = [...body.querySelectorAll('pre code,code[data-testid="code-content"]')];
+    if (codes.length !== 1 || !isVisible(codes[0])) return null;
+    const code = codes[0];
+    const pane = code.closest('[data-testid="code-block-header-code-pane"]');
+    if (!pane || !shell.contains(pane)) return null;
+    const exact = code.textContent ?? '';
+    if (!/^COS-TOOL-CALL\s/.test(exact.trim())) return null;
+    const chrome = '[data-testid="code-block-header-label"],button[data-testid="code-block-header-download-button"],button[data-testid="code-block-header-copy-button"]';
+    const walker = body.ownerDocument.createTreeWalker(body, 4); // SHOW_TEXT
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent?.trim() || code.contains(node)) continue;
+      const control = node.parentElement?.closest(chrome);
+      if (!control || !shell.contains(control) || pane.contains(control)) return null;
+    }
+    // Other rich model content is not authority for an exclusive tool call.
+    if ([...body.querySelectorAll('img,video,audio,iframe,canvas')].some(node => !code.contains(node))) return null;
+    return exact.trim();
+  }
+
   function editor(doc) {
     const candidates = [
       ...doc.querySelectorAll(
@@ -159,7 +189,7 @@
       userQueryCount: userQueries.length,
       lastRole,
       lastTurnId: turnId,
-      lastText: last ? sectionBodyText(last) : '',
+      lastText: last ? (lastRole === 'model-response' ? soleNativeToolText(last) ?? sectionBodyText(last) : sectionBodyText(last)) : '',
       // Native syntax spans can add whitespace to innerText. Preserve the
       // actual code text from this exact model response instead of repairing it.
       codeTexts: lastRole === 'model-response'
