@@ -1,5 +1,9 @@
 # COS FORK — Changelog
 
+## 2026-12-25 — Isolate external MCP call attribution
+
+- A sole running browser chat no longer implies that another provider HTTP request belongs to it. Permit recording-only fallback only when the host-provided conversation principal has an independent native binding to the very same local session; revalidate before recording. Unbound or missing principals retain Unattributed history and may be relocated by their own late exact proof. Preserve request-owned execution, permissions, valid provider correlation and existing historical repair. Both external-call regressions reproduced the false placement; 109 targeted tests and typecheck passed after the fix. No live installation.
+
 ## 2026-12-25 — Gemini composer quota recognition
 
 - Recognize the observed native inline quota banner by its exact title and reset subtitle, rather than generic response prose or upgrade advertising. Fail an unanswered owned query; preserve completed answers. Hold pending receipts and fresh tool dispatch while quota is exhausted, report the reset text once per exact turn, and recheck before Send without replaying uncertain commands. Three fail-first regressions and one completed-answer guard; 83 targeted Gemini tests passed. The separate duplicate-tab incident still requires diagnosis.

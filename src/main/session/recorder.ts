@@ -81,6 +81,7 @@ import {
   commitRequestCorrelations,
   observeRequestCorrelations,
   onRequestCorrelation,
+  providerSessionOwner,
   requestCorrelation,
   recordRequestPageTurn,
   requestPageTurn,
@@ -1476,6 +1477,8 @@ export interface RecordingContext {
   turnId: string;
   lineage: RecordingLineage;
   cohort: Array<{ live: LiveConversation; lineage?: RecordingLineage }>;
+  /** Present on an inbound call witness, never on the page-only lineage anchor. */
+  providerSessionKey?: string;
 }
 
 interface RecordingLineage {
@@ -1516,10 +1519,26 @@ export function captureRecordingContext(startedAt: number): RecordingContext | n
 export function recordingContextCurrent(context: RecordingContext | null | undefined): boolean {
   if (!context || !getConfig().multiAgent.allowUnattributedCalls || getConfig().multiAgent.strictChatAllowlist ||
       isChatBlocked(context.conversationId) || context.cohort.length !== conversations.size) return false;
+  if (context.providerSessionKey) {
+    const proven = providerSessionOwner(context.providerSessionKey);
+    if (proven?.conversationId !== context.conversationId || proven.sessionId !== context.sessionId) return false;
+  }
   const owner = conversations.get(context.conversationId);
   return context.cohort.every(({ live, lineage }) => conversations.get(live.conversationId) === live && live.recordingLineage === lineage) &&
     owner?.recordingLineage === context.lineage && (owner.turnId === context.lineage.turnId ||
       (owner.turnId === null && owner.lastTurnOutcome === 'completed' && owner.endedTurn?.turnId === context.lineage.turnId));
+}
+
+/** A page-proven active turn alone says nothing about an unrelated inbound MCP caller
+ * (e.g. Dot or another client). Require the host principal to be independently bound
+ * to the same native conversation/session before using the recording-only witness. */
+export function captureProviderRecordingContext(startedAt: number, providerKey: string | null): RecordingContext | null {
+  if (!providerKey) return null;
+  const proven = providerSessionOwner(providerKey);
+  if (!proven) return null;
+  const context = captureRecordingContext(startedAt);
+  if (!context || proven.conversationId !== context.conversationId || proven.sessionId !== context.sessionId) return null;
+  return { ...context, providerSessionKey: providerKey };
 }
 
 function serializeRecording<T>(queues: Map<string, Promise<void>>, key: string, run: () => Promise<T>): Promise<T> {

@@ -984,7 +984,11 @@ session serializes its writes. Different chats must not wait behind one global g
 Already-proven calls await their own recording; unresolved recordings may settle after response.
 
 For a provider call whose request id never appears on the page (#1752), the recorder may
-provisionally place history in the only observed running turn. `kernel.ts` captures this
+provisionally place history in the only observed running turn **only if the validated host
+provider-session principal is already bound by native proof to that same conversation and
+local session**. An unrelated Dot, external client, or call lacking that binding remains
+Unattributed until its own evidence arrives; it must not inherit the sole active browser chat.
+This does not disable its otherwise permitted tools. `kernel.ts` captures this
 recording context before the handler; `recorder.ts` requires fresh exact page-request proof
 within the response's original turn and rechecks the conversation/session and every observed turn incarnation at
 the session writer. A normal completion of the captured turn is allowed during the grace.
@@ -995,7 +999,8 @@ single-chat cohort and explicit response lineage, not an earlier tool invocation
 provisional placement. In-flight results retain their admission turn, while later calls use the
 continued turn. Each process-local lineage retains one anchor and never restores ownership
 from history; there is no per-request cache, eviction threshold or history scan on admission.
-Stop, an ordinary later question, an overlapping turn, rebind or changed cohort invalidates it. Local or
+Stop, an ordinary later question, an overlapping turn, rebind, revoked/conflicting provider binding
+or changed cohort invalidates it. Local or
 headerless callers, strict chat allowlisting and blocked chats do not qualify. The existing
 Allow unattributed calls preference must remain enabled.
 

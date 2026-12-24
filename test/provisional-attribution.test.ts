@@ -662,10 +662,12 @@ it('does not place a headerless call even if it carries a recording witness', as
 
 it('keeps a provider workflow in its chat after an explicit mid-answer continuation', async () => {
   const id = await begin();
+  const providerKey = 'a'.repeat(64);
+  await observeProviderSessionRequest('page-chat-a-turn-a', providerKey);
   const invoke = () => withInboundRequestId('cli-workflow', () => dispatch('exec_command', {}, null, 'cli-workflow', 'core', async () => {
     expect(currentCaller()?.conversationId).toBeNull();
     return ok('Godot CLI completed (exit 0)');
-  }), undefined, undefined, true);
+  }), undefined, undefined, true, providerKey);
   await invoke(); await flushRecorder();
   expect((await calls(id))[0]?.call.attributionMethod).toBe('generation');
   // The continued turn starts strictly before the next call. At `Date.now() + 1` a call made within
@@ -693,13 +695,15 @@ const continueTurn = async (from = 'turn-a', to = 'continued-turn') => {
 
 it('anchors a continued response before its first tool arrives under an unseen request id', async () => {
   const id = await begin();
+  const providerKey = 'a'.repeat(64);
+  await observeProviderSessionRequest('page-chat-a-turn-a', providerKey);
   // The page proved the original request, but no tool ran before the steering message.
   await continueTurn();
   await withInboundRequestId('first-cli-after-steering', () => dispatch('exec_command', {}, null,
     'first-cli-after-steering', 'core', async () => {
       expect(currentCaller()?.conversationId).toBeNull();
       return ok('CLI completed (exit 0)');
-    }), undefined, undefined, true);
+    }), undefined, undefined, true, providerKey);
   await flushRecorder();
   expect(await calls(id)).toHaveLength(1);
   expect((await calls(id))[0]).toMatchObject({ turnId: 'continued-turn', call: {
@@ -771,19 +775,43 @@ it('cannot seed a continued response from page evidence belonging to an older co
   expect(captureRecordingContext(Date.now())).toBeNull();
 });
 
-it('only provider ingress can capture presentation context; handlers retain unknown identity', async () => {
+it('does not offer a recording context to provider ingress without a proven principal', async () => {
   const id = await begin();
   const result = await withInboundRequestId('provider-hidden', () => dispatch('read', {}, null, 'provider-hidden', 'core', async () => {
     expect(currentCaller()?.conversationId).toBeNull();
     return ok('completed');
   }), undefined, undefined, true);
   const text = result.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
-  expect(text).toContain('--- Recording context ---');
-  expect(text).toContain('Use the process and run ids returned to this request; later exact proof attaches that state to its chat.');
-  expect(text).not.toContain('next attribution recovery check');
+  expect(text).not.toContain('--- Recording context ---');
   await flushRecorder();
-  expect((await calls(id))[0]?.call.attributionMethod).toBe('generation');
+  expect(await calls(id)).toHaveLength(0);
   await withInboundRequestId('local-hidden', () => dispatch('read', {}, null, 'local-hidden', 'core', async () => ok('local')));
   await flushRecorder();
-  expect(await calls(id)).toHaveLength(1);
+  expect(await calls(id)).toHaveLength(0);
+});
+
+it.each([null, 'd'.repeat(64)])('never attributes an unrelated inbound provider request to the sole active browser chat (principal %s)', async providerKey => {
+  const browser = await begin();
+  await observeProviderSessionRequest('page-chat-a-turn-a', 'a'.repeat(64));
+  const request = '11111111-2222-4333-8444-555555555555';
+  if (providerKey) await observeProviderSessionRequest(request, providerKey);
+  const result = await withInboundRequestId(request, () => dispatch('read', {}, null,
+    request, 'core', async () => {
+      expect(currentCaller()?.conversationId).toBeNull();
+      return ok('external operation completed');
+    }), undefined, undefined, true, providerKey);
+  expect(result.isError).not.toBe(true);
+  await flushRecorder();
+  expect(await calls(browser)).toHaveLength(0);
+  const unattributed = (await indexedSessions()).find(row => row.conversationId === null);
+  expect(unattributed).toBeDefined();
+  expect((await calls(unattributed!.id))[0]?.call).toMatchObject({ requestId: request,
+    attributionMethod: 'unattributed', conversationId: null });
+  const original = (await calls(unattributed!.id))[0]!.call.callId;
+  await prove('chat-b', request);
+  await flushRecorder();
+  const proven = (await sessionForConversation('chat-b'))!;
+  expect(await calls(browser)).toHaveLength(0);
+  expect((await calls(proven))[0]?.call).toMatchObject({ callId: original,
+    attributionMethod: 'request_id', conversationId: 'chat-b' });
 });

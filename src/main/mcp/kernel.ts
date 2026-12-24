@@ -113,7 +113,7 @@ import {
   awaitFreshCallOrigin,
   evidenceWindow,
   freshCallOrigin,
-  captureRecordingContext,
+  captureProviderRecordingContext,
   recordingContextCurrent,
   recordAgentMessage,
   recordProgress,
@@ -707,7 +707,8 @@ export async function dispatch(
   // opens with the request and closes with it.
   const context: CallContext = {
     signal: parent?.signal ?? signal,
-    recordingContext: parent?.recordingContext ?? (inboundProviderRequest() && requestId ? captureRecordingContext(Date.now()) : null),
+    recordingContext: parent ? parent.recordingContext :
+      (inboundProviderRequest() && requestId ? captureProviderRecordingContext(Date.now(), inboundProviderSessionKey()) : null),
     publication: parent?.publication ?? inboundPublication() ?? { completedAt: null, failed: false },
     startedAt: Date.now(),
     tool: name,
