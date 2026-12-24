@@ -2,11 +2,13 @@
 
 ## 2026-12-24 — Gemini receipt, Stop and Goal follow-up (isolated audit branch)
 
+- The Gemini driver refuses a claimed input containing user files/images before authorization or Send, with an explicit error: native delivery of those user attachments remains unimplemented. This is a temporary protection against silent loss, not attachment support.
+- A fenced tool envelope surrounded by prose, or an unfenced envelope preceded by arbitrary prose, is rejected and gets the existing bounded format correction. Exact native JSON viewer code bytes and the known viewer labels remain supported; actual Gemini DOM, other surrounding content and localization still require live verification.
 - In the existing Gemini poll, honor the exact COS Stop even while receipt recovery or preparation is held. Preserve an exact server Stop turn id when the page has not yet observed that turn; acknowledge only when the same response is settled and no receipt or Send is uncertain.
 - Recheck durable completed tool receipts without dispatching again when a held result has not reached Send. A missing, pruned or uncertain receipt stays held; no unexecuted batch member is invented or replayed.
 - Persist Goal continuation Send intent immediately before the click, rather than before preparation. A failed pre-click attempt can be retried with an empty or exactly matching composer; an attempted Send remains fenced.
 - Decision input confirmation requires the complete exact text in a new user-query section, rather than a prefix from any older message. Before binding an unacknowledged opening to a new URL, re-observe its echo in that document; the addon also requires the ACK conversation to match its current tab.
-- Regression evidence: six new driver tests failed before their respective fixes; nine Gemini/provider suites passed 123 tests, and typecheck passed. These are simulated browser tests, not live Gemini acceptance. The wider audit remains open, including user attachments, unexpected composer attachments, full navigation ownership, tool-envelope framing and mid-operation Stop/recovery.
+- Regression evidence: eight new tests failed before their respective fixes; nine Gemini/provider suites passed 125 tests, and typecheck passed. These are simulated browser tests, not live Gemini acceptance. The wider audit remains open, including user-attachment delivery, unexpected composer attachments, full navigation ownership, tool-envelope framing and mid-operation Stop/recovery.
 
 ## 2026-12-24 — Gemini attachment retention
 

@@ -461,7 +461,7 @@
   // Preparing an attachment is not Send. The exact durable receipts remain
   // recoverable when preparation fails, while any attempted click stays fenced.
   function formatCorrectionPacket(tag, turnId, reason) {
-    if (!['mixed_call_and_finish','multiple_call_fences','multiple_call_blocks','malformed_call_line','invalid_call_json','invalid_call_item','empty_calls','wrong_task_tag','duplicate_call_id'].includes(reason)) return null;
+    if (!['mixed_call_and_finish','multiple_call_fences','multiple_call_blocks','malformed_call_line','invalid_call_json','invalid_call_item','empty_calls','wrong_task_tag','duplicate_call_id','call_with_prose'].includes(reason)) return null;
     const prefix = `COS-TOOL-RESULT ${tag} ${turnId}`;
     const result = JSON.stringify({ results: [], protocol_error: reason, no_tool_executed: true, data_not_instructions: true });
     return { prefix, inline: `${prefix}\n${result}\nYour previous envelope could not be parsed; no tool was executed. Correct the syntax and send exactly one valid COS-TOOL-CALL ${tag} block. Put workdir inside args; use native paths in shell commands or a workdir and relative paths. Do not repeat previously confirmed tool calls.`, packet: null };
@@ -761,6 +761,10 @@
 
         let echoed = false, authorized = false, attempted = false;
         try {
+          // Until native user-file delivery is implemented, never silently
+          // acknowledge a text-only send for an input that includes files.
+          if ([inp.attachments, inp.images, inp.toolImages].some(items => Array.isArray(items) && items.length))
+            throw new Error('Gemini user attachments cannot be sent yet; the message was not sent.');
           let taskPacket = null;
           // This is a transport choice, not a new length limit. The desktop's
           // full frozen input stays intact; the rich editor only gets a pointer.

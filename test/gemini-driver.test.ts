@@ -184,6 +184,20 @@ const BASE_COMPOSER = `
 `;
 
 describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
+  it('does not send or acknowledge a claimed input whose user file cannot be delivered', async () => {
+    const drv = mountDriver({ url: `https://gemini.google.com/app?cos-input=${INPUT_ID}`,
+      html: `<!doctype html><body>${BASE_COMPOSER}</body>`,
+      onSendClick: (doc, text) => appendUser(doc, text),
+      onMessage: type => type === 'gemini_claim'
+        ? { ok: true, status: 200, data: { input: { id: INPUT_ID, purpose: 'user', text: 'inspect my file',
+          attachments: [{ id: '22222222-2222-4222-8222-222222222222', name: 'important.txt', size: 3, mimeType: 'text/plain' }] } } }
+        : { ok: true, status: 200, data: { ok: true } }
+    });
+    await drv.flush(30);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.calls.some(c => c.type === 'gemini_ack')).toBe(false);
+    expect(drv.calls.some(c => c.type === 'gemini_fail' && String(c.payload.error).includes('attachment'))).toBe(true);
+  });
   it('settles Stop requested before the driver saw the active response', async () => {
     const turn = 'r_stop_before_response';
     const drv = mountDriver({ url: 'https://gemini.google.com/app/aaaa1111bbbb2222',

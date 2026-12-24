@@ -419,7 +419,19 @@
     // still rejects malformed strings, multiple payloads and trailing prose.
     const fenceRe = /```(?:json|text)?\s*\n([\s\S]*?)```/gi;
     const raw = String(rawText ?? '').trim();
-    const fences = [...raw.matchAll(fenceRe)].map(m => m[1].trim()).filter(b => callHead.test(b));
+    const matchingFences = [...raw.matchAll(fenceRe)].filter(m => callHead.test(m[1].trim()));
+    const fences = matchingFences.map(m => m[1].trim());
+    if (matchingFences.length === 1 && raw.replace(matchingFences[0][0], '').trim())
+      return { kind: 'invalid', reason: 'call_with_prose' };
+    if (matchingFences.length === 0) {
+      // Gemini's native code viewer can project a small UI label before the
+      // exact code bytes. Arbitrary prose is not authority to execute a quote.
+      const marker = raw.search(new RegExp('^[\\t ]*' + callHead.source.slice(1), 'm'));
+      if (marker < 0 && rawCodes.length) return { kind: 'invalid', reason: 'call_with_prose' };
+      const prefix = marker < 0 ? '' : raw.slice(0, marker).trim();
+      if (prefix && !/^(?:(?:JSON|Copy code)\s*)+$/i.test(prefix))
+        return { kind: 'invalid', reason: 'call_with_prose' };
+    }
     let payload = null;
     if (rawCodes.length > 1) {
       return { kind: 'invalid', reason: 'multiple_call_blocks' };

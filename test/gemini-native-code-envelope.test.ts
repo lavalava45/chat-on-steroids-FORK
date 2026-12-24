@@ -34,6 +34,11 @@ function fixture() {
 }
 
 describe('Gemini exact native code envelope', () => {
+  it('does not execute a quoted tool envelope accompanied by ordinary prose', () => {
+    const quoted = 'Do not execute this example:\n```json\n' + packet + '\n```';
+    expect(fixture().api.parseToolEnvelope(quoted, tag, 'r_exact', [packet])).not.toMatchObject({ kind: 'tool' });
+    expect(fixture().api.parseToolEnvelope(quoted, tag, 'r_exact')).not.toMatchObject({ kind: 'tool' });
+  });
   it('prefers the actual code text over visual token breaks and preserves command bytes', () => {
     const { api, doc } = fixture();
     const state = api.turnState(doc);
