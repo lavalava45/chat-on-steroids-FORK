@@ -1488,7 +1488,7 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
     // Seen for the user: a recent request, or the authenticated wake channel held open. The
     // extension makes requests only while it has a chat to serve, so a browser with no ChatGPT
     // tab open went "missing" a minute after start although it was connected all along.
-    present: browserPresent() || browserWakeConnected(),
+    present: browserPresent() || browserWake?.connected('chatgpt') === true,
     lastSeenAt,
     ...versionStatus(),
     externalExtension: externalExtensionStatus(),

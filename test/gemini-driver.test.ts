@@ -1198,7 +1198,7 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(events.flat().filter((event: unknown)=> (event as {kind?:string}).kind==='turn_end')).toHaveLength(1);
   });
 
-  it('halts immediately on operation_uncertain without executing later calls in batch', async () => {
+  it.each(['operation_uncertain', 'unauthorized_owner', 'conversation_superseded', 'input_not_found', 'unexpected_server_refusal'])('halts immediately on %s without executing later calls in batch', async error => {
     const dispatched: string[] = [];
     const drv = mountDriver({
       url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
@@ -1240,7 +1240,7 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
         if (type === 'gemini_activity') return { ok: true, status: 200, data: {} };
         if (type === 'gemini_tool_step' && payload.action === 'dispatch') {
           dispatched.push(String(payload.callId));
-          return { ok: false, status: 409, data: { error: 'operation_uncertain', message: 'crash' } };
+          return { ok: false, status: 409, data: { error, message: 'crash' } };
         }
         return { ok: true, status: 200, data: { ok: true } };
       }

@@ -1,5 +1,12 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Gemini late receipt and separate Companion recovery
+
+- Restore a timed-out Gemini input to sent only on its exact authorized receipt, with the current session/conversation and no newer admitted input. Explicit user cancellation stays cancelled; never replay a Send.
+- Stop tool dispatch at a bridge-level refusal (including unknown refusal codes). Only server-recorded tool results, including durable tool-level errors, may become result packet members.
+- Keep the stock Companion's presence distinct from Gemini-only wake reachability. Explicit Gemini Pair requests can reconnect after app-side Disconnect; automatic polls cannot undo it.
+- Seven fail-first regressions reproduced; all 145 tests in the four targeted suites passed. No packaging or active profile changes. Independent credential scoping and cross-profile duplicate-tab races require separate qualification.
+
 ## 2026-12-24 — Gemini automatic Continue recovery
 
 - Allow the separate Gemini Addon to claim a queued follow-up recovery using the existing unique-document, idle, revision and server-claim checks. Do not reload drafts or ambiguous deliveries.

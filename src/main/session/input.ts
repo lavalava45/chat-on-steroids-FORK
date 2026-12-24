@@ -3216,9 +3216,20 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
     const delivered = entry.sessionId ? await getSession(entry.sessionId) : deliveredConversation
       ? await findSessionByConversation(deliveredConversation, { requireUnique: true }) : null;
     if (entry.purpose === 'decision' && entry.lifetime !== 'temporary-planner' && deliveredConversation) await deliveryHooks?.bindHelper?.(deliveredConversation, entry.decisionSourceSessionId ?? null);
+    // Only Gemini's exact, authorized late Send receipt can restore execution
+    // custody after an observation timeout. Never reopen user-cancelled work
+    // or let an old receipt take authority from a newer input in this session.
+    const confirmedGeminiTimeout = entry.state === 'cancelled' && entry.provider === 'gemini' &&
+      entry.error === UNCONFIRMED_SEND && !entry.cancelledByUser && entry.sendAuthorizedAt !== undefined &&
+      !!conversationId && !!messageId && !!delivered && delivered.conversationId === deliveredConversation &&
+      !isChatBlocked(conversationId) && !await conversationWasSuperseded(conversationId) &&
+      !current.some(row => row.id !== entry.id && row.sessionId === delivered.id &&
+        row.createdAt >= entry.createdAt && row.purpose !== 'decision' &&
+        (row.state === 'browser' || row.state === 'sent' || row.sendAuthorizedAt !== undefined));
+    const cancelled = entry.state === 'cancelled' && !confirmedGeminiTimeout;
     const acknowledged: InputEntry = { ...entry, conversationId: deliveredConversation,
-      deliveredSessionId: delivered?.id ?? null, state: entry.state === 'cancelled' ? 'cancelled' : entry.purpose === 'decision' ? 'decision' : 'sent',
-      ...(entry.state === 'cancelled' ? { error: 'Cancelled locally; delivery was later confirmed in ChatGPT.' } : {}),
+      deliveredSessionId: delivered?.id ?? null, state: cancelled ? 'cancelled' : entry.purpose === 'decision' ? 'decision' : 'sent',
+      ...(cancelled ? { error: 'Cancelled locally; delivery was later confirmed in ChatGPT.' } : confirmedGeminiTimeout ? { error: undefined } : {}),
       ...(messageId ? { messageId } : {}), deliveredAt: Date.now() };
     // One completed Goal cannot release a whole backlog: later tasks need another
     // verified STOP after this authored message was actually sent. Persist the barrier
@@ -3231,10 +3242,10 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
       messageId: acknowledged.messageId, deliveredAt: acknowledged.deliveredAt } : laterAfterGoal.has(row.id) ? {
         ...row, afterGoalBarrierAt: Math.max(row.afterGoalBarrierAt ?? 0, acknowledged.deliveredAt!)
       } : row),
-      entry.state !== 'cancelled' && (entry.opening || !entry.sessionId) && entry.automation && deliveredConversation && entry.purpose !== 'decision' ? [acknowledged] : [], 'after-send');
+      !cancelled && (entry.opening || !entry.sessionId) && entry.automation && deliveredConversation && entry.purpose !== 'decision' ? [acknowledged] : [], 'after-send');
     if (entry.completedTurnId && entry.sessionId && deliveredConversation)
       await consumeGoalReplyForInputNow(deliveredConversation, entry.sessionId, entry.completedTurnId);
-    if (messageId && deliveredConversation && entry.state !== 'cancelled') await rememberOwnSent(entry, current, deliveredConversation, messageId);
+    if (messageId && deliveredConversation && !cancelled) await rememberOwnSent(entry, current, deliveredConversation, messageId);
     // The page saw its edit replace the question: that is known now, before ChatGPT draws its versions.
     if (entry.edit && messageId && entry.sessionId) await noteEditReplacement(entry.sessionId, messageId, entry.edit.messageId)
       .catch((err: Error) => logWarn(`input ${id}: could not mark the edited question (${err.message})`));

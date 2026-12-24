@@ -29,26 +29,6 @@
   const POLL_MS = 1_500;
   const STATE_KEY = 'cos-gemini-driver-state-v1';
 
-  const FATAL_DISPATCH_ERRORS = new Set([
-    'operation_uncertain',
-    'receipt_ledger_corrupt',
-    'receipt_ledger_full',
-    'receipt_pruned',
-    'receipt_persist_failed',
-    'turn_stopped',
-    'turn_not_active',
-    'turn_mismatch',
-    'input_mismatch',
-    'chat_blocked',
-    'provider_tool_helper_forbidden',
-    'identity_mismatch',
-    'correlation_refused',
-    'call_id_reused_mismatch',
-    'provider_unsupported',
-    'invalid_surface',
-    'invalid_call_id'
-  ]);
-
   const STOP_ERRORS = new Set(['turn_stopped', 'chat_blocked']);
 
   let owner = '';
@@ -1122,20 +1102,14 @@
               haltForStop();
               return;
             }
-            if (FATAL_DISPATCH_ERRORS.has(errCode) || !out.data) {
-              active.uncertain = true;
-              active.lastError = errCode;
-              saveState();
-              return;
-            }
-            results.push({
-              callId: call.callId,
-              tool: call.tool,
-              surface: call.surface,
-              isError: true,
-              error: errCode,
-              message: out.message || 'Tool execution failed'
-            });
+            // Only successful dispatch/recovery replies carry durable receipts.
+            // Tool-level validation/refusals are already saved as result.isError
+            // by COS. An HTTP rejection is not such a receipt: do not invent
+            // one or execute the remaining batch under rejected authority.
+            active.uncertain = true;
+            active.lastError = errCode;
+            saveState();
+            return;
           } else {
             results.push({
               callId: call.callId,

@@ -104,7 +104,7 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
       const epoch = connectionEpoch, candidate = await discover();
       if (!candidate) return {ok:false,error:'app_not_found'};
       try {
-        const res = await bounded(`http://127.0.0.1:${candidate}/pair`, {method:'POST',headers:await headers(),body:JSON.stringify({reuse:true})}, 120000);
+        const res = await bounded(`http://127.0.0.1:${candidate}/pair`, {method:'POST',headers:await headers(),body:JSON.stringify({reuse:true,reconnect:true})}, 120000);
         const body = await res.json().catch(() => ({}));
         if (!res.ok || !body.token || connectionEpoch !== epoch) return {ok:false,error:body.error || 'pairing_failed'};
         options.token = body.token; options.disconnected = false; await persist(); connectWake(); void pump().catch(() => {}); return {ok:true};

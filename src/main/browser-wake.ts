@@ -23,7 +23,7 @@ export function wakeActivityWork(conversationId?: string): void {
 export function attachBrowserWake(server: http.Server, allowed: (request: http.IncomingMessage) => boolean,
   authenticate: (token: string) => Promise<boolean>, changed: () => void = () => undefined,
   options: { quietReconnectMs?: number; summaryMs?: number } = {}): {
-    connected(host?: WakeHost): boolean; resync(host: WakeHost): Promise<ChatResyncResult>; revoke(): void; dispose(): void;
+    connected(host?: WakeHost | 'chatgpt'): boolean; resync(host: WakeHost): Promise<ChatResyncResult>; revoke(): void; dispose(): void;
   } {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false });
   const authorized = new Map<WebSocket, number>();
@@ -223,8 +223,9 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
     authorized.clear();
     if (had) changed();
   };
-  return { connected: (host?: WakeHost) => [...authorized].some(([client, seen]) => client.readyState === WebSocket.OPEN &&
-    client.bufferedAmount < 1024 && Date.now() - seen <= 45000 && (host === undefined || hosts.get(client) === host)), resync, revoke, dispose() {
+  return { connected: (host?: WakeHost | 'chatgpt') => [...authorized].some(([client, seen]) => client.readyState === WebSocket.OPEN &&
+    client.bufferedAmount < 1024 && Date.now() - seen <= 45000 &&
+    (host === undefined || (host === 'chatgpt' ? hosts.get(client) !== 'gemini' : hosts.get(client) === host))), resync, revoke, dispose() {
     subscribers.delete(wake); clearInterval(heartbeat); server.off('upgrade', upgrade); revoke(); sockets.close();
     for (const entry of churn.values()) {
       for (const close of entry.pending) clearTimeout(close.timer);

@@ -17,6 +17,24 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
+  it('explicitly requests reconnect after a user-side disconnect without an automatic Pair',async()=>{
+    const f=fixture();
+    f.local.cosGeminiAddon.disconnected=true;
+    delete f.local.cosGeminiAddon.token;
+    f.fetcher.mockImplementation(async(url:string,init:any)=>{
+      if(url.startsWith('chrome-extension'))return {text:async()=> '123456789abc'} as any;
+      if(url.endsWith('/hello'))return {ok:true,status:200,json:async()=>({app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1})} as any;
+      if(url.endsWith('/pair')){
+        const reconnect=JSON.parse(init.body).reconnect===true;
+        return {ok:reconnect,status:reconnect?200:409,json:async()=>reconnect?{token:'fresh-token'}:{error:'browser_disconnected'}} as any;
+      }
+      return {ok:true,status:200,json:async()=>f.payload} as any;
+    });
+    await f.addon.pump();
+    expect(f.fetcher.mock.calls.some(([url])=>url.endsWith('/pair'))).toBe(false);
+    expect(await f.addon.pair()).toMatchObject({ok:true});
+    expect(f.local.cosGeminiAddon.token).toBe('fresh-token');
+  });
   it.each(['safe','draft','changed','duplicate'] as const)('claims an exact queued follow-up recovery only with unchanged safe document (%s)',async scenario=>{
     const f=fixture(), tab={id:90,url:gem,status:'complete'};
     f.tabs.set(90,tab); if(scenario==='duplicate')f.tabs.set(91,{...tab,id:91});

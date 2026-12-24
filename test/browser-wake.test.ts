@@ -35,6 +35,16 @@ async function setup(auth: (token: string) => Promise<boolean> = async token => 
   return { bridge, client };
 }
 describe('authenticated wake-only browser transport', () => {
+  it('keeps Gemini wake reachability separate from stock Companion presence, including legacy unnamed sockets', async () => {
+    const h = await setup();
+    const gemini = h.client(undefined, 'gemini'); await once(gemini, 'open');
+    const geminiReady = once(gemini, 'message'); gemini.send('paired'); await geminiReady;
+    expect(h.bridge.connected()).toBe(true);
+    expect(h.bridge.connected('chatgpt')).toBe(false);
+    const legacy = h.client(); await once(legacy, 'open');
+    const legacyReady = once(legacy, 'message'); legacy.send('paired'); await legacyReady;
+    expect(h.bridge.connected('chatgpt')).toBe(true);
+  });
   it('signals current and newly published work without carrying input text', async () => {
     const h = await setup(); const client = h.client(); await once(client, 'open');
     expect(h.bridge.connected()).toBe(false); // an unauthenticated socket is not delivery reachability

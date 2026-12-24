@@ -26,7 +26,7 @@ const { resetCorrelationRegistryForTests } = await import('../src/main/session/c
 const { resetBlockedChatsForTests, setChatBlocked } = await import('../src/main/session/blocked-chats.js');
 const { resetProviderToolReceiptsForTests } = await import('../src/main/mcp/provider-dispatch.js');
 const { maintainGeminiFiles } = await import('../src/main/mcp/gemini-result-file.js');
-const { acknowledgeBrowserInput, claimBrowserInput, configureInputDelivery, enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
+const { acknowledgeBrowserInput, authorizeBrowserInput, cancelInput, claimBrowserInput, configureInputDelivery, enqueueInput, failBrowserInput, listInputs, resetInputForTests } = await import('../src/main/session/input.js');
 const { recordDeliveredInput } = await import('../src/main/session/input-history.js');
 const { registerGoalDecisionChat, resetGoalStateForTests } = await import('../src/main/goal.js');
 const { chatUrl, resetBridgeForTests, setBrowserPairingApprover, startBridge, stopBridge } = await import('../src/main/bridge.js');
@@ -130,7 +130,7 @@ afterAll(() => {
   delete process.env.CLF_BRIDGE_PORTS;
 });
 
-async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r_aaaa1111bbbb2222') {
+async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r_aaaa1111bbbb2222', authorize = false) {
   const session = await createSession({
     reservedId: 'gemini-bridge-s1',
     conversationId: GEMINI_CID,
@@ -149,8 +149,9 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
     reasoningEffort: null,
     provider: 'gemini'
   });
-  const claimed = await claimBrowserInput(inputId, owner, GEMINI_CID);
+  const claimed = await claimBrowserInput(inputId, owner, GEMINI_CID, authorize);
   expect(claimed).not.toBeNull();
+  if (authorize) expect(await authorizeBrowserInput(inputId, owner, GEMINI_CID)).toBe(true);
   if (turnId) {
     await appendEvent(session.id, { kind: 'turn_start', source: 'extension', turnId, time: Date.now() });
   }
@@ -158,6 +159,27 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
 }
 
 describe('bridge provider-tool transport', () => {
+  it.each(['exact', 'user-cancelled', 'newer-input'] as const)('late Gemini Send evidence preserves exact execution authority (%s)', async scenario => {
+    const { session, inputId, owner, turnId } = await seedGeminiInput('late-owner', null, true);
+    expect(await failBrowserInput(inputId, owner, 'Native Send receipt was not confirmed.')).toBe(true);
+    expect((await listInputs()).find(row => row.id === inputId)?.state).toBe('cancelled');
+    if (scenario === 'user-cancelled') expect(await cancelInput(inputId)).toBe(true);
+    if (scenario === 'newer-input') {
+      const newer = await enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'New work', projectId: null,
+        dueAt: Date.now(), mode: 'auto', model: null, reasoningEffort: null, provider: 'gemini' });
+      expect(await claimBrowserInput(newer.id, 'new-owner', GEMINI_CID)).not.toBeNull();
+    }
+    expect(await acknowledgeBrowserInput(inputId, 'wrong-owner', GEMINI_CID, 'late-message')).toBe(false);
+    expect(await acknowledgeBrowserInput(inputId, owner, GEMINI_CID, 'late-message')).toBe(true);
+    expect((await listInputs()).find(row => row.id === inputId)?.state).toBe(scenario === 'exact' ? 'sent' : 'cancelled');
+    const activeTurn = turnId ?? 'r_late_send';
+    await appendEvent(session.id, { kind: 'turn_start', source: 'extension', turnId: activeTurn, time: Date.now() });
+    const response = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: {
+      action: 'dispatch', conversationId: GEMINI_CID, inputId, turnId: activeTurn, owner,
+      callId: 'late-read', surface: 'core', tool: 'read', args: { paths: ['/proj/readme.txt'] }
+    } });
+    expect(response.status).toBe(scenario === 'exact' ? 200 : 403);
+  });
   it('stages exact long Gemini opening bytes only while the input is claimed and not authorized', async () => {
     const id = randomUUID(), owner = 'gemini-opening-owner', text = 'Long task with instructions — שלום.\n'.repeat(1600);
     await enqueueInput({ id, sessionId: null, projectId: null, mode: 'auto', text,
