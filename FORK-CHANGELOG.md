@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Compact project instructions
+
+- Local project roots can opt in by providing `AGENTS-COS.md`. The opening prompt sends that compact guide instead of automatically injecting a truncated `AGENTS.md`; the original remains the full authoritative reference with task-specific sections read on demand. Missing/blank compact guides keep existing behavior; unsafe reads fail closed. Remote projects, other roots, and follow-up delivery retain their existing behavior.
+- Added a 65-line COS FORK guide indexing all 22 sections and preserving essential ownership, work, testing, release and Gemini tool rules. The upstream AGENTS.md is unmodified. Both providers use the existing shared opening-prompt preparation.
+
 ## 2026-12-24 — Gemini executor tool syntax guidance
 
 - Live known-bug test identified the correct source defect but failed to edit because Gemini used Git range headers in Codex-style apply_patch. Show an exact JSON-escaped minimal patch, clarify literal context and fresh-read recovery, and distinguish native or relative shell paths from COS virtual paths.

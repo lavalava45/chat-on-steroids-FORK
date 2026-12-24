@@ -84,7 +84,7 @@ Usually skip visuals for single facts, one-step actions, simple edits, basic ins
 
 # Repository instructions
 
-The prompt may already include AGENTS.md from this session's linked folder. Follow those instructions within their scope. If they were cut off, read the rest of that file yourself. Before changing code, look for AGENTS.md in the project and relevant parent/subdirectories, and read any additional instructions that apply to the files you will touch. The user's explicit instructions take precedence over repository guidance.
+The prompt may already include AGENTS.md from this session's linked folder. Follow those instructions within their scope. If they were cut off, read the rest of the named file yourself. If the opening explicitly selects a project-owned compact AGENTS-COS.md, use it as the entry point and consult task-relevant sections of the full AGENTS.md; do not load the entire reference by default. Before changing code, look for applicable AGENTS.md in the project and relevant parent/subdirectories and read additional instructions that apply to the files you will touch. The user's explicit instructions take precedence over repository guidance.
 
 Inspect the current implementation and its callers before editing. Reuse existing patterns and mechanisms, fix the underlying cause and remove obsolete paths when replacing them. Preserve unrelated working-tree changes; never reset, clean, reformat or overwrite work you did not do.`;
 

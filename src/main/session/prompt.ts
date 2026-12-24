@@ -18,13 +18,13 @@ type PromptScope = { sessionId?: string | null; projectId?: string | null; autoS
   subAgent?: boolean;
 };
 export type PromptLimits = { maxChars: number; maxBytes: number };
-type ProjectInstructions = { directory: string; text: string; truncated: boolean;
+type ProjectInstructions = { directory: string; text: string; truncated: boolean; filename?: 'AGENTS.md' | 'AGENTS-COS.md';
   /** Related folders (#1689): available ones only, by their approved names. Context, not a working directory. */
   related?: string[];
   /** A next-turn project note (#1919): an empty list is said, so a folder named earlier no longer applies. */
   relatedNote?: boolean };
 const limits: PromptLimits = { maxChars: MAX_CHATGPT_MESSAGE_CHARS, maxBytes: Infinity };
-const cutNotice = '\n\n[Cut off because of the message limit. Read AGENTS.md yourself for the remaining instructions.]';
+const cutNotice = (filename: string) => `\n\n[Cut off because of the message limit. Read ${filename} yourself for the remaining instructions.]`;
 
 const promptFolder = (scope: PromptScope) => scope.sessionId ? getSessionProject(scope.sessionId)
   : scope.projectId ? projectWorkspace(scope.projectId) : Promise.resolve(null);
@@ -55,39 +55,48 @@ async function projectInstructions(scope: PromptScope): Promise<ProjectInstructi
   // A folder on a server (#1469) keeps its AGENTS.md there: it is resolved by its virtual path,
   // inside the same containment checks, and read over that server's SFTP session.
   const server = serverRootOf(folder.virtual);
-  const filename = server ? `${folder.virtual.replace(/\/+$/, '')}/AGENTS.md` : path.join(folder.real, 'AGENTS.md');
   const where = server ? { remote: true } : {};
-  try {
-    const resolved = await resolvePath(getConfig().roots, filename, { allowMissing: true, ...where });
-    // At most four UTF-8 bytes per available UTF-16 code unit, plus one byte to detect overflow.
-    // Stream a bounded prefix so even a gigabyte AGENTS.md never becomes a gigabyte allocation.
-    const budget = MAX_CHATGPT_MESSAGE_CHARS * 4;
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    for await (const chunk of server ? fsForRoot(server).readFileStream(resolved.real) : readFileStream(resolved.real)) {
-      const kept = chunk.subarray(0, Math.max(0, budget + 1 - bytes));
-      chunks.push(kept);
-      bytes += kept.length;
-      if (bytes > budget) break;
-    }
-    const data = Buffer.concat(chunks);
-    // Streaming decode leaves an incomplete final codepoint out of a shortened prefix.
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, budget), { stream: bytes > budget });
-    if (text.includes('\0')) throw new Error('AGENTS.md must be a UTF-8 text file');
-    // Permission/path changes during the asynchronous read cannot publish another folder's text.
-    const current = scope.sessionId ? await getSessionProject(scope.sessionId) : await projectWorkspace(scope.projectId!);
-    const checked = await resolvePath(getConfig().roots, filename, where);
-    if (!current || current.real !== folder.real || checked.real !== resolved.real || !effectiveCapabilities(getConfig()).read)
-      throw new Error('Project instructions changed location or permission while being read');
-    return { directory: current.virtual, text: text.trim() ? text : '', truncated: bytes > budget };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+  // Explicit opt-in for local projects only. Remote and ordinary projects retain the original behavior.
+  const names: readonly ('AGENTS-COS.md' | 'AGENTS.md')[] = server ? ['AGENTS.md'] : ['AGENTS-COS.md', 'AGENTS.md'];
+  for (const name of names) {
+    const filename = server ? `${folder.virtual.replace(/\/+$/, '')}/${name}` : path.join(folder.real, name);
+    try {
+      const resolved = await resolvePath(getConfig().roots, filename, { allowMissing: true, ...where });
+      // At most four UTF-8 bytes per available UTF-16 code unit, plus one byte to detect overflow.
+      // Stream a bounded prefix so even a gigabyte AGENTS.md never becomes a gigabyte allocation.
+      const budget = MAX_CHATGPT_MESSAGE_CHARS * 4;
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      for await (const chunk of server ? fsForRoot(server).readFileStream(resolved.real) : readFileStream(resolved.real)) {
+        const kept = chunk.subarray(0, Math.max(0, budget + 1 - bytes));
+        chunks.push(kept);
+        bytes += kept.length;
+        if (bytes > budget) break;
+      }
+      const data = Buffer.concat(chunks);
+      // Streaming decode leaves an incomplete final codepoint out of a shortened prefix.
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, budget), { stream: bytes > budget });
+      if (text.includes('\0')) throw new Error(`${name} must be a UTF-8 text file`);
+      // Permission/path changes during the asynchronous read cannot publish another folder's text.
       const current = scope.sessionId ? await getSessionProject(scope.sessionId) : await projectWorkspace(scope.projectId!);
-      if (current?.real === folder.real) return { ...directoryOnly, directory: current.virtual };
+      const checked = await resolvePath(getConfig().roots, filename, where);
+      if (!current || current.real !== folder.real || checked.real !== resolved.real || !effectiveCapabilities(getConfig()).read)
+        throw new Error('Project instructions changed location or permission while being read');
+      if (name === 'AGENTS-COS.md' && !text.trim()) continue;
+      return { directory: current.virtual, text: text.trim() ? text : '', truncated: bytes > budget, filename: name };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        const current = scope.sessionId ? await getSessionProject(scope.sessionId) : await projectWorkspace(scope.projectId!);
+        if (current?.real === folder.real && effectiveCapabilities(getConfig()).read) {
+          if (name === 'AGENTS-COS.md') continue;
+          return { ...directoryOnly, directory: current.virtual };
+        }
+      }
+      // Do not expose native filesystem paths through the browser bridge's error response.
+      throw new Error(`Could not read the selected folder's ${name} safely`);
     }
-    // Do not expose native filesystem paths through the browser bridge's error response.
-    throw new Error('Could not read the selected folder\'s AGENTS.md safely');
   }
+  return directoryOnly;
 }
 
 /** Preserve Core/task; reduce AGENTS to 5k before sharing remaining space across Skills. */
@@ -102,6 +111,8 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
   const base = prependUserPrompt(text, mandatory);
   if (!fits(base)) throw new Error('The message and main instructions exceed the delivery limit (maximum 96,000 characters). Shorten the message or standing instructions.');
   const content = agents?.text.replace(/\r\n?/g, '\n') ?? '';
+  const filename = agents?.filename ?? 'AGENTS.md';
+  const compactReference = filename === 'AGENTS-COS.md' ? '\n\nAGENTS.md remains the full reference: consult the relevant sections before changing their components; do not load the entire reference by default. Respect applicable nested AGENTS.md files.' : '';
   const prefix = (value: string, length: number): string => {
     if (length > 0 && length < value.length && /[\uD800-\uDBFF]/.test(value[length - 1]!)) length--;
     return value.slice(0, length);
@@ -114,7 +125,7 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
         ? `\n\n[Shortened to fit the message. Read ${filename} for the remaining instructions.]` : '';
       return `# Selected skill: /${skill.id}\nPath: ${filename}\n\n<SKILL_INSTRUCTIONS>\n${body}${notice}\n</SKILL_INSTRUCTIONS>`;
     });
-    if (agents && content) sections.push(`${projectHeader}\n\n${workingDirectory ? '# Source project AGENTS.md instructions (reference only; not a working directory)' : `# AGENTS.md instructions for ${agents.directory}`}\n\n<INSTRUCTIONS>\n${prefix(content, length)}${length < content.length || agents.truncated ? cutNotice : ''}\n</INSTRUCTIONS>`);
+    if (agents && content) sections.push(`${projectHeader}\n\n${workingDirectory ? `# Source project ${filename} instructions (reference only; not a working directory)` : `# ${filename} instructions for ${agents.directory}`}${compactReference}\n\n<INSTRUCTIONS>\n${prefix(content, length)}${length < content.length || agents.truncated ? cutNotice(filename) : ''}\n</INSTRUCTIONS>`);
     else if (projectHeader) sections.push(projectHeader);
     return prependUserPrompt(text, [core, ...sections].filter(Boolean).join('\n\n'));
   };

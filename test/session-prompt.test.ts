@@ -154,6 +154,40 @@ it('uses durable session ownership through resume and worker inheritance, never 
   expect(await prepareSessionPrompt('Ordinary chat', { sessionId: unfiled.id, projectId: two.id })).not.toContain('PROJECT_TWO_ONLY');
 });
 
+it('uses a project-owned compact guide instead of automatically injecting the full AGENTS.md', async () => {
+  await fs.mkdir(path.join(directory, 'guide'));
+  await fs.mkdir(path.join(directory, 'ordinary'));
+  const project = await addProject(path.join(directory, 'guide'));
+  const other = await addProject(path.join(directory, 'ordinary'));
+  const full = path.join(project.path, 'AGENTS.md');
+  const compact = path.join(project.path, 'AGENTS-COS.md');
+  await fs.writeFile(full, 'FULL_REFERENCE_ONLY\n' + 'x'.repeat(300_000));
+  await fs.writeFile(compact, 'COMPACT_GUIDE\nRead task-specific sections of AGENTS.md.');
+  await fs.writeFile(path.join(other.path, 'AGENTS.md'), 'OTHER_RULE');
+  const prompt = await prepareSessionPrompt('Work', { projectId: project.id });
+  expect(prompt).toContain('# AGENTS-COS.md instructions for /work/guide');
+  expect(prompt).toContain('COMPACT_GUIDE');
+  expect(prompt).not.toContain('FULL_REFERENCE_ONLY');
+  expect(prompt).toContain('AGENTS.md remains the full reference');
+  expect(userPromptText(prompt)).toBe('Work');
+  expect(await prepareSessionPrompt('Other', { projectId: other.id })).toContain('OTHER_RULE');
+  expect(await prepareSessionPrompt('Other', { projectId: other.id })).not.toContain('COMPACT_GUIDE');
+  const worker = await prepareSessionPrompt('Worker', { projectId: project.id, workingDirectory: '/work/owned' });
+  expect(worker).toContain('# Source project AGENTS-COS.md instructions (reference only; not a working directory)');
+  expect(worker).toContain('COMPACT_GUIDE');
+  expect(worker).not.toContain('FULL_REFERENCE_ONLY');
+  const cut = fitSessionPrompt('Work', 'Core', { directory: '/work/guide', filename: 'AGENTS-COS.md', text: 'y'.repeat(100_000), truncated: false }, { maxChars: 4000, maxBytes: Infinity });
+  expect(cut).toContain('Read AGENTS-COS.md yourself');
+  expect(cut).toContain('AGENTS.md remains the full reference');
+  expect(userPromptText(cut)).toBe('Work');
+  await fs.writeFile(compact, ' ');
+  expect(await prepareSessionPrompt('Empty', { projectId: project.id })).toContain('FULL_REFERENCE_ONLY');
+  await fs.unlink(compact);
+  expect(await prepareSessionPrompt('Removed', { projectId: project.id })).toContain('FULL_REFERENCE_ONLY');
+  await fs.mkdir(compact);
+  await expect(prepareSessionPrompt('Invalid', { projectId: project.id })).rejects.toThrow(/AGENTS-COS.md safely/);
+});
+
 it('uses the allocated worker checkout as the only working directory while retaining source project AGENTS.md', async () => {
   const sourcePath = path.join(directory, 'source');
   await fs.mkdir(sourcePath);
