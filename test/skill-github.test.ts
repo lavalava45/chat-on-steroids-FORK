@@ -191,13 +191,13 @@ it('resolves a repository root containing exactly one nested SKILL.md and import
   expect(await checkGitHubSkillUpdates('last30days')).toMatchObject([{ state: 'current' }]);
 });
 
-// This checks 190 on-disk resources; allow for variable hosted Windows runner I/O.
-it('preserves 190 deeply nested commit-pinned resources and verifies every checksum', async () => {
-  const commit = 'a'.repeat(40);
+// Match the current genealogy skill's 215 files and 32 subdirectories.
+it('imports, checks and updates 215 resources across 32 subdirectories', async () => {
+  let commit = 'a'.repeat(40);
   const folder = 'skills/kinship';
   const resources = new Map<string, Buffer>([['SKILL.md', Buffer.from('---\nname: Kinship\ndescription: Nested references.\n---\nRead references.\n')]]);
-  for (let index = 0; index < 189; index++) {
-    const group = String(index % 7).padStart(2, '0');
+  for (let index = 0; index < 214; index++) {
+    const group = String(index % 31).padStart(2, '0');
     resources.set(`references/group-${group}/item-${String(index).padStart(3, '0')}.md`, Buffer.from(`Reference ${index}\n`));
   }
   const directories = new Set<string>([folder]);
@@ -205,7 +205,7 @@ it('preserves 190 deeply nested commit-pinned resources and verifies every check
     const segments = `${folder}/${relative}`.split('/');
     for (let depth = 1; depth < segments.length; depth++) directories.add(segments.slice(0, depth).join('/'));
   }
-  const tree = [
+  const tree = () => [
     ...[...directories].map(name => ({ path: name, type: 'tree', mode: '040000', sha: 'b'.repeat(40) })),
     ...[...resources].map(([relative, content]) => ({
       path: `${folder}/${relative}`, type: 'blob', mode: '100644', sha: blobSha(content), size: content.length
@@ -218,7 +218,7 @@ it('preserves 190 deeply nested commit-pinned resources and verifies every check
     if (url.origin === 'https://api.github.com') {
       if (url.pathname === '/repos/acme/skills/commits/main') return json({ sha: commit });
       if (url.pathname === `/repos/acme/skills/git/trees/${commit}` || url.pathname === '/repos/acme/skills/git/trees/main')
-        return json({ sha: commit, truncated: false, tree });
+        return json({ sha: commit, truncated: false, tree: tree() });
     }
     if (url.origin === 'https://raw.githubusercontent.com' && url.pathname.startsWith(`/acme/skills/${commit}/${folder}/`)) {
       const relative = decodeURIComponent(url.pathname.slice(`/acme/skills/${commit}/${folder}/`.length));
@@ -232,8 +232,17 @@ it('preserves 190 deeply nested commit-pinned resources and verifies every check
   for (const [relative, expected] of resources) {
     expect(await fs.readFile(path.join(userData, 'skills', 'kinship', ...relative.split('/')))).toEqual(expected);
   }
-  expect(requests.filter(url => new URL(url).origin === 'https://raw.githubusercontent.com')).toHaveLength(190);
+  expect(requests.filter(url => new URL(url).origin === 'https://raw.githubusercontent.com')).toHaveLength(215);
   expect(requests.filter(url => url.includes('/git/blobs/'))).toHaveLength(0);
+  expect(await checkGitHubSkillUpdates('kinship')).toMatchObject([{ state: 'current' }]);
+  commit = 'c'.repeat(40);
+  const updated = Buffer.from('---\nname: Kinship\ndescription: Updated references.\n---\nRead references.\n');
+  resources.set('SKILL.md', updated);
+  expect(await checkGitHubSkillUpdates('kinship')).toMatchObject([{ state: 'available' }]);
+  const backup = path.join(userData, 'previous-kinship');
+  expect(await updateGitHubSkill('kinship', directory => fs.rename(directory, backup))).toMatchObject({ status: 'updated' });
+  expect(await fs.readFile(path.join(userData, 'skills', 'kinship', 'SKILL.md'))).toEqual(updated);
+  expect(await fs.readFile(path.join(backup, 'SKILL.md'), 'utf8')).toContain('Nested references');
   expect(await checkGitHubSkillUpdates('kinship')).toMatchObject([{ state: 'current' }]);
 }, 120_000);
 
@@ -294,6 +303,21 @@ it('still refuses GitHub packages over the 256-file bound', async () => {
   const github = largeGithubFixture(257);
   vi.stubGlobal('fetch', github.request);
   await expect(importGitHubSkill('https://github.com/acme/skills/tree/main/kinship')).rejects.toThrow('too many files');
+  expect(await listManagedSkills()).toEqual([]);
+});
+
+it('still refuses over 64 directories including the package root', async () => {
+  const github = largeGithubFixture(2);
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    const response = await github.request(input);
+    if (!new URL(input).pathname.includes('/git/trees/')) return response;
+    const payload = await response.json() as { tree: unknown[] };
+    const directories = Array.from({ length: 64 }, (_, i) => ({
+      path: `kinship/group-${i}`, type: 'tree', mode: '040000', sha: 'b'.repeat(40)
+    }));
+    return json({ ...payload, tree: [...payload.tree, ...directories] });
+  }));
+  await expect(importGitHubSkill('https://github.com/acme/skills/tree/main/kinship')).rejects.toThrow('too many nested folders');
   expect(await listManagedSkills()).toEqual([]);
 });
 

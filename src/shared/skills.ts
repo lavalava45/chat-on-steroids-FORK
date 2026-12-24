@@ -158,7 +158,9 @@ export interface SkillsDraftScope { sessionId?: string | null; projectId?: strin
 export const MAX_SKILLS = 128;
 /** Same bounded package contract for GitHub scan, import, link and update. */
 export const MAX_GITHUB_SKILL_FILES = 256;
-export const MAX_GITHUB_SKILL_DIRECTORIES = 12;
+// A broad but shallow package is legitimate (genealogy skill: 32 subdirectories).
+// Keep the depth, file, byte and tree metadata bounds independent.
+export const MAX_GITHUB_SKILL_DIRECTORIES = 64;
 export const SKILL_ORIGIN_FILENAME = '.cos-github.json';
 export const MAX_SKILL_BYTES = 128_000;
 export const MAX_SKILL_CHARS = 96_000;

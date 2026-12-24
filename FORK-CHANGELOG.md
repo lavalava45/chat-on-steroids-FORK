@@ -1,5 +1,9 @@
 # COS FORK — Changelog
 
+## 2026-12-25 — GitHub Skill directory breadth
+
+- The current ex-ussr-kinship-research package has 215 regular files and 32 subdirectories, well below the existing depth and byte bounds but over the original 12-directory cap. Raise only the shared directory count to 64 (including the root). Keep file, byte, depth, unsafe path, link and local-edit checks intact. Regressions cover import, checking, updating and preserving the prior package, as well as rejection beyond the new bound. 71 targeted skill tests passed.
+
 ## 2026-12-24 — Compact project instructions
 
 - Local project roots can opt in by providing `AGENTS-COS.md`. The opening prompt sends that compact guide instead of automatically injecting a truncated `AGENTS.md`; the original remains the full authoritative reference with task-specific sections read on demand. Missing/blank compact guides keep existing behavior; unsafe reads fail closed. Remote projects, other roots, and follow-up delivery retain their existing behavior.

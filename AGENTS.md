@@ -614,7 +614,7 @@ managed-library owner controls imports and removals. Scripts/assets remain inert
 GitHub Skill import (`skill-github.ts`) resolves a public repository, folder or SKILL.md link to
 an exact commit before reading its tree. A single unambiguous nested Skill may be selected from
 a repository-root link; multiple candidates require an explicit folder. Import, linking and
-updates share a bound of 256 regular files, 12 directories, 10 nested levels and 32 MiB per
+updates share a bound of 256 regular files, 64 directories (including the package root), 10 nested levels and 32 MiB per
 package; excessive, unsafe, linked or incomplete trees fail closed. Resources are downloaded
 from commit-pinned raw URLs and verified against Git blob hashes before publication. A locally
 linked Skill keeps its own ID and existing files; the recorded origin revision describes those
