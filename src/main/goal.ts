@@ -471,6 +471,8 @@ interface GoalReplyObligation {
   /** A verified Goal (not Loop) STOP decision, durable before queued work may be released. */
   goalCompletedAt?: number;
   goalCompletionRevision?: string;
+  /** Gemini's acknowledged native continuation: exact retry receipt, not a new Send grant. */
+  geminiAck?: { token: string; clientId: string };
   /** Only the deliberate user activation setter may grant this exemption. */
   explicitActivation?: true;
   /** Exact source turn captured before its silence grant retired. Pro also requires opt-in. */
@@ -585,6 +587,10 @@ export function restoreGoalReplies(snapshot: GoalRepliesSnapshot | null): void {
       ...(raw.explicitActivation === true ? { explicitActivation: true } : {}),
       ...(Number.isSafeInteger(raw.goalCompletedAt) && raw.goalCompletedAt! > 0 ? { goalCompletedAt: raw.goalCompletedAt } : {}),
       ...(typeof raw.goalCompletionRevision === 'string' && /^[a-f0-9]{64}$/.test(raw.goalCompletionRevision) ? { goalCompletionRevision: raw.goalCompletionRevision } : {}),
+      ...(raw.state === 'handled' && isGeminiConversationId(raw.conversationId) &&
+        typeof raw.geminiAck?.token === 'string' && /^goal-[a-z0-9-]{1,100}$/.test(raw.geminiAck.token) &&
+        typeof raw.geminiAck.clientId === 'string' && raw.geminiAck.clientId.length > 0 && raw.geminiAck.clientId.length <= 100
+        ? { geminiAck: { token: raw.geminiAck.token, clientId: raw.geminiAck.clientId } } : {}),
       eventSeq: raw.eventSeq,
       acceptedAt: raw.acceptedAt,
       state: raw.state
@@ -1806,9 +1812,25 @@ export async function ackGoalDraftNow(
   token: string,
   clientId?: string
 ): Promise<boolean> {
+  const reply = goalReplies.get(conversationId);
+  const draft = drafts.get(conversationId);
+  const gemini = isGeminiConversationId(conversationId) && typeof clientId === 'string' && !!clientId;
+  // A crash after the ACK write but before the page records its already-sent
+  // message destroys the in-memory draft. Only its exact handled tombstone can
+  // acknowledge the same token again, and never if a newer obligation exists.
+  if (gemini && reply?.state === 'handled' && reply.geminiAck?.token === token &&
+      reply.geminiAck.clientId === clientId) {
+    await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
+    return goalReplies.get(conversationId) === reply;
+  }
   const acknowledged = ackGoalDraft(conversationId, token, clientId);
-  if (acknowledged) await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
-  return acknowledged;
+  if (!acknowledged) return false;
+  if (gemini && reply?.state === 'handled' && draft?.stage === 'ready' &&
+      draft.turnId === reply.turnId && draft.sessionId === reply.sessionId &&
+      draft.token === token && draft.clientId === clientId && goalReplies.get(conversationId) === reply)
+    reply.geminiAck = { token, clientId };
+  await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
+  return !gemini || !reply || goalReplies.get(conversationId) === reply;
 }
 
 /**

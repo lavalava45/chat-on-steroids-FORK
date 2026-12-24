@@ -4425,3 +4425,27 @@ describe('how long a Goal or Loop draft may take', () => {
     } finally { await saveConfig(config); }
   });
 });
+
+it('Gemini repeats only the exact durable Goal delivery ACK after a COS restart', async () => {
+  const conversationId = 'gemini-1234567890abcdef', turnId = 'g-durable-gemini-ack';
+  const session = await createSession({ conversationId });
+  await goal.setGoalSwitchNow(conversationId, 'goal', true);
+  await appendEvent(session.id, { source: 'extension', time: 1000, kind: 'user_message', message: { text: 'Fix a bug', chars: 9, truncated: false } });
+  await goal.acceptGoalReplyNow({ conversationId, sessionId: session.id, replyId: 'final-ack', turnId, eventSeq: 1, blocked: false });
+  globalThis.fetch = vi.fn(async () => decision('continue', 'Check the remaining work'));
+  goal.startGoalDraft({ conversationId, sessionId: session.id, turnId, clientId: '17' });
+  const draft = await settled(conversationId);
+  expect(draft.stage).toBe('ready');
+  expect(await goal.ackGoalDraftNow(conversationId, draft.token, '17')).toBe(true);
+  const { readDurable } = await import('../src/main/durable.js');
+  const saved = await readDurable<import('../src/main/goal.js').GoalRepliesSnapshot>(goal.GOAL_REPLIES_STATE);
+  expect(saved).not.toBeNull();
+  goal.resetGoalStateForTests();
+  goal.restoreGoalReplies(saved);
+  expect(await goal.ackGoalDraftNow(conversationId, draft.token, '18')).toBe(false);
+  expect(await goal.ackGoalDraftNow(conversationId, 'wrong-token', '17')).toBe(false);
+  expect(await goal.ackGoalDraftNow(conversationId, draft.token, '17')).toBe(true);
+  expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
+  await goal.acceptGoalReplyNow({ conversationId, sessionId: session.id, replyId: 'next', turnId: 'next-turn', eventSeq: 2, blocked: false, handledOnly: true });
+  expect(await goal.ackGoalDraftNow(conversationId, draft.token, '17')).toBe(false);
+});

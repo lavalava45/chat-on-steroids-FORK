@@ -125,9 +125,13 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     if (!tab || !isGeminiUrl(tab.url)) return { ok: false, error: 'wrong_provider' };
+    const cid = geminiConversationFromUrl(tab.url);
+    if (message.detail === 'gemini-response-error' && (!cid || cid !== message.conversationId || !ownsDocument(source)))
+      return { ok: false, error: 'wrong_chat' };
     return call('/input/fail', {
       method: 'POST',
-      body: JSON.stringify({ id: message.id, owner: message.owner, error: message.error })
+      body: JSON.stringify({ id: message.id, owner: message.owner, error: message.error,
+        ...(message.detail === 'gemini-response-error' ? { detail: message.detail, conversationId: cid } : {}) })
     });
   },
   async gemini_events(message, _sender, source) {

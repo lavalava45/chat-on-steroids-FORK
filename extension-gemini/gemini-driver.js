@@ -184,9 +184,51 @@
     if (typeof active.baselineSectionCount === 'number' && state.sectionCount <= active.baselineSectionCount) {
       return false;
     }
-    if (expectedPrefix && !dom.hasUserEcho(document, expectedPrefix)) {
-      return false;
+    // The newest native response must belong to the exact adjacent COS query,
+    // not simply follow some matching query elsewhere in the transcript.
+    if (state.prevRole !== 'user-query') return false;
+    return ownsLatestQuery(state);
+  }
+
+  function ownsLatestQuery(state) {
+    if (!active || !state.userQueryCount ||
+        (typeof active.baselineUserQueryCount === 'number' && state.userQueryCount <= active.baselineUserQueryCount)) return false;
+    if (active.purpose === 'decision' && typeof active.decisionText === 'string')
+      return dom.hasNewExactUserEcho(document, active.decisionText, state.userQueryCount - 1);
+    const prefix = active.lastConfirmedPrefix || active.echoPrefix;
+    return Boolean(prefix && state.lastUserText.startsWith(prefix));
+  }
+
+  // A native error can precede the first model-response element. Give that
+  // opening a stable synthetic generation only for its own confirmed query.
+  async function reportOwnedNativeError(cid, state) {
+    const ctx = active;
+    if (!ctx?.ackDone || state.generating || !state.errorBanner || !ownsLatestQuery(state) ||
+        !['user-query', 'model-response'].includes(state.lastRole) ||
+        (state.lastRole === 'model-response' && state.prevRole !== 'user-query')) return false;
+    if (ctx.purpose === 'decision') {
+      const result = unwrap(await send('gemini_fail', { id: ctx.inputId, owner,
+        conversationId: cid, detail: 'gemini-response-error', error: state.errorBanner }));
+      if (result.ok && result.data?.ok === true && active === ctx) { active = null; saveState(); }
+      return true;
     }
+    if (!cid) return false;
+    const nativeTurnId = state.lastRole === 'model-response' ? state.lastTurnId : null;
+    const currentTurnId = ctx.activeTurnId && ctx.activeTurnId !== ctx.baselineTurnId && !handledTurns.has(ctx.activeTurnId)
+      ? ctx.activeTurnId : null;
+    if (currentTurnId && nativeTurnId && currentTurnId !== nativeTurnId) return false;
+    const turnId = nativeTurnId || currentTurnId ||
+      ('gemini-error-' + ctx.inputId + '-' + (ctx.baselineTurnId || 'opening')).slice(0, 100);
+    if ((!ctx.turnStarted || ctx.activeTurnId !== turnId) && !await emitTurnStart(cid, turnId)) return true;
+    const latest = dom.turnState(document);
+    if (active !== ctx || dom.geminiConversationIdFromUrl(location.href) !== cid || latest.generating ||
+        latest.errorBanner !== state.errorBanner || latest.lastRole !== state.lastRole ||
+        latest.lastTurnId !== state.lastTurnId || !ownsLatestQuery(latest)) return true;
+    const recorded = unwrap(await send('gemini_events', { conversationId: cid, events: [
+      { kind: 'chat_error', turnId, text: state.errorBanner, recoverable: false, time: Date.now() },
+      { kind: 'turn_end', turnId, outcome: 'failed', detail: state.errorBanner, time: Date.now() }
+    ] }));
+    if (recorded.ok && active === ctx) { handledTurns.add(turnId); active = null; saveState(); }
     return true;
   }
 
@@ -203,6 +245,18 @@
     return !currentTurn || stopId === currentTurn;
   }
 
+  const clickedStopControls = new WeakSet();
+  function clickOwnedStop(state, allowUnhydrated = false) {
+    const expected = active?.stopRequestedTurnId || active?.activeTurnId;
+    if (state.lastTurnId ? (!expected || expected !== state.lastTurnId) :
+        !(ownsLatestQuery(state) || (allowUnhydrated && expected && !state.lastRole))) return;
+    const stopBtns = dom.stopButtons(document);
+    if (stopBtns.length === 1 && !clickedStopControls.has(stopBtns[0])) {
+      clickedStopControls.add(stopBtns[0]);
+      stopBtns[0].click();
+    }
+  }
+
   function haltForStop(requestedTurnId = null) {
     if (active) {
       active.stopped = true;
@@ -210,8 +264,7 @@
       active.lastError = 'stopped_by_cos';
       saveState();
     }
-    const stopBtns = dom.stopButtons(document);
-    if (stopBtns.length === 1) stopBtns[0].click();
+    clickOwnedStop(dom.turnState(document), true);
   }
 
   async function acknowledgeSettledStop(cid) {
@@ -270,7 +323,7 @@
         const digest = packet.text === undefined ? null : Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',
           new TextEncoder().encode(packet.text))), b => b.toString(16).padStart(2, '0')).join('');
         const result = unwrap(await send('gemini_upload_result', { conversationId: cid, inputId: ctx.inputId,
-          ...(isInput ? { kind: packet.kind, ...(isBatch ? { count: packet.count, includePrompt: !!packet.filename } : {}) } : { turnId, callIds: ctx.pendingCalls.map(c => c.callId) }),
+          ...(isInput ? { kind: packet.kind, ...(isBatch ? { count: packet.count, includePrompt: !!packet.filename } : {}) } : { turnId, callIds: packet.callIds ?? ctx.pendingCalls.map(c => c.callId) }),
           owner, digest, filename: packet.filename }));
         if (!result.ok) throw new Error(result.error || 'gemini_native_upload_failed');
         if (isBatch) {
@@ -348,6 +401,7 @@
     active.pendingResult = false;
     active.resultDeliveryPending = false;
     active.pendingCalls = [];
+    active.recoveryNotice = null;
     active.pendingFormatError = null;
     active.resultEchoPrefix = null;
     active.resultFilename = null;
@@ -448,7 +502,11 @@
     }
 
     const recovered = [];
+    const skipped = [];
     for (const c of callIds) {
+      // Only a new record explicitly marked false proves the dispatch barrier
+      // was never crossed. Missing/legacy receipts are not replay authority.
+      if (c.attempted === false) { skipped.push(c.callId); continue; }
       const res = unwrap(await send('gemini_tool_step', {
         action: 'recover',
         conversationId: cid,
@@ -462,6 +520,14 @@
         active.uncertain = true;
         active.lastError = status || res.error || 'recover_failed';
         saveState();
+        if (active.recoveryNotice !== active.lastError && ['missing','pruned','uncertain','corrupt'].includes(status)) {
+          const notice = unwrap(await send('gemini_events', { conversationId: cid, events: [{
+            kind: 'page_tool', turnId: active.pendingTurnId, messageId: 'gemini-recovery:' + active.pendingTurnId,
+            activeNow: false, time: Date.now(), text: 'Gemini batch recovery blocked: receipt ' + c.callId +
+              ' is ' + status + '. Confirmed receipts retained; no possibly executed command will be replayed.'
+          }] }).catch(() => null));
+          if (notice.ok) { active.recoveryNotice = active.lastError; saveState(); }
+        }
         return true;
       }
       recovered.push({ callId: c.callId, tool: res.data.tool, surface: res.data.surface, result: res.data.result });
@@ -473,6 +539,11 @@
     }
 
     const pkt = dom.formatToolResultsPacket(active.tag, active.inputId, active.pendingTurnId, recovered);
+    if (skipped.length) {
+      pkt.inline += '\nRecovery: the following planned calls were not dispatched: ' + JSON.stringify(skipped) +
+        '. They have no results. Reassess only those calls if still needed; do not repeat confirmed calls.';
+      if (pkt.packet) pkt.packet.callIds = recovered.map(c => c.callId);
+    }
     if (dom.hasResultEcho(document, pkt.prefix, pkt.packet?.filename)) {
       clearPendingResultAfterConfirmedEcho(active.pendingTurnId, pkt.prefix);
       return true;
@@ -678,7 +749,14 @@
       }
 
       // If previously uncertain only due to unconfirmed delivery, allow passive hydration to resolve it.
-      if (active && active.stopped) { await acknowledgeSettledStop(cid); return; }
+      if (active && active.stopped) {
+        // Stop can arrive before Gemini mounts its native control. The same
+        // exact pending request may click it when it appears; never another turn.
+        if (cid && dom.stopButtons(document).length && await isStopRequested(cid, active.stopRequestedTurnId || active.activeTurnId) === true)
+          clickOwnedStop(dom.turnState(document));
+        await acknowledgeSettledStop(cid);
+        return;
+      }
       if (active?.preparationFailed) {
         const ctx = active;
         const retryable = ['gemini_upload_control_unavailable', 'gemini_file_chooser_unconfirmed', 'gemini_upload_transport_unavailable',
@@ -891,6 +969,8 @@
       }
       const boundCid = active.conversationId || cid;
 
+      if (await reportOwnedNativeError(boundCid, state)) return;
+
       // 5. Decision/Goal helper mode: wait for strictly FRESH settled response; NEVER dispatch tools.
       if (active.purpose === 'decision') {
         if (!state.settled || !isFreshModelResponse(state)) return;
@@ -929,7 +1009,13 @@
         if (!started) return;
       }
 
-      if (!state.settled || handledTurns.has(state.lastTurnId)) return;
+      const sameOwnedResponse = () => {
+        const latest = dom.turnState(document);
+        return dom.geminiConversationIdFromUrl(location.href) === boundCid &&
+          latest.lastTurnId === state.lastTurnId && latest.lastText === state.lastText &&
+          latest.settled && !latest.generating && !latest.errorBanner && isFreshModelResponse(latest);
+      };
+      if (!state.settled || handledTurns.has(state.lastTurnId) || !sameOwnedResponse()) return;
 
       const env = dom.parseToolEnvelope(state.lastText, active.tag, state.lastTurnId, state.codeTexts);
       if (env.kind === 'invalid') {
@@ -937,6 +1023,7 @@
         const pkt = formatCorrectionPacket(active.tag, state.lastTurnId, reason);
         if (!pkt) return;
         if (await isStopRequested(boundCid, state.lastTurnId)) { haltForStop(); return; }
+        if (!sameOwnedResponse()) return;
         const count = Number.isInteger(active.formatErrorCount) ? active.formatErrorCount : 0;
         // Do not let repeated malformed responses consume quota in an endless
         // loop. Two consecutive corrections suffice; then expose a failed turn.
@@ -966,7 +1053,8 @@
         active.formatErrorCount = 0;
         // Persist pending intent BEFORE dispatching the first tool call so reload never re-executes.
         active.pendingTurnId = state.lastTurnId;
-        active.pendingCalls = env.calls.map(c => ({ callId: c.callId, tool: c.tool, surface: c.surface }));
+        active.pendingCalls = env.calls.map(c => ({ callId: c.callId, tool: c.tool, surface: c.surface, attempted: false }));
+        active.recoveryNotice = null;
         active.pendingResult = true;
         active.resultEchoPrefix = null;
         active.resultDeliveryPending = false;
@@ -985,6 +1073,17 @@
             return;
           }
 
+          if (!sameOwnedResponse()) {
+            active.uncertain = true;
+            active.lastError = 'gemini_source_turn_changed_mid_batch';
+            saveState();
+            return;
+          }
+          // Persist the per-call admission boundary before crossing it. After
+          // reload later entries can be reported as never dispatched, not unknown.
+          const intent = active.pendingCalls.find(c => c.callId === call.callId);
+          intent.attempted = true;
+          if (!saveState()) { intent.attempted = false; active.uncertain = true; active.lastError = 'gemini_local_intent_not_saved'; return; }
           const out = unwrap(await send('gemini_tool_step', {
             action: 'dispatch',
             conversationId: boundCid,
@@ -1062,6 +1161,7 @@
           haltForStop();
           return;
         }
+        if (!sameOwnedResponse()) return;
         const finalText = env.kind === 'finish' ? env.report : env.text;
         const ev = unwrap(await send('gemini_events', {
           conversationId: boundCid,

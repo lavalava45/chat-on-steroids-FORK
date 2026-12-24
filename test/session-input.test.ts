@@ -2516,6 +2516,25 @@ it('binds decision helper provenance from exact ACK and restores it from the dur
   expect(bindHelper).toHaveBeenCalledWith('exact-helper-chat', sessionId);
 });
 
+it('fails only the exact acknowledged Gemini helper on native generation error', async () => {
+  const { failGeminiDecisionResponse } = await import('../src/main/session/input.js');
+  const controller = new AbortController();
+  const cid = 'gemini-11223344aabbccdd';
+  const answer = requestBrowserDecision('Plan this', controller.signal, { provider: 'gemini' });
+  const rejection = expect(answer).rejects.toThrow('Gemini response failed: Native error');
+  await vi.waitFor(async () => expect(await listInputs()).toHaveLength(1));
+  const row = (await listInputs())[0]!;
+  expect(await claimBrowserInput(row.id, 'helper-page', null)).not.toBeNull();
+  expect(await failGeminiDecisionResponse(row.id, 'helper-page', cid, 'Native error')).toBe(false);
+  expect(await acknowledgeBrowserInput(row.id, 'helper-page', cid)).toBe(true);
+  expect(await failGeminiDecisionResponse(row.id, 'wrong-owner', cid, 'Native error')).toBe(false);
+  expect(await failGeminiDecisionResponse(row.id, 'helper-page', 'gemini-aabbccdd11223344', 'Native error')).toBe(false);
+  expect(await failGeminiDecisionResponse(row.id, 'helper-page', cid, 'Native error')).toBe(true);
+  await rejection;
+  expect(await failGeminiDecisionResponse(row.id, 'helper-page', cid, 'Native error')).toBe(true);
+  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed', conversationId: cid });
+});
+
 describe('Astra delivery boundaries and stacked direct input', () => {
   it('maps active Astra after-turn to finish durably and preserves original retry identity', async () => {
     binding.activeTurnId = 'active-astra';

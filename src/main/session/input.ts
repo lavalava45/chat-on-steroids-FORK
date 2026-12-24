@@ -3593,6 +3593,24 @@ export function failInputsForDeletedConversation(conversationId: string): Promis
 // The browser is an alternative decision transport, using this same exclusive outbox.
 // A timeout cancels authority; late answers cannot become messages in the source chat.
 const decisionWaiters = new Map<string, { resolve: (text: string) => void; reject: (reason: unknown) => void; publish?: (text: string) => void }>();
+/** The accepted Gemini helper prompt failed during generation, not delivery.
+ * Retire only its exact decision receipt, never an ordinary user input. */
+export function failGeminiDecisionResponse(id: string, owner: string, conversationId: string, error: string): Promise<boolean> {
+  return serial(async () => {
+    if (!isGeminiConversationId(conversationId) || !owner) return false;
+    const current = await load();
+    const row = current.find(entry => entry.id === id && entry.owner === owner &&
+      entry.provider === 'gemini' && entry.purpose === 'decision' && entry.conversationId === conversationId);
+    const reason = ('Gemini response failed: ' + error).slice(0, 200);
+    if (row?.state === 'failed' && row.error === reason) return true;
+    if (!row || row.state !== 'decision') return false;
+    await commit(current.map(entry => entry === row ? { ...entry, state: 'failed', error: reason } : entry));
+    decisionWaiters.get(id)?.reject(new Error('goal_browser_send_failed: ' + reason));
+    decisionWaiters.delete(id);
+    return true;
+  });
+}
+
 /** Presentation only, fenced by the same exact decision claim as its eventual answer. */
 export function publishBrowserDecision(id: string, owner: string, conversationId: string | null, text: string): Promise<boolean> {
   return serial(async () => {

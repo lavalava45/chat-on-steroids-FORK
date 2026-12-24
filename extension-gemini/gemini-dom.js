@@ -147,12 +147,13 @@
     return /^[a-zA-Z0-9 ._-]{1,80}$/.test(text) ? text : null;
   }
 
-  function errorBanner(doc) {
-    const node = doc.querySelector(
+  function errorBanner(doc, afterQuery = null) {
+    const nodes = [...doc.querySelectorAll(
       '[role="alert"][data-test-id*="error" i],[data-test-id="response-error"],.error-banner'
-    );
-    if (!node || !isVisible(node)) return null;
-    const text = norm(node.innerText ?? node.textContent ?? '');
+    )].filter(node => isVisible(node) && (!afterQuery ||
+      (!afterQuery.contains(node) && (afterQuery.compareDocumentPosition(node) & 4))));
+    const node = nodes.at(-1);
+    const text = norm(node?.innerText ?? node?.textContent ?? '');
     return text ? text.slice(0, 400) : null;
   }
 
@@ -202,7 +203,7 @@
       settled: lastRole === 'model-response' && isTurnSettled(doc, last),
       generating,
       modelLabel: modelLabel(doc),
-      errorBanner: errorBanner(doc)
+      errorBanner: userQueries.length ? errorBanner(doc, userQueries.at(-1)) : null
     };
   }
 

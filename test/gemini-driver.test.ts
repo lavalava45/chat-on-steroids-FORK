@@ -1591,3 +1591,82 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.wake(close)).toMatchObject({ safe: false });
   });
 });
+
+describe('Gemini independent audit regressions', () => {
+  const url='https://gemini.google.com/app/aaaa1111bbbb2222';
+  const user=(text:string)=>'<section data-test-id="user-query"><div data-testid="user-prompt-content">'+text+'</div></section>';
+  const model=(id:string,text:string,status='settled')=>'<section data-test-id="model-response" data-turn-status="'+status+'"><div data-model-response-turn-id="'+id+'">'+text+'</div></section>';
+  const html=(body:string)=>'<!doctype html><body>'+BASE_COMPOSER+body+'</body>';
+  const init=(extra:Record<string,unknown>={}):StoredState=>({owner:'gem-owner-1',handledTurns:[],active:{inputId:INPUT_ID,conversationId:CID_A,purpose:'user',tag:TAG,echoPrefix:'COS-TASK '+TAG,baselineSectionCount:0,baselineUserQueryCount:0,baselineTurnId:null,sentEcho:true,ackDone:true,turnStarted:false,pendingResult:false,uncertain:false,stopped:false,...extra}});
+  const ok=(data:Record<string,unknown>={ok:true})=>({ok:true,status:200,data});
+  const eventsOf=(drv:ReturnType<typeof mountDriver>)=>drv.calls.filter(c=>c.type==='gemini_events').flatMap(c=>c.payload.events as Record<string,unknown>[]);
+  it('A1: never dispatch a later native question under the old input',async()=>{
+    const envelope='COS-TOOL-CALL '+TAG+' {"tool":"read","args":{"paths":["/unrelated"]},"callId":"call_wrong"}';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model('old','original answer')+user('unrelated native question')+model('wrong','```json\n'+envelope+'\n```')), initialState:init(),onSendClick:appendUser,onMessage(type,payload){
+      if(type==='gemini_tool_step'&&payload.action==='dispatch')return ok({ok:true,tool:'read',surface:'core',result:{content:[{type:'text',text:'mock result'}]}});
+      return ok();
+    }});
+    await drv.flush(30);
+    expect(drv.calls.filter(c=>c.type==='gemini_tool_step'&&c.payload.action==='dispatch')).toHaveLength(0);
+  });
+    it('A1: native question arriving while turn_start is in flight fences dispatch',async()=>{
+    const turn='r_race', envelope='COS-TOOL-CALL '+TAG+' {"tool":"read","args":{"paths":["/original"]},"callId":"call_race"}';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'```json\n'+envelope+'\n```')),initialState:init(),onMessage(type,payload,doc){
+      if(type==='gemini_events' && (payload.events as Record<string,unknown>[]).some(e=>e.kind==='turn_start')){
+        appendUser(doc,'A new personal question'); appendModel(doc,'r_personal','Unrelated response');
+      }
+      return ok();
+    }});
+    await drv.flush(20); await drv.runNextTick(20);
+    expect(drv.calls.filter(c=>c.type==='gemini_tool_step'&&c.payload.action==='dispatch')).toHaveLength(0);
+  });
+  it('A3: old error does not mark the next exact native query failed',async()=>{
+    const drv=mountDriver({url,html:html(user('old')+'<div data-test-id="response-error">Old error</div>'+user('COS-TASK '+TAG+' original')+model('r_good','COS-FINISH '+TAG+' success')),initialState:init(),onMessage:()=>ok()});
+    await drv.flush(20); await drv.runNextTick(20);
+    expect(eventsOf(drv).filter(e=>e.kind==='turn_end'&&e.outcome==='failed')).toHaveLength(0);
+    expect(eventsOf(drv).filter(e=>e.kind==='turn_end'&&e.outcome==='completed')).toHaveLength(1);
+  });
+  it('A3: helper native error reports its exact claim without executing tools',async()=>{
+    const drv=mountDriver({url,html:html(user('Plan this')+'<div data-test-id="response-error">Native error</div>'),initialState:init({purpose:'decision',decisionText:'Plan this'}),onMessage:()=>ok()});
+    await drv.flush(20); await drv.runNextTick(20);
+    expect(drv.calls.filter(c=>c.type==='gemini_fail').map(c=>c.payload)).toEqual([expect.objectContaining({id:INPUT_ID,owner:'gem-owner-1',conversationId:CID_A,detail:'gemini-response-error'})]);
+    expect(drv.calls.filter(c=>c.type==='gemini_tool_step')).toHaveLength(0);
+  });
+it('A2: return confirmed partial results and identify commands never dispatched',async()=>{
+    const turn='r_partial';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'two calls')),initialState:init({activeTurnId:turn,pendingTurnId:turn,pendingResult:true,resultDeliveryPending:false,pendingCalls:[{callId:'first',tool:'read',surface:'core',attempted:true},{callId:'second',tool:'read',surface:'core',attempted:false}],uncertain:true}),onSendClick:appendUser,onMessage(type,payload){
+      if(type==='gemini_tool_step'&&payload.action==='recover') return ok(payload.callId==='first'?{status:'completed',tool:'read',surface:'core',result:{content:[{type:'text',text:'saved'}]}}:{status:'missing'});
+      return ok();
+    }});
+    await drv.flush(20); await drv.runNextTick(20); await drv.runNextTick(20);
+    expect(drv.calls.filter(c=>c.type==='gemini_tool_step'&&c.payload.callId==='second')).toHaveLength(0);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.clickedSends[0]).toContain('second');
+    expect(drv.clickedSends[0]).toContain('not dispatched');
+    expect(drv.readState()?.active?.pendingResult).toBe(false);
+    expect(drv.calls.filter(c=>c.type==='gemini_tool_step'&&c.payload.action==='dispatch')).toHaveLength(0);
+  });
+  it('A3: native error without response reaches COS as a terminal failure',async()=>{
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+'<div data-test-id="response-error">Rate limit reached</div>'),initialState:init(),onMessage:()=>ok()});
+    await drv.flush(20); await drv.runNextTick(20); await drv.runNextTick(20);
+    expect(eventsOf(drv).filter(e=>e.kind==='turn_end'&&e.outcome==='failed')).toHaveLength(1);
+    expect(drv.readState()?.active).toBeNull();
+  });
+  it('A4: rejected Goal ACK stays fenced rather than attempting another Send',async()=>{
+    const turn='r_goal_source',token='goal-token',prefix='COS-GOAL '+TAG+' '+token;
+    const drv=mountDriver({url,html:html(model(turn,'done')+user(prefix+' continue')+model('r_goal_new','new result')),initialState:init({goalAwaiting:{turnId:turn,prefix,token,reply:'continue',echoBaseline:0}}),onMessage:type=>type==='gemini_goal_ack'?ok({acknowledged:false}):ok()});
+    await drv.flush(20); await drv.runNextTick(20); await drv.runNextTick(20);
+    expect(drv.calls.filter(c=>c.type==='gemini_goal_ack').length).toBeGreaterThanOrEqual(2);
+    expect(drv.readState()?.active?.goalAwaiting).toMatchObject({token});
+    expect(eventsOf(drv).filter(e=>e.turnId==='r_goal_new')).toHaveLength(0);
+  });
+  it('A5: Stop requested before the button appears clicks the late matching control once',async()=>{
+    const turn='r_stop_late';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'working','streaming')),initialState:init({turnStarted:true,activeTurnId:turn}),onMessage:type=>type==='gemini_activity'?ok({stopTurn:{turnId:turn}}):ok()});
+    await drv.flush(20);
+    expect(drv.readState()?.active?.stopped).toBe(true);
+    const stop=drv.doc.createElement('button'); stop.setAttribute('data-test-id','stop-button');stop.textContent='Stop';drv.doc.body.appendChild(stop);
+    await drv.runNextTick(20); await drv.runNextTick(20);
+    expect(drv.clickedStops).toHaveLength(1); expect(eventsOf(drv).filter(e=>e.kind==='turn_end')).toHaveLength(0);
+  });
+});
