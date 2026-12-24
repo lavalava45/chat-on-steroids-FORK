@@ -56,6 +56,24 @@ describe('native Gemini exact result upload', () => {
     expect(s.send.mock.calls.some(([method]) => method === 'Input.dispatchMouseEvent' || method === 'DOM.setFileInputFiles')).toBe(false);
     expect(s.cleanup).toHaveBeenCalledTimes(1);
   });
+  it('opens the exact file menu by trusted keyboard input when a background tab has no usable coordinates', async () => {
+    const s = setup(null);
+    let menuOpen = false;
+    s.probe.mockImplementation(async (stage: string) => {
+      if (stage === 'open-dom') { menuOpen = true; return { safe: true, clicked: true }; }
+      if (stage === 'file-focus' && menuOpen) return { safe: true, focused: true };
+      return { safe: true };
+    });
+    let listener: Listener | undefined;
+    s.chrome.debugger.onEvent.addListener.mockImplementation(fn => { listener = fn; });
+    s.send.mockImplementation(async (method, params) => {
+      if (method === 'Input.dispatchKeyEvent' && params.type === 'keyDown' && params.key === 'Enter')
+        listener?.({ tabId: 7 }, 'Page.fileChooserOpened', { backendNodeId: 88 });
+    });
+    await s.run();
+    expect(s.send).toHaveBeenCalledWith('DOM.setFileInputFiles', { backendNodeId: 88, files: ['owned-result.txt'] });
+    expect(s.send.mock.calls.some(([method]) => method === 'Input.dispatchMouseEvent')).toBe(false);
+  });
 });
 
 describe('Gemini upload rendering custody', () => {

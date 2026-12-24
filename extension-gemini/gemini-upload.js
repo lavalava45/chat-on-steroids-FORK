@@ -15,15 +15,28 @@ export async function uploadGeminiResult(chrome, tabId, file, send, guard, clean
     await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1, clickCount: 1 });
     await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 });
   };
+  const activateFileMenu = async () => {
+    const menu = await probe('file');
+    if (menu?.safe && menu.point) { await click(menu.point); return true; }
+    // A background renderer can have a zero-sized viewport. Its exact native
+    // menu item still accepts focus and keyboard activation without coordinates.
+    if (!(await guard())) throw new Error('gemini_upload_ownership_changed');
+    const focused = await probe('file-focus');
+    if (!focused?.safe || focused.focused !== true) return false;
+    armed = true;
+    const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+    await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
+    await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
+    return true;
+  };
   chrome.debugger.onEvent.addListener(onEvent);
   try {
     await send('Page.enable', {});
     await send('Page.setInterceptFileChooserDialog', { enabled: true });
     // A pre-Send recovery may find the exact native menu already open. Never
     // toggle that menu closed before trying its exposed file-upload control.
-    const openMenu = await probe('file');
-    if (openMenu?.safe && openMenu.point) await click(openMenu.point);
-    else {
+    let activated = await activateFileMenu();
+    if (!activated) {
       if (!(await guard())) throw new Error('gemini_upload_ownership_changed');
       armed = true;
       const opened = await probe('open-dom');
@@ -31,10 +44,10 @@ export async function uploadGeminiResult(chrome, tabId, file, send, guard, clean
     }
     // Never choose an arbitrary pre-existing input[type=file]. A fresh file
     // chooser event is the authority, including when the menu inserts inputs.
-    for (let i = 0; i < 20 && !chooser; i++) {
+    for (let i = 0; i < 20 && !chooser && !activated; i++) {
       if (!(await guard())) throw new Error('gemini_upload_ownership_changed');
-      const menu = await probe('file');
-      if (menu?.safe && menu.point) { await click(menu.point); break; }
+      activated = await activateFileMenu();
+      if (activated) break;
       await sleep(100);
     }
     for (let i = 0; i < 30 && !chooser; i++) {

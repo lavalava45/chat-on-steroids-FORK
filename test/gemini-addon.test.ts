@@ -17,6 +17,19 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
+  it.each(['unique-discarded','duplicate','sending','navigated','frozen','healthy'])('wakes only a unique discarded queued Gemini tab (%s)',async scenario=>{
+    const f=fixture();
+    f.tabs.set(1,{id:1,url:gem,status:scenario==='healthy'?'complete':'unloaded',discarded:scenario!=='healthy',frozen:scenario==='frozen'});
+    if(scenario==='duplicate')f.tabs.set(2,{id:2,url:gem,status:'unloaded',discarded:true});
+    if(scenario==='navigated')f.chrome.tabs.get.mockResolvedValue({...f.tabs.get(1),url:'https://gemini.google.com/app/another12345'});
+    f.payload.inputs=[{id:INPUT,provider:'gemini',conversationId:G}];
+    f.payload.inputOpeningIds=[INPUT];
+    f.payload.inputSendingIds=scenario==='sending'?[INPUT]:[];
+    await f.addon.pump();
+    await f.addon.pump();
+    expect(f.chrome.tabs.reload).toHaveBeenCalledTimes(scenario==='unique-discarded'?1:0);
+    expect(f.chrome.tabs.create).not.toHaveBeenCalled();
+  });
   it.each(['one-chat','two-chats','one-opening','duplicate-opening'])('checks send custody for %s',async scenario=>{
     const f=fixture(), opening='https://gemini.google.com/app?cos-input='+INPUT;
     const url=scenario.includes('opening')?opening:gem;

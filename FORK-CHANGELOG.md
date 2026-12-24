@@ -1,5 +1,11 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Gemini background upload and discarded-tab recovery
+
+- Live package-2 audit executed the first read successfully, but the browser retained the 367,798-character receipt before Send: the unique native upload menu was outside a zero-sized background viewport. Add a guarded keyboard activation of the exact focused native file menu item if no hit-tested point exists; retain fresh chooser, receipt and Send custody. Never guess a file input or re-execute a completed tool.
+- Restore only an existing unique discarded Gemini conversation tab for an offered non-sending input, after fresh tab and election checks. Do not open a duplicate, reload a live/frozen or navigated tab, or reclaim an uncertain send.
+- Two fail-first regressions reproduced; six targeted suites pass 129 tests. Real Chrome upload and the complete audit remain to be qualified. Stock Companion unchanged.
+
 ## 2026-12-24 — Live Gemini native code viewer regression
 
 - The live audit reached Gemini, but three correctly formatted exclusive tool calls were rejected as call_with_prose because the native download and copy button icon text appeared in innerText. Only a structurally proven sole code block with precisely recognized viewer chrome now projects its exact code bytes; surrounding prose still fails closed. Reproduced before the fix; 115 focused Gemini tests pass. Live retest pending; stock ChatGPT Companion unchanged.

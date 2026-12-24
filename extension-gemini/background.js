@@ -25,7 +25,7 @@ const providerRow = row => uuid(row?.id) && row.provider === 'gemini' && (!row.c
 export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.WebSocket) {
   const activeTabs = createActiveTabs(chrome);
   let options, loading, port, socket, socketPort, pumpFlight, pumpAgain = false, pairing, discovery, connectionEpoch = 0;
-  const docs = new Map(), retired = new Map(), queues = new Map(), revisions = new Map();
+  const docs = new Map(), retired = new Map(), queues = new Map(), revisions = new Map(), discardedWakes = new Map();
   let elections = {}, stateSaved = Promise.resolve(), electionSaved = Promise.resolve();
   const KEY = 'cosGeminiAddon';
   const stamp = fetcher(chrome.runtime.getURL('build-stamp.txt')).then(r => r.text()).then(s => s.trim()).catch(() => '');
@@ -161,7 +161,7 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     const current = await chrome.tabs.get(tab.id).catch(() => null);
     if (proof?.safe === true && (message.type !== 'clf-close-temporary-planner' || proof.conversationId === row.conversationId) && ownsDocument(source) && current && current.url === tab.url && !current.pendingUrl && !current.pinned && !current.incognito && matches(row,current)) await chrome.tabs.remove(tab.id);
   }
-  async function deliver(row, list, background) {
+  async function deliver(row, list, background, allowWake = false) {
     if (!providerRow(row)) return;
     const candidates = list.filter(tab => matches(row,tab) && !tab.incognito);
     if (row.close) { await closeTerminal(row,candidates); return; }
@@ -199,6 +199,22 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
       if (!tab) return;
       elections[row.id]={tab:tab.id,stage:'ready'};await saveElections();
     } else if (!elected || elected.stage === 'creating') { elections[row.id]={tab:tab.id,stage:'ready'};await saveElections(); }
+    // Chrome can discard the exact existing chat: there is no document to
+    // receive the wake hint. Restore only that unique queued tab, never a new
+    // tab or a live/claimed Send. The driver must still prove custody after load.
+    if (tab.discarded === true) {
+      if (!allowWake || !row.conversationId || row.directTurn || row.recovery || tab.pendingUrl || tab.frozen || discardedWakes.get(row.id) === tab.id) return;
+      const epoch = connectionEpoch;
+      const current = await chrome.tabs.get(tab.id).catch(() => null);
+      const exact = (await chrome.tabs.query({url:GEMINI})).filter(t => matches(row,t) && !t.incognito);
+      if (epoch !== connectionEpoch || !options.token || options.disconnected || exact.length !== 1 || exact[0].id !== tab.id ||
+          !current || current.url !== tab.url || current.incognito || current.pendingUrl || current.frozen || current.discarded !== true ||
+          exact[0].discarded !== true || exact[0].pendingUrl || exact[0].frozen || elections[row.id]?.tab !== tab.id) return;
+      discardedWakes.set(row.id,tab.id);
+      await chrome.tabs.reload(tab.id).catch(()=>{discardedWakes.delete(row.id);});
+      return;
+    }
+    discardedWakes.delete(row.id);
     // The driver authorizes Send from the exact document; this message is only a wake hint.
     const source=await ownedSource(tab);
     if (source && !tab.pendingUrl) await tabReply(tab.id,{type:'clf-desktop-input',id:row.id,conversationId:row.conversationId??null},{documentId:source.documentId});
@@ -249,8 +265,8 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
         }
       }
     }
-    if(Array.isArray(data.inputOpeningIds)){const active=new Set(data.inputOpeningIds);for(const id of Object.keys(elections))if(!active.has(id))delete elections[id];await saveElections();}
-    for(const row of (data.inputs||[]).slice(0,50))await deliver(row,await chrome.tabs.query({url:GEMINI}),data.background===true).catch(()=>{});
+    if(Array.isArray(data.inputOpeningIds)){const active=new Set(data.inputOpeningIds);for(const id of Object.keys(elections))if(!active.has(id))delete elections[id];for(const id of discardedWakes.keys())if(!active.has(id))discardedWakes.delete(id);await saveElections();}
+    for(const row of (data.inputs||[]).slice(0,50))await deliver(row,await chrome.tabs.query({url:GEMINI}),data.background===true,Array.isArray(data.inputSendingIds)&&!data.inputSendingIds.includes(row.id)).catch(()=>{});
     for(const row of (data.repairs||[]).slice(0,40))await repair(row,await chrome.tabs.query({url:GEMINI})).catch(()=>{});
     // A Gemini-only rendering policy cannot hold any other provider's native debugger.
     const busy=new Set((data.conversations||[]).filter(row=>geminiId(row.conversationId)&&(row.generating||row.activeTurnId)).map(row=>row.conversationId));

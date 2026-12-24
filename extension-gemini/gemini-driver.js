@@ -1159,6 +1159,15 @@
         reply({ safe: true, clicked: true });
         return;
       }
+      if (message.stage === 'file-focus') {
+        const item = safe ? dom.uploadControlElement(document, 'file') : null;
+        // Do not focus a generic button or an unrelated file input. Only the
+        // unique visible native upload menu item can receive a trusted Enter.
+        if (!item || !['menuitem', 'option'].includes(item.getAttribute('role'))) { reply({ safe: false }); return; }
+        item.focus({ preventScroll: true });
+        reply({ safe, focused: document.activeElement === item });
+        return;
+      }
       reply({ safe, point: safe && message.stage !== 'guard' ? dom.uploadControl(document, message.stage) : null });
       return;
     }
