@@ -171,6 +171,9 @@ describe('extension-gemini/gemini-dom.js', () => {
     const finish = api.parseToolEnvelope('COS-FINISH tag12345\nAll tests pass.', 'tag12345', 'r_3') as { kind: string; report: string };
     expect(finish).toEqual({ kind: 'finish', report: 'All tests pass.' });
 
+    expect(api.parseToolEnvelope('This is an example, do not finish:\nCOS-FINISH tag12345\nExample', 'tag12345', 'r_3'))
+      .toEqual({ kind: 'invalid', reason: 'finish_with_prose' });
+
     const plain = api.parseToolEnvelope('Just a regular answer.', 'tag12345', 'r_4');
     expect(plain).toEqual({ kind: 'plain', text: 'Just a regular answer.' });
 

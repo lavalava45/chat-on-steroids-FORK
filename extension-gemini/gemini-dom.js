@@ -430,6 +430,9 @@
 
     if (hasFinish) {
       const idx = text.indexOf(finishPrefix);
+      // A marker quoted inside explanatory prose is not authority to finish
+      // the task. The finish envelope must begin the actual response.
+      if (idx !== 0) return { kind: 'invalid', reason: 'finish_with_prose' };
       const after = text.slice(idx + finishPrefix.length).replace(/^\s*\n?/, '').trim();
       return { kind: 'finish', report: after };
     }
