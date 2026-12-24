@@ -789,6 +789,16 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.calls.filter(c => c.type === 'gemini_ack')).toHaveLength(1);
     expect(drv.calls.find(c => c.type === 'gemini_claim')?.payload.requiresAuthorization).toBe(true);
     expect(drv.calls.findIndex(c => c.type === 'gemini_authorize')).toBeLessThan(drv.calls.findIndex(c => c.type === 'gemini_ack'));
+    const prompt = drv.clickedSends[0]!;
+    expect(prompt).toContain('Do not use Git unified diff range headers');
+    const patchExample = prompt.split('\n').find(line => line.startsWith('Example apply_patch args: '));
+    expect(JSON.parse(patchExample!.slice('Example apply_patch args: '.length))).toEqual({
+      patch: '*** Begin Patch\n*** Update File: /project/file.ts\n@@\n-oldLine\n+newLine\n*** End Patch'
+    });
+    expect(prompt).toContain('relative paths inside cmd');
+    expect(prompt).toContain('write_stdin');
+    expect(prompt).toContain('inspect the actual exit_code');
+    expect(prompt).toContain('fresh read');
   });
 
   it('attaches a long claimed opening before authorizing Send, without inserting the long text', async () => {

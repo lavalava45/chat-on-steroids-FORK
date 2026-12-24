@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Gemini executor tool syntax guidance
+
+- Live known-bug test identified the correct source defect but failed to edit because Gemini used Git range headers in Codex-style apply_patch. Show an exact JSON-escaped minimal patch, clarify literal context and fresh-read recovery, and distinguish native or relative shell paths from COS virtual paths.
+- Explain process polling, actual exit status, sequential dependent calls and fail-first validation in the Gemini-only executor prompt. No parser, permission, stock Companion or tool implementation changes. Opening-prompt regression failed before the fix; 80 targeted tests passed afterward. No build or live activation.
+
 ## 2026-12-24 — Scope Gemini Companion credentials
 
 - Issue Gemini and stock Companion independent encrypted bearer credentials. Check the credential's provider on HTTP and wake authentication, and enforce provider ownership before authorizing, acknowledging or mutating an input. Global Disconnect revokes both in one storage write. No change to the stock browser extension.
