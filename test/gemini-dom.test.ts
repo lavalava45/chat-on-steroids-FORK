@@ -17,6 +17,7 @@ interface GeminiDomApi {
   composerTextMatches(el: Element, text: string): boolean;
   setEditorText(doc: Document, input: HTMLElement, text: string): void;
   composerAttachmentScope(doc: Document): Element | null;
+  hasUnexpectedComposerAttachment(doc: Document, expectedName?: string | null): boolean;
   uploadControlElement(doc: Document, stage: string): Element | null;
 }
 
@@ -39,6 +40,20 @@ function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
 }
 
 describe('extension-gemini/gemini-dom.js', () => {
+  it('rejects unidentified or duplicated native attachment tiles', () => {
+    const dom = new JSDOM('<!doctype html><body><div id="composer"><ul aria-label="Attached files"></ul><div data-test-id="prompt-input" contenteditable="true"></div><button data-test-id="send-button"></button></div></body>');
+    const doc = dom.window.document;
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+    const list = doc.querySelector('ul')!;
+    expect(api.hasUnexpectedComposerAttachment(doc)).toBe(false);
+    list.innerHTML = '<li><div data-test-id="attachment-tile"><span>unknown attachment</span></div></li>';
+    expect(api.hasUnexpectedComposerAttachment(doc)).toBe(true);
+    expect(api.hasUnexpectedComposerAttachment(doc, 'expected.txt')).toBe(true);
+    list.innerHTML = '<li><div data-test-id="attachment-tile"><button aria-label="Remove expected.txt"></button></div></li>';
+    expect(api.hasUnexpectedComposerAttachment(doc, 'expected.txt')).toBe(false);
+    list.insertAdjacentHTML('beforeend', list.innerHTML);
+    expect(api.hasUnexpectedComposerAttachment(doc, 'expected.txt')).toBe(true);
+  });
   it('finds attachment scope on the empty composer even when Gemini unmounts Send', () => {
     const dom = new JSDOM('<!doctype html><body><main><section data-test-id="model-response">History</section><div id="composer"><div data-test-id="prompt-input" contenteditable="true"></div><button aria-label="Open input menu to select tools and upload types">+</button><button data-test-id="bard-mode-menu-button" aria-label="Selected model: Auto"></button></div></main></body>');
     const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);

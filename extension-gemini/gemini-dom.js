@@ -228,12 +228,19 @@
     );
   }
 
-  // Only visible, explicitly identified removal controls and selected native
-  // file inputs are evidence here. Unknown provider markup still needs live
-  // verification; never treat a generic upload button as an attached file.
+  // Known attachment containers are evidence even when a tile's removal
+  // control changes or disappears. Never infer attachment identity from an
+  // unrecognized tile, and do not accept multiple copies of the expected file.
   function hasUnexpectedComposerAttachment(doc, expectedName = null) {
     const scope = composerAttachmentScope(doc);
     if (!scope) return false;
+    const lists = [...scope.querySelectorAll('ul[aria-label="Attached files"]')].filter(isVisible);
+    const entries = lists.flatMap(list => [...list.children].filter(isVisible));
+    const tiles = [...scope.querySelectorAll('[data-test-id="attachment-tile"]')]
+      .filter(tile => isVisible(tile) && !lists.some(list => list.contains(tile)));
+    const attachments = [...entries, ...tiles];
+    if (attachments.length && (!expectedName || attachments.length !== 1 ||
+        !attachmentChipPresent(attachments[0], expectedName))) return true;
     for (const input of scope.querySelectorAll('input[type="file"]')) {
       for (const file of input.files ?? []) if (!expectedName || file.name !== expectedName) return true;
     }
