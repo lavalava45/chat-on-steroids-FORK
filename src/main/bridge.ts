@@ -86,7 +86,7 @@ import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { isNewer, type Config } from '../shared/types.js';
 import type { PluginSurface } from '../shared/plugin-refresh.js';
-import { getSecret, secureStorageStatus, setSecret } from './secrets.js';
+import { getSecret, secureStorageStatus, setSecret, setSecrets } from './secrets.js';
 import {
   acceptGoalReplyNow,
   astraFinishOnly,
@@ -779,6 +779,9 @@ function extensionBuildOf(req: http.IncomingMessage): string | null {
 function companionProvider(req: http.IncomingMessage): ChatProvider {
   return req.headers['x-extension-provider'] === 'gemini' ? 'gemini' : 'chatgpt';
 }
+// The declared provider selects a credential slot, not a permission. A token
+// issued for one provider can never authenticate a request in the other scope.
+const browserCredentialKey = (provider: ChatProvider) => provider === 'gemini' ? 'geminiBridgeToken' : 'bridgeToken';
 function providerOwnsChat(provider: ChatProvider, id: unknown): boolean {
   return provider === 'gemini' ? isGeminiConversationId(id) : !isGeminiConversationId(id);
 }
@@ -1909,7 +1912,7 @@ export async function unpair(): Promise<void> {
   ++browserCredentialEpoch;
   cosSignInTransfer.cancel();
   await withBrowserCredentials(async () => {
-    await setSecret('bridgeToken', BROWSER_DISCONNECTED);
+    await setSecrets({ bridgeToken: BROWSER_DISCONNECTED, geminiBridgeToken: BROWSER_DISCONNECTED });
     lastSeenAt = null;
     if (externalExtension) externalExtension.seenAt = null;
     cosExtensionSeenAt = null;
@@ -2123,13 +2126,13 @@ function warnProtocol(protocol: number | null): void {
 async function authorised(req: http.IncomingMessage): Promise<boolean> {
   const header = req.headers.authorization;
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
-  const token = await getSecret('bridgeToken');
+  const token = await getSecret(browserCredentialKey(companionProvider(req)));
   if (!token || token === BROWSER_DISCONNECTED) return false;
   return safeEqual(header.slice(7), token);
 }
 
-async function browserDisconnected(): Promise<boolean> {
-  return (await getSecret('bridgeToken')) === BROWSER_DISCONNECTED;
+async function browserDisconnected(req: http.IncomingMessage): Promise<boolean> {
+  return (await getSecret(browserCredentialKey(companionProvider(req)))) === BROWSER_DISCONNECTED;
 }
 
 function readBody(req: http.IncomingMessage, limit = MAX_BODY_BYTES): Promise<unknown> {
@@ -3736,7 +3739,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   // Identification only. Deliberately says nothing about roots, permissions or state.
   if (route === '/hello') {
-    const stored = await getSecret('bridgeToken');
+    const stored = await getSecret(browserCredentialKey(companionProvider(req)));
     return json(
       res,
       200,
@@ -3777,7 +3780,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'bad_request' }, origin);
     }
     const reconnect = Boolean(body && typeof body === 'object' && !Array.isArray(body) && (body as Record<string, unknown>)['reconnect'] === true);
-    if ((await browserDisconnected()) && !reconnect) {
+    if ((await browserDisconnected(req)) && !reconnect) {
       return json(res, 409, { error: 'browser_disconnected' }, origin);
     }
     const storage = await secureStorageStatus();
@@ -3798,13 +3801,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (res.destroyed) return;
     const provisioned = await withBrowserCredentials(async () => {
-      const stored = await getSecret('bridgeToken');
+      const key = browserCredentialKey(companionProvider(req));
+      const stored = await getSecret(key);
       if (credentialEpoch !== browserCredentialEpoch || (stored === BROWSER_DISCONNECTED && !reconnect)) return null;
       // Do not rotate other profiles out when a newly approved profile joins.
       // A deliberate Disconnect, by contrast, always rotates the credential.
       const reused = !!stored && stored !== BROWSER_DISCONNECTED;
       const token = reused ? stored : randomBytes(32).toString('base64url');
-      if (!reused) await setSecret('bridgeToken', token);
+      if (!reused) await setSecret(key, token);
       if (credentialEpoch !== browserCredentialEpoch) return null;
       return { token, reused };
     });
@@ -3822,7 +3826,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // A deliberate revocation is different from a stale credential. The extension repairs a
   // normal 401 by silently provisioning once, so naming this state on the first protected
   // request is what prevents that repair path from undoing the user's Disconnect click.
-  if (await browserDisconnected()) return json(res, 401, { error: 'browser_disconnected' }, origin);
+  if (await browserDisconnected(req)) return json(res, 401, { error: 'browser_disconnected' }, origin);
   if (!(await authorised(req))) return json(res, 401, { error: 'unauthorised' }, origin);
   if (!protocolCompatible(req)) {
     return json(
@@ -4391,6 +4395,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) ||
         !Number.isSafeInteger(body.tab) || (body.tab as number) < 0 || !['ready', 'preparing'].includes(String(body.stage)))
       return json(res, 400, { error: 'invalid_opening_report' }, origin);
+    const opening = (await listInputs()).find(row => row.id === body.id);
+    if (opening && !providerOwnsInput(companionProvider(req), opening)) return json(res, 409, { error: 'wrong_provider' }, origin);
     const browser = browserOf(req);
     const ownsOpening = () => openingCustody.get(body.id as string) === browser && !staleCompanion(req) && !notChosenBrowser(req);
     if (!browser || !ownsOpening())
@@ -4406,10 +4412,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) || typeof body.owner !== 'string' || body.owner.length > 160) {
       return json(res, 400, { error: 'invalid_input_claim' }, origin);
     }
-    if (companionProvider(req) === 'gemini') {
-      const row = (await listInputs()).find(entry => entry.id === body.id);
-      if (row && !providerOwnsInput('gemini', row)) return json(res, 409, { error: 'wrong_provider' }, origin);
-    }
+    const provider = companionProvider(req);
+    if (route === '/input/stage-prompt' && provider !== 'gemini') return json(res, 403, { error: 'provider_route_not_available' }, origin);
+    const row = (await listInputs()).find(entry => entry.id === body.id);
+    const initialClaim = route === '/input/claim' && body.authorize !== true &&
+      body.recoveryAction === undefined && body.recoveryVeto === undefined &&
+      body.branchFailed === undefined && body.silenceBusyTurnId === undefined;
+    if (row && !providerOwnsInput(provider, row)) return initialClaim && provider === 'chatgpt'
+      ? json(res, 200, { input: null }, origin) : json(res, 409, { error: 'wrong_provider' }, origin);
+    const requestedChat = providerConversationId(body.conversationId);
+    if (requestedChat && !providerOwnsChat(provider, requestedChat)) return json(res, 409, { error: 'wrong_provider' }, origin);
     if (route === '/input/stage-prompt') {
       // A local artifact must come from the desktop's frozen input, never from
       // caller/model text or a caller-selected file path. Staging is not Send.
@@ -4564,6 +4576,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     try {
       // Match the provider before granting opening custody or applying provider-specific gates.
       const claimProvider = body.provider === 'gemini' ? 'gemini' : 'chatgpt';
+      if (claimProvider !== companionProvider(req)) return json(res, 409, { error: 'wrong_provider' }, origin);
       const candidateForProvider = (await listInputs()).find(row => row.id === body.id);
       if (candidateForProvider) {
         const rowProvider = candidateForProvider.provider ?? (candidateForProvider.conversationId && isGeminiConversationId(candidateForProvider.conversationId) ? 'gemini' : 'chatgpt');
@@ -4754,7 +4767,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'bad_request' }, origin);
     }
     const id = providerConversationId(body['conversationId']);
-    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return json(res, 403, { error: 'wrong_provider' }, origin);
+    if (id && !providerOwnsChat(companionProvider(req), id)) return json(res, 403, { error: 'wrong_provider' }, origin);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
     // Normal worker binding happens on the exact command ACK. `/events` is the lost-ACK
     // recovery path, but the friendly id (`worker-1`) is reused by every later swarm and is
@@ -5073,7 +5086,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // argument/result previews exposed by the explicit one-call disclosure route above.
   if (route === '/activity') {
     const id = providerConversationId(url.searchParams.get('conversationId'));
-    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return json(res, 403, { error: 'wrong_provider' }, origin);
+    if (id && !providerOwnsChat(companionProvider(req), id)) return json(res, 403, { error: 'wrong_provider' }, origin);
     const since = Number(url.searchParams.get('since') ?? 0);
     const goalClient = (url.searchParams.get('goalClient') ?? '').slice(0, 100);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
@@ -6054,7 +6067,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return goalJson(res, 400, { error: 'bad_request' }, origin);
     }
     const id = providerConversationId(body['conversationId']);
-    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return goalJson(res, 403, { error: 'wrong_provider' }, origin);
+    if (id && !providerOwnsChat(companionProvider(req), id)) return goalJson(res, 403, { error: 'wrong_provider' }, origin);
     const turnId = typeof body['turnId'] === 'string' ? body['turnId'].slice(0, 200) : '';
     const terminalRequired = body['terminalRequired'] === true || (id !== null && isGeminiConversationId(id));
     // The page asking is the pickup the owed-reply watchdog is waiting for, whatever the
@@ -6225,7 +6238,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return goalJson(res, 400, { error: 'bad_request' }, origin);
     }
     const id = providerConversationId(body['conversationId']);
-    if (id && companionProvider(req) === 'gemini' && !isGeminiConversationId(id)) return goalJson(res, 403, { error: 'wrong_provider' }, origin);
+    if (id && !providerOwnsChat(companionProvider(req), id)) return goalJson(res, 403, { error: 'wrong_provider' }, origin);
     if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
     const token = typeof body['token'] === 'string' ? body['token'] : '';
     const clientId = typeof body['clientId'] === 'string' ? body['clientId'].slice(0, 100) : '';
@@ -6569,6 +6582,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // All identity and authorization come from durable COS state and the owning input lease;
   // model/caller-supplied sessionId, provider or permission fields are strictly ignored.
   if (route === '/provider-tool/step' && req.method === 'POST') {
+    if (companionProvider(req) !== 'gemini') return json(res, 403, { error: 'provider_route_not_available' }, origin);
     let body: Record<string, unknown>;
     try {
       const parsed = await readBody(req);
@@ -7883,8 +7897,8 @@ async function prepareBridgeListener(candidates: readonly number[], epoch: numbe
 function attachBridgeWake(instance: http.Server): void {
   browserWake = attachBrowserWake(instance,
     req => !bridgeRecovering && server === instance && originOf(req).ok,
-    async candidate => {
-      const stored = await getSecret('bridgeToken');
+    async (candidate, host) => {
+      const stored = await getSecret(browserCredentialKey(host === 'gemini' ? 'gemini' : 'chatgpt'));
       return !!stored && stored !== BROWSER_DISCONNECTED && safeEqual(candidate, stored);
     }, changed);
 }

@@ -1,5 +1,11 @@
 # COS FORK — Changelog
 
+## 2026-12-24 — Scope Gemini Companion credentials
+
+- Issue Gemini and stock Companion independent encrypted bearer credentials. Check the credential's provider on HTTP and wake authentication, and enforce provider ownership before authorizing, acknowledging or mutating an input. Global Disconnect revokes both in one storage write. No change to the stock browser extension.
+- Existing Gemini installs must pair once to acquire the new credential. The stock credential is deliberately preserved for compatibility; to revoke any previously shared token, explicitly Disconnect and re-pair both extensions during a planned safe transition. No active session or release changed by this source patch.
+- Regression coverage includes credential swapping, wake host impersonation, revoked credentials, cross-provider input authorization and staged attachment ownership. The separate cross-profile duplicate-tab race remains unconfirmed.
+
 ## 2026-12-24 — Gemini late receipt and separate Companion recovery
 
 - Restore a timed-out Gemini input to sent only on its exact authorized receipt, with the current session/conversation and no newer admitted input. Explicit user cancellation stays cancelled; never replay a Send.

@@ -301,6 +301,7 @@ let anonymousRedeemIndex = 0;
 let dir: string;
 let base: string;
 let token: string | null = null;
+let geminiToken: string | null = null;
 
 interface Reply {
   status: number;
@@ -335,7 +336,7 @@ function request(
   // `origin: null` means "send no Origin header", which is what Chrome does for an
   // extension fetch to a host it already holds permission for.
   if (options.origin !== null) headers['origin'] = options.origin ?? EXTENSION_ORIGIN;
-  const auth = options.auth === undefined ? token : options.auth;
+  const auth = options.auth === undefined ? (options.addon ? geminiToken : token) : options.auth;
   if (auth) headers['authorization'] = `Bearer ${auth}`;
 
   return new Promise((resolve, reject) => {
@@ -432,6 +433,11 @@ async function pair(): Promise<string> {
   token = reply.body.token as string;
   return token;
 }
+async function pairGemini(): Promise<void> {
+  const reply = await request('POST', '/pair', { auth: null, addon: true, host: 'gemini' });
+  expect(reply.status).toBe(200);
+  geminiToken = reply.body.token as string;
+}
 
 beforeAll(async () => {
   dir = await makeTempDir('clf-bridge-');
@@ -485,7 +491,9 @@ beforeEach(async () => {
   writeDurableSoon('bridge-commands', null);
   await flushDurable();
   await setSecret('bridgeToken', '');
+  await setSecret('geminiBridgeToken', '');
   token = null;
+  geminiToken = null;
 });
 
 describe('lost first-message opening', () => {
@@ -1582,6 +1590,7 @@ describe('who is allowed to talk to it', () => {
   // renews the browser's presence, but must not bring back chats whose inventory had expired, with no timer to end them.
   it('reports Gemini inventory separately and preserves the native ChatGPT id validation', async () => {
     await pair();
+    await pairGemini();
     const browser = 'f6'.repeat(16), chat = randomUUID(), gemini = 'gemini-aaaa1111bbbb2222';
     const report = await request('POST', '/status', { host: 'browser', browser, extensionVersion: APP_VERSION, body: { openConversations: [chat], geminiOpenConversations: [gemini] } });
     expect(report.status).toBe(200);
@@ -12943,6 +12952,7 @@ describe('unattributed activity recovery', () => {
     vi.useFakeTimers();
     try {
       await pair();
+      await pairGemini();
       const gemini = 'gemini-aaaa1111bbbb2222';
       const addon = { addon: true, host: 'gemini', browser: 'f7'.repeat(16), extensionVersion: APP_VERSION };
       await createSession({ conversationId: gemini, provider: 'gemini' });
@@ -23362,6 +23372,7 @@ describe('native ChatGPT Project for a new CoS project', () => {
 
   it('offers and claims Gemini from a local project even when its native ChatGPT Project failed', async () => {
     await pair();
+    await pairGemini();
     const input = await import('../src/main/session/input.js');
     input.resetInputForTests();
     await writeDurableNow('session-input', []);

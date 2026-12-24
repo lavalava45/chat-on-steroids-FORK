@@ -48,11 +48,12 @@ const goal = await import('../src/main/goal.js');
 const { makeTempDir, removeTempDir, faultGate } = await import('./helpers.js');
 let directory: string;
 let bearer: string;
+let geminiBearer: string;
 const pushed = vi.fn();
 async function post(route: string, body: unknown, addon = false) {
   const response = await fetch(`http://127.0.0.1:${bridgePort()}${route}`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-extension-version': APP_VERSION,
-      'x-extension-protocol': String(BRIDGE_PROTOCOL), ...(addon ? { 'x-extension-provider': 'gemini', 'x-extension-host': 'gemini', 'x-extension-browser': 'gemini-test-browser' } : {}), ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body)
+      'x-extension-protocol': String(BRIDGE_PROTOCOL), ...(addon ? { 'x-extension-provider': 'gemini', 'x-extension-host': 'gemini', 'x-extension-browser': 'gemini-test-browser' } : {}), ...((addon ? geminiBearer : bearer) ? { authorization: `Bearer ${addon ? geminiBearer : bearer}` } : {}) }, body: JSON.stringify(body)
   });
   return { status: response.status, body: await response.json() as any };
 }
@@ -72,6 +73,9 @@ beforeAll(async () => {
   const paired = await post('/pair', {});
   expect(paired.status).toBe(200);
   bearer = paired.body.token;
+  const geminiPaired = await post('/pair', {}, true);
+  expect(geminiPaired.status).toBe(200);
+  geminiBearer = geminiPaired.body.token;
 });
 beforeEach(async () => {
   await writeDurableNow('session-input', []);

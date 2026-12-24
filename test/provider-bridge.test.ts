@@ -3,6 +3,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_VERSION, BRIDGE_PROTOCOL } from '../src/main/version.js';
 import { DEFAULT_CAPABILITIES } from '../src/shared/types.js';
@@ -29,7 +31,7 @@ const { maintainGeminiFiles } = await import('../src/main/mcp/gemini-result-file
 const { acknowledgeBrowserInput, authorizeBrowserInput, cancelInput, claimBrowserInput, configureInputDelivery, enqueueInput, failBrowserInput, listInputs, resetInputForTests } = await import('../src/main/session/input.js');
 const { recordDeliveredInput } = await import('../src/main/session/input-history.js');
 const { registerGoalDecisionChat, resetGoalStateForTests } = await import('../src/main/goal.js');
-const { chatUrl, resetBridgeForTests, setBrowserPairingApprover, startBridge, stopBridge } = await import('../src/main/bridge.js');
+const { bridgeStatus, chatUrl, resetBridgeForTests, setBrowserPairingApprover, startBridge, stopBridge, unpair } = await import('../src/main/bridge.js');
 
 const GEMINI_CID = 'gemini-aabbccddeeff0011';
 const CHATGPT_CID = '6761f1a2-0c5e-4d3b-9a77-2f6c1d0e8b44';
@@ -39,8 +41,12 @@ let tmpDir = '';
 let projectDir = '';
 let port = 0;
 let token = '';
+let geminiToken = '';
 
 function request(method: string, route: string, opts: { body?: unknown; origin?: string; auth?: string | null; addon?: boolean; browserId?: string } = {}) {
+  const body = opts.body as { conversationId?: string; provider?: string } | undefined;
+  const addon = opts.addon ?? (route === '/provider-tool/step' || body?.provider === 'gemini' ||
+    body?.conversationId?.startsWith('gemini-') === true || route.startsWith('/activity?conversationId=gemini-'));
   const payload = opts.body === undefined ? undefined : JSON.stringify(opts.body);
   return new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
     const req = http.request(
@@ -51,11 +57,11 @@ function request(method: string, route: string, opts: { body?: unknown; origin?:
         method,
         headers: {
           ...(opts.origin ? { Origin: opts.origin } : {}),
-          ...(opts.auth === null ? {} : { Authorization: `Bearer ${opts.auth ?? token}` }),
+          ...(opts.auth === null ? {} : { Authorization: `Bearer ${opts.auth ?? (addon ? geminiToken : token)}` }),
           'x-extension-version': APP_VERSION,
           'x-extension-protocol': String(BRIDGE_PROTOCOL),
           'x-extension-browser': opts.browserId ?? 'test-browser',
-          ...(opts.addon ? { 'x-extension-provider': 'gemini', 'x-extension-host': 'gemini' } : {}),
+          ...(addon ? { 'x-extension-provider': 'gemini', 'x-extension-host': 'gemini' } : {}),
           ...(payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
         }
       },
@@ -111,6 +117,9 @@ beforeEach(async () => {
   const pair = await request('POST', '/pair', { origin: EXT_ORIGIN, auth: null, body: {} });
   expect(pair.status).toBe(200);
   token = String(pair.body.token);
+  const addonPair = await request('POST', '/pair', { origin: EXT_ORIGIN, auth: null, addon: true, body: {} });
+  expect(addonPair.status).toBe(200);
+  geminiToken = String(addonPair.body.token);
 });
 
 afterEach(async () => {
@@ -159,6 +168,31 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
 }
 
 describe('bridge provider-tool transport', () => {
+  it('issues distinct provider credentials and denies changing HTTP or wake scope', async () => {
+    const stock = token;
+    const paired = await request('POST', '/pair', { origin: EXT_ORIGIN, auth: null, addon: true, body: { reconnect: true } });
+    expect(paired.status).toBe(200);
+    const gemini = String(paired.body.token);
+    expect(gemini).not.toBe(stock);
+    expect((await request('GET', '/status', { auth: stock, addon: true })).status).toBe(401);
+    expect((await request('GET', '/status', { auth: gemini, addon: false })).status).toBe(401);
+    expect((await request('GET', '/status', { auth: stock })).status).toBe(200);
+    expect((await request('GET', '/status', { auth: gemini, addon: true })).status).toBe(200);
+    expect((await request('POST', '/provider-tool/step', { auth: stock, addon: false, body: {} })).status).toBe(403);
+    const wrongWake = new WebSocket(`ws://127.0.0.1:${port}/wake?host=browser`, { origin: EXT_ORIGIN });
+    await once(wrongWake, 'open'); const closed = once(wrongWake, 'close'); wrongWake.send(gemini); await closed;
+    await unpair();
+    expect((await request('GET', '/status', { auth: stock })).status).toBe(401);
+    expect((await request('GET', '/status', { auth: gemini, addon: true })).status).toBe(401);
+    const reconnect = await request('POST', '/pair', { auth: null, addon: true, body: { reconnect: true } });
+    expect(reconnect.status).toBe(200);
+    expect(reconnect.body.token).not.toBe(gemini);
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/wake?host=gemini`, { origin: EXT_ORIGIN });
+    try {
+      await once(socket, 'open'); const ready = once(socket, 'message'); socket.send(String(reconnect.body.token)); await ready;
+      expect((await bridgeStatus()).present).toBe(false);
+    } finally { socket.terminate(); }
+  });
   it.each(['exact', 'user-cancelled', 'newer-input'] as const)('late Gemini Send evidence preserves exact execution authority (%s)', async scenario => {
     const { session, inputId, owner, turnId } = await seedGeminiInput('late-owner', null, true);
     expect(await failBrowserInput(inputId, owner, 'Native Send receipt was not confirmed.')).toBe(true);
@@ -191,6 +225,10 @@ describe('bridge provider-tool transport', () => {
     const claim = await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: true,
       body: { ...body, provider: 'gemini', requiresAuthorization: true } });
     expect(claim.status).toBe(200);
+    expect((await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: false,
+      body: { ...body, authorize: true } })).status).toBe(409);
+    expect((await request('POST', '/input/claim', { origin: EXT_ORIGIN, addon: true,
+      body: { ...body, conversationId: '1986a794-ec8f-4abc-9a67-56176cf10efd', authorize: true } })).status).toBe(409);
     expect((await stage({ owner: 'wrong-owner' })).status).toBe(409);
     expect((await stage({ conversationId: GEMINI_CID })).status).toBe(409);
     expect((await stage({}, false)).status).toBe(403);

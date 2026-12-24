@@ -61,6 +61,8 @@ function req(method: string, route: string, opts: { body?: unknown; auth?: strin
           'x-extension-version': APP_VERSION,
           'x-extension-protocol': String(BRIDGE_PROTOCOL),
           'x-extension-browser': 'test-browser',
+          'x-extension-provider': 'gemini',
+          'x-extension-host': 'gemini',
           ...(payload !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
         }
       },
