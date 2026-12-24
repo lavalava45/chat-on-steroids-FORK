@@ -215,6 +215,23 @@
     return true;
   }
 
+  async function reportQuotaHold(cid, turnId, state) {
+    const ctx = active;
+    if (!ctx || !cid || !turnId || !state.quotaBanner || state.generating || state.lastTurnId !== turnId ||
+        dom.geminiConversationIdFromUrl(location.href) !== cid) return false;
+    const key = `${turnId}:${state.quotaBanner}`;
+    if (ctx.quotaNotice !== key) {
+      const notice = unwrap(await send('gemini_events', { conversationId: cid, events: [{
+        kind: 'page_tool', turnId, messageId: `gemini-quota:${turnId}`,
+        activeNow: false, time: Date.now(), text: `${state.quotaBanner}. Waiting for Gemini quota; saved tool receipts retained, no tool will be replayed.`
+      }] }).catch(() => null));
+      if (notice.ok && active === ctx && dom.geminiConversationIdFromUrl(location.href) === cid) {
+        ctx.quotaNotice = key; saveState();
+      }
+    }
+    return true;
+  }
+
   async function isStopRequested(cid, turnId = null) {
     if (!cid || !active || active.purpose === 'decision') return null;
     const raw = await send('gemini_activity', { conversationId: cid }).catch(() => null);
@@ -284,6 +301,7 @@
 
   async function deliverAndConfirm(text, echoPrefix, packet = null, authorize = null, beforeClick = null, confirmEcho = null) {
     const sendOwner = active, sendUrl = location.href, sendCid = dom.geminiConversationIdFromUrl(sendUrl);
+    if (dom.quotaBanner(document)) throw new Error('gemini_quota_reached');
     let input = dom.editor(document);
     if (!input) throw new Error('gemini_editor_unavailable');
     if (dom.hasUnexpectedComposerAttachment(document, packet?.kind === 'input-files' ? null : packet?.filename ?? null))
@@ -351,6 +369,7 @@
     }
     if (!dom.composerTextMatches(dom.editor(document), text))
       throw mismatch();
+    if (dom.quotaBanner(document)) throw new Error('gemini_quota_reached');
     if (authorize && !(await authorize())) throw new Error('gemini_send_authority_withdrawn');
     if (active !== sendOwner || location.href !== sendUrl) throw new Error('gemini_send_owner_changed');
     const sendGuard = unwrap(await send('gemini_send_guard', { inputId: sendOwner?.inputId, owner,
@@ -359,6 +378,7 @@
     if (active !== sendOwner || location.href !== sendUrl) throw new Error('gemini_send_owner_changed');
     if (dom.hasUnexpectedComposerAttachment(document, packet?.filenames ?? packet?.filename ?? null))
       throw new Error('gemini_unexpected_attachment');
+    if (dom.quotaBanner(document)) throw new Error('gemini_quota_reached');
     if (!dom.composerTextMatches(dom.editor(document), text) ||
         (packet && !dom.attachmentReady(document, packet.filenames ?? packet.filename)))
       throw mismatch();
@@ -740,10 +760,23 @@
         await acknowledgeSettledStop(cid);
         return;
       }
+      // A composer quota can appear after a tool has completed, before its
+      // receipt was sent. Report and hold that exact turn, without retiring
+      // receipts or treating an uncertain Send as retry authority.
+      if (active?.pendingResult && cid && active.pendingTurnId === state.lastTurnId && state.quotaBanner && !state.generating) {
+        const ctx = active;
+        if (ctx.resultEchoPrefix && dom.hasResultEcho(document, ctx.resultEchoPrefix, ctx.resultFilename)) {
+          clearPendingResultAfterConfirmedEcho(ctx.pendingTurnId, ctx.resultEchoPrefix);
+          return;
+        }
+        await reportQuotaHold(cid, ctx.pendingTurnId, state);
+        return;
+      }
+      if (active?.quotaNotice && !state.quotaBanner) { active.quotaNotice = null; saveState(); }
       if (active?.preparationFailed) {
         const ctx = active;
         const retryable = ['gemini_upload_control_unavailable', 'gemini_file_chooser_unconfirmed', 'gemini_upload_transport_unavailable',
-          'gemini_native_edit_failed', 'gemini_attachment_unconfirmed'].includes(ctx.lastError);
+          'gemini_native_edit_failed', 'gemini_attachment_unconfirmed', 'gemini_quota_reached'].includes(ctx.lastError);
         if (!retryable || !cid || ctx.resultDeliveryPending || (ctx.preparationRetries ?? 0) >= 2 ||
             dom.boxTexts(dom.editor(document)).some(Boolean) || dom.hasUnexpectedComposerAttachment(document) ||
             (ctx.resultFilename && dom.attachmentChipPresent(dom.composerAttachmentScope(document), ctx.resultFilename))) return;
@@ -900,6 +933,7 @@
         } catch (err) {
           active.lastError = String(err && err.message ? err.message : err);
           const failure = attempted ? 'Native Send receipt was not confirmed.' :
+            active.lastError === 'gemini_quota_reached' ? dom.quotaBanner(document) || 'Gemini quota reached.' :
             authorized ? 'Native Send was withdrawn before its click.' : active.lastError;
           const failed = unwrap(await send('gemini_fail', { id: inp.id, owner, error: failure }));
           if (failed.ok && !attempted) {
@@ -1001,6 +1035,10 @@
       if (!state.settled || handledTurns.has(state.lastTurnId) || !sameOwnedResponse()) return;
 
       const env = dom.parseToolEnvelope(state.lastText, active.tag, state.lastTurnId, state.codeTexts);
+      if (env.kind === 'tool' || env.kind === 'invalid') {
+        const latest = dom.turnState(document);
+        if (latest.quotaBanner) { await reportQuotaHold(boundCid, state.lastTurnId, latest); return; }
+      }
       if (env.kind === 'invalid') {
         const reason = env.reason;
         const pkt = formatCorrectionPacket(active.tag, state.lastTurnId, reason);
@@ -1062,6 +1100,8 @@
             saveState();
             return;
           }
+          const latest = dom.turnState(document);
+          if (latest.quotaBanner) { await reportQuotaHold(boundCid, state.lastTurnId, latest); return; }
           // Persist the per-call admission boundary before crossing it. After
           // reload later entries can be reported as never dispatched, not unknown.
           const intent = active.pendingCalls.find(c => c.callId === call.callId);

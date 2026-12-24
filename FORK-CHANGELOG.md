@@ -1,5 +1,9 @@
 # COS FORK — Changelog
 
+## 2026-12-25 — Gemini composer quota recognition
+
+- Recognize the observed native inline quota banner by its exact title and reset subtitle, rather than generic response prose or upgrade advertising. Fail an unanswered owned query; preserve completed answers. Hold pending receipts and fresh tool dispatch while quota is exhausted, report the reset text once per exact turn, and recheck before Send without replaying uncertain commands. Three fail-first regressions and one completed-answer guard; 83 targeted Gemini tests passed. The separate duplicate-tab incident still requires diagnosis.
+
 ## 2026-12-25 — GitHub Skill directory breadth
 
 - The current ex-ussr-kinship-research package has 215 regular files and 32 subdirectories, well below the existing depth and byte bounds but over the original 12-directory cap. Raise only the shared directory count to 64 (including the root). Keep file, byte, depth, unsafe path, link and local-edit checks intact. Regressions cover import, checking, updating and preserving the prior package, as well as rejection beyond the new bound. 71 targeted skill tests passed.

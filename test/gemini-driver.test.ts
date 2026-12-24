@@ -1662,6 +1662,37 @@ it('A2: return confirmed partial results and identify commands never dispatched'
     expect(eventsOf(drv).filter(e=>e.kind==='turn_end'&&e.outcome==='failed')).toHaveLength(1);
     expect(drv.readState()?.active).toBeNull();
   });
+  const quota='<div data-test-id="inline-upgrade-banner"><span data-test-id="inline-upgrade-banner-title">Limit reached</span><span data-test-id="inline-upgrade-banner-subtitle">Resets at 01:11</span><a data-test-id="inline-upgrade-banner-see-usage-button" href="/usage">See usage</a></div>';
+  it('reports the real inline quota banner for an unanswered owned query',async()=>{
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+quota),initialState:init(),onMessage:()=>ok()});
+    await drv.flush(20); await drv.runNextTick(20);
+    expect(eventsOf(drv).filter(e=>e.kind==='chat_error')).toEqual([expect.objectContaining({text:'Limit reached · Resets at 01:11'})]);
+    expect(eventsOf(drv).filter(e=>e.kind==='turn_end'&&e.outcome==='failed')).toHaveLength(1);
+    expect(drv.readState()?.active).toBeNull();
+  });
+  it('reports quota while preserving pending result custody even when preparation already failed',async()=>{
+    const turn='r_quota_receipt';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'tool call')+quota),initialState:init({activeTurnId:turn,pendingTurnId:turn,pendingResult:true,preparationFailed:true,lastError:'gemini_duplicate_tabs',pendingCalls:[{callId:'saved',attempted:true}]}),onMessage:()=>ok()});
+    await drv.flush(20); await drv.runNextTick(20); await drv.runNextTick(20);
+    expect(eventsOf(drv).filter(e=>e.kind==='page_tool'&&String(e.text).includes('Limit reached'))).toHaveLength(1);
+    expect(drv.readState()?.active).toMatchObject({pendingResult:true,pendingCalls:[{callId:'saved',attempted:true}],lastError:'gemini_duplicate_tabs'});
+    expect(drv.calls.filter(c=>c.type==='gemini_tool_step')).toHaveLength(0);
+    expect(drv.clickedSends).toHaveLength(0);
+  });
+  it('does not discard an already completed answer merely because a quota banner appeared',async()=>{
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model('r_answer','COS-FINISH '+TAG+' success')+quota),initialState:init(),onMessage:()=>ok()});
+    await drv.flush(20); await drv.runNextTick(20);
+    expect(eventsOf(drv).filter(e=>e.kind==='turn_end'&&e.outcome==='completed')).toHaveLength(1);
+    expect(eventsOf(drv).filter(e=>e.kind==='turn_end'&&e.outcome==='failed')).toHaveLength(0);
+  });
+  it('does not execute a fresh tool call while Gemini cannot accept its receipt',async()=>{
+    const turn='r_quota_tool', call='COS-TOOL-CALL '+TAG+' {"tool":"read","args":{"paths":["/project/file"]},"callId":"held"}';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,call)+quota),initialState:init(),onMessage:()=>ok()});
+    await drv.flush(20); await drv.runNextTick(20);
+    expect(eventsOf(drv).filter(e=>e.kind==='page_tool'&&String(e.text).includes('Limit reached'))).toHaveLength(1);
+    expect(drv.calls.filter(c=>c.type==='gemini_tool_step'&&c.payload.action==='dispatch')).toHaveLength(0);
+    expect(drv.readState()?.active).not.toBeNull();
+  });
   it('A4: rejected Goal ACK stays fenced rather than attempting another Send',async()=>{
     const turn='r_goal_source',token='goal-token',prefix='COS-GOAL '+TAG+' '+token;
     const drv=mountDriver({url,html:html(model(turn,'done')+user(prefix+' continue')+model('r_goal_new','new result')),initialState:init({goalAwaiting:{turnId:turn,prefix,token,reply:'continue',echoBaseline:0}}),onMessage:type=>type==='gemini_goal_ack'?ok({acknowledged:false}):ok()});

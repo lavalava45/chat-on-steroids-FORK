@@ -157,6 +157,21 @@
     return text ? text.slice(0, 400) : null;
   }
 
+  // The native composer quota banner is not a response-error alert. Only
+  // its actual limit title and reset subtitle are evidence; ordinary upgrade
+  // banners and quoted model text are not quota signals.
+  function quotaBanner(doc) {
+    const banners = [...doc.querySelectorAll('[data-test-id="inline-upgrade-banner"]')].filter(isVisible);
+    if (banners.length !== 1) return null;
+    const title = banners[0].querySelector('[data-test-id="inline-upgrade-banner-title"]');
+    const subtitle = banners[0].querySelector('[data-test-id="inline-upgrade-banner-subtitle"]');
+    if (!isVisible(title) || !isVisible(subtitle)) return null;
+    const heading = norm(title.innerText ?? title.textContent);
+    const reset = norm(subtitle.innerText ?? subtitle.textContent);
+    return /^Limit reached$/i.test(heading) && /^Resets at\s+\S/i.test(reset)
+      ? `${heading} · ${reset}`.slice(0, 400) : null;
+  }
+
   const settledObservations = new WeakMap();
   function isTurnSettled(doc, modelSection) {
     if (!modelSection || modelSection.getAttribute('data-test-id') !== 'model-response') return false;
@@ -203,7 +218,9 @@
       settled: lastRole === 'model-response' && isTurnSettled(doc, last),
       generating,
       modelLabel: modelLabel(doc),
-      errorBanner: userQueries.length ? errorBanner(doc, userQueries.at(-1)) : null
+      errorBanner: userQueries.length ? errorBanner(doc, userQueries.at(-1)) ??
+        (lastRole === 'user-query' ? quotaBanner(doc) : null) : null,
+      quotaBanner: quotaBanner(doc)
     };
   }
 
@@ -621,6 +638,7 @@
     stopButtons,
     modelLabel,
     errorBanner,
+    quotaBanner,
     isTurnSettled,
     turnState,
     hasUserEcho,
