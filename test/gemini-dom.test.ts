@@ -18,6 +18,7 @@ interface GeminiDomApi {
   setEditorText(doc: Document, input: HTMLElement, text: string): void;
   composerAttachmentScope(doc: Document): Element | null;
   hasUnexpectedComposerAttachment(doc: Document, expectedName?: string | null): boolean;
+  attachmentReady(doc: Document, filename: string): boolean;
   uploadControlElement(doc: Document, stage: string): Element | null;
 }
 
@@ -40,6 +41,14 @@ function loadGeminiDom(window: Window & typeof globalThis): GeminiDomApi {
 }
 
 describe('extension-gemini/gemini-dom.js', () => {
+  it('does not treat an enabled Send button as proof that a file upload has finished', () => {
+    const dom = new JSDOM('<!doctype html><body><div id="composer"><ul aria-label="Attached files"><li><div data-test-id="attachment-tile"><button aria-label="Remove task.txt"></button><div role="progressbar"></div></div></li></ul><div data-test-id="prompt-input" contenteditable="true"></div><button data-test-id="send-button"></button></div></body>');
+    const doc = dom.window.document;
+    const api = loadGeminiDom(dom.window as unknown as Window & typeof globalThis);
+    expect(api.attachmentReady(doc, 'task.txt')).toBe(false);
+    doc.querySelector('[role="progressbar"]')!.remove();
+    expect(api.attachmentReady(doc, 'task.txt')).toBe(true);
+  });
   it('rejects unidentified or duplicated native attachment tiles', () => {
     const dom = new JSDOM('<!doctype html><body><div id="composer"><ul aria-label="Attached files"></ul><div data-test-id="prompt-input" contenteditable="true"></div><button data-test-id="send-button"></button></div></body>');
     const doc = dom.window.document;

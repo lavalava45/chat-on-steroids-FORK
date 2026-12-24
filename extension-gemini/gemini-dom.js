@@ -307,10 +307,15 @@
       .filter(Boolean).slice(0,12).join('|').slice(0,500);
   }
 
+  function attachmentReady(doc, filename) {
+    const scope = composerAttachmentScope(doc);
+    return Boolean(scope && attachmentChipPresent(scope, filename) &&
+      ![...scope.querySelectorAll('[role="progressbar"],[aria-busy="true"],[role="alert"]')].some(isVisible));
+  }
+
   async function waitForAttachment(doc, filename, guard, sleep) {
     for (let i = 0; i < 100 && guard(); i++) {
-      const scope = composerAttachmentScope(doc);
-      if (attachmentChipPresent(scope, filename) && ![...scope.querySelectorAll('[role="progressbar"],[aria-busy="true"],[role="alert"]')].some(isVisible)) return;
+      if (attachmentReady(doc, filename)) return;
       await sleep(100);
     }
     throw new Error('gemini_attachment_unconfirmed');
@@ -554,6 +559,7 @@
     uploadControl,
     uploadControlElement,
     uploadDiagnostics,
+    attachmentReady,
     waitForAttachment,
     boxTexts,
     composerTextMatches,

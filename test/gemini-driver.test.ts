@@ -430,6 +430,30 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.calls.filter(c => c.type === 'gemini_upload_result')).toHaveLength(1);
     expect(drv.wake({ type: 'clf-gemini-driver-ping' })).toMatchObject({ deliveryUnsafe: false, busy: false });
   });
+  it('does not send a recovered receipt if upload resumes before the click', async () => {
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222',
+      html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_large">Tool request</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, sentEcho: true, ackDone: true,
+        activeTurnId: 'r_large', pendingTurnId: 'r_large', pendingResult: true, resultDeliveryPending: false,
+        pendingCalls: [{ callId: 'call_large', tool: 'read', surface: 'core' }]
+      } },
+      onMessage: (type, payload, doc) => {
+        if (type === 'gemini_tool_step' && payload.action === 'recover') return { ok: true, status: 200, data: { status: 'completed', tool: 'read', surface: 'core', result: { content: [{ type: 'text', text: 'x'.repeat(40_000) }] } } };
+        if (type === 'gemini_upload_result') {
+          const chip = doc.createElement('span'); chip.textContent = String(payload.filename); doc.querySelector('#composer')!.append(chip);
+        }
+        if (type === 'gemini_send_guard') {
+          const progress = doc.createElement('div'); progress.setAttribute('role', 'progressbar'); doc.querySelector('#composer')!.append(progress);
+        }
+        return { ok: true, status: 200, data: {} };
+      }
+    });
+    await drv.flush(35);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.readState()?.active).toMatchObject({ pendingResult: true, resultDeliveryPending: false });
+  });
   it('sends a large recovered receipt once after the exact native attachment chip appears', async () => {
     const drv = mountDriver({
       url: 'https://gemini.google.com/app/aaaa1111bbbb2222',

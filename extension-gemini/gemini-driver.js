@@ -311,7 +311,7 @@
     if (dom.hasUnexpectedComposerAttachment(document, packet?.filename ?? null))
       throw new Error('gemini_unexpected_attachment');
     if (!dom.composerTextMatches(dom.editor(document), text) ||
-        (packet && !dom.attachmentChipPresent(dom.composerAttachmentScope(document), packet.filename)))
+        (packet && !dom.attachmentReady(document, packet.filename)))
       throw mismatch();
     const buttons = dom.sendButtons(document);
     if (buttons.length !== 1) throw new Error('gemini_send_button_unavailable');
