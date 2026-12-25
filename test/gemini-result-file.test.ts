@@ -93,3 +93,40 @@ it('does not create a cache directory during maintenance on a fresh profile', as
   await maintainGeminiFiles();
   await expect(fs.lstat(path.join(tmp, 'gemini-result-files'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
+
+it('can recover the same prompt after an interrupted partial cache write', async () => {
+  const id = randomUUID();
+  const write = fs.writeFile.bind(fs);
+  const interrupted = vi.spyOn(fs, 'writeFile').mockImplementationOnce(async (file, _data, options) => {
+    await write(file, 'partial', options);
+    throw Object.assign(new Error('interrupted write'), { code: 'EIO' });
+  });
+  try {
+    await expect(stageGeminiPromptFile(id, 'complete original task')).rejects.toThrow('interrupted write');
+  } finally { interrupted.mockRestore(); }
+  const restored = await stageGeminiPromptFile(id, 'complete original task');
+  expect(await fs.readFile(restored.file, 'utf8')).toBe('complete original task');
+  expect(await fs.readdir(path.dirname(restored.file))).toEqual([restored.filename]);
+});
+
+it('cleans abandoned transport stages without touching unknown or conflicting files', async () => {
+  const now = Date.now();
+  const id = randomUUID();
+  const prompt = await stageGeminiPromptFile(id, 'complete original task');
+  const receipt = await stageGeminiResultFile(id, 'turn_3', [{ result: 'complete receipt' }]);
+  const abandoned = [prompt.file, receipt.file].map(file => file + '.stage-' + randomUUID());
+  for (const file of abandoned) {
+    await fs.writeFile(file, 'partial');
+    await age(file, now - DAY - 1000);
+  }
+  const foreign = prompt.file + '.stage-not-owned';
+  await fs.writeFile(foreign, 'foreign');
+  await age(foreign, now - DAY - 1000);
+  await maintainGeminiFiles(now);
+  for (const file of abandoned) await expect(fs.lstat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await fs.readFile(foreign, 'utf8')).toBe('foreign');
+  await fs.writeFile(prompt.file, 'conflict');
+  await expect(stageGeminiPromptFile(id, 'complete original task')).rejects.toThrow('Conflicting Gemini artifact');
+  expect(await fs.readFile(prompt.file, 'utf8')).toBe('conflict');
+  expect(await fs.readFile(receipt.file, 'utf8')).toContain('complete receipt');
+});

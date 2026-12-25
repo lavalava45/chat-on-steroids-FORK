@@ -1,6 +1,6 @@
 import { promises as fs, createReadStream } from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { sessionsRoot } from '../session/store.js';
 import { copyInputAttachmentForUpload } from '../session/input-attachments.js';
 import { validateInputImages } from '../session/input-images.js';
@@ -10,6 +10,7 @@ const RETENTION_MS = 24 * 60 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 15 * 60 * 1000;
 const DIGEST = /^[a-f0-9]{64}$/;
 const ARTIFACT = /^(?:cos-task-[a-f0-9-]{36}-[a-f0-9]{12}|cos-result-[A-Za-z0-9_-]+-[A-Za-z0-9_-]+)\.txt$/i;
+const TRANSPORT_STAGE = /\.stage-[a-f0-9-]{36}$/i;
 
 // Staging and maintenance share one filesystem owner. A sweep must not unlink
 // the file between validating a reused artifact and renewing its upload grace.
@@ -54,7 +55,7 @@ export function maintainGeminiFiles(now = Date.now()): Promise<void> {
       try {
         if (!(await statIfPresent(bucket))?.isDirectory()) continue;
         for (const entry of await fs.readdir(bucket, { withFileTypes: true })) {
-          if (!entry.isFile() || !(ARTIFACT.test(entry.name) || /^cos-user-[a-f0-9-]{36}-[0-9]+-[^\/\\]+$/i.test(entry.name))) continue;
+          if (!entry.isFile() || !(ARTIFACT.test(entry.name.replace(TRANSPORT_STAGE, '')) || /^cos-user-[a-f0-9-]{36}-[0-9]+-[^\/\\]+$/i.test(entry.name))) continue;
           const file = path.join(bucket, entry.name);
           try {
             const stat = await statIfPresent(file);
@@ -103,9 +104,26 @@ async function stageGeminiFile(filename: string, text: string) {
     await fs.mkdir(bucket, { recursive: true, mode: 0o700 });
     if (!(await fs.lstat(bucket)).isDirectory()) throw new Error('Invalid artifact bucket');
     const file = path.join(bucket, filename);
-    try { await fs.writeFile(file, text, { flag: 'wx', mode: 0o600 }); }
-    catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || !(await fs.lstat(file)).isFile() || await fs.readFile(file, 'utf8') !== text) throw err;
+    // Publish only complete bytes. A failed write or process crash must not
+    // poison the deterministic filename needed by exact receipt recovery.
+    const existing = await statIfPresent(file);
+    if (existing) {
+      if (!existing.isFile() || await fs.readFile(file, 'utf8') !== text) throw new Error('Conflicting Gemini artifact');
+    } else {
+      const temp = file + '.stage-' + randomUUID();
+      let ownsTemp = true;
+      try {
+        try { await fs.writeFile(temp, text, { flag: 'wx', mode: 0o600 }); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') ownsTemp = false;
+          throw error;
+        }
+        try { await fs.link(temp, file); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await fs.lstat(file)).isFile() ||
+              await fs.readFile(file, 'utf8') !== text) throw error;
+        }
+      } finally { if (ownsTemp) await fs.unlink(temp).catch(() => undefined); }
     }
     // One day from the last successful staging of this exact file, not the
     // most recent unrelated file in its digest bucket.
