@@ -43,7 +43,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { isGeminiConversationId } from '../shared/provider.js';
+import { isGeminiConversationId, type ChatProvider } from '../shared/provider.js';
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
@@ -1644,11 +1644,11 @@ export function moveGoalSwitch(fromConversationId: string, toConversationId: str
   return true;
 }
 
-export function goalBackendFor(mode: GoalMode, conversationId?: string): GoalBackend {
+export function goalBackendFor(mode: GoalMode, conversationId?: string, openingProvider?: ChatProvider): GoalBackend {
   const settings = getConfig().goal;
   const configured = mode === 'loop' ? settings.loopBackend ?? 'chatgpt' : settings.backend ?? 'chatgpt';
   // Never silently invoke ChatGPT when driving a Gemini Web executor session.
-  if (configured === 'chatgpt' && isGeminiConversationId(conversationId)) return 'gemini';
+  if (configured === 'chatgpt' && (isGeminiConversationId(conversationId) || (!conversationId && openingProvider === 'gemini'))) return 'gemini';
   return configured;
 }
 /** The offline templates call no model, so nothing else may be named as the one that wrote a step (#2591). */
@@ -2887,7 +2887,8 @@ export async function draftOpeningMessage(
   onProgress?: (progress: TaskProgressUpdate) => void,
   signal?: AbortSignal,
   // A caller that itself gives up sooner (the page's request) caps the helper's own deadline.
-  maxMs = Infinity
+  maxMs = Infinity,
+  openingProvider: ChatProvider = 'chatgpt'
 ): Promise<{ reply: string; model: string } | { error: string; retryable?: boolean; retryAfterMs?: number }> {
   const goal = objective.trim();
   signal?.throwIfAborted();
@@ -2895,7 +2896,7 @@ export async function draftOpeningMessage(
   if (!goal) return { error: 'no_objective' };
   const settings = getConfig().goal;
   const endpoint = goalEndpoint();
-  const backend = goalBackendFor(named ?? goalDrivingMode());
+  const backend = goalBackendFor(named ?? goalDrivingMode(), undefined, openingProvider);
   if (backend === 'templates') return { reply: goal + GOAL_MARKER_INSTRUCTION, model: 'Offline Goal' };
   const key = backend === 'api' ? await goalProviderKey(endpoint.kind) : null;
   // Custom endpoints may be keyless; only OpenRouter fails here without one.

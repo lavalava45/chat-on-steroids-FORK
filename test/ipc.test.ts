@@ -985,6 +985,16 @@ it('native opening cancellation aborts the exact IPC invocation and prevents a l
   } finally { draft.mockRestore(); }
 });
 
+it('forwards the selected Gemini opening provider through native IPC', async () => {
+  const goal = await import('../src/main/goal.js');
+  const draft = vi.spyOn(goal, 'draftOpeningMessage').mockResolvedValue({ reply: 'Inspect the file', model: 'Gemini Web' });
+  try {
+    const result = await handlers.get('sessions:goalOpening')!(null, { text: 'Inspect', mode: 'goal', requestId: '8cc30ff8-6708-4a4d-a8dc-01790e720865', provider: 'gemini' });
+    expect(result).toMatchObject({ ok: true });
+    expect(draft).toHaveBeenCalledWith('Inspect', 'goal', expect.any(Function), expect.any(AbortSignal), Infinity, 'gemini');
+  } finally { draft.mockRestore(); }
+});
+
 it('projects exact retained worker parents without adopting same-name unrelated recordings', async () => {
   const prime = await createSession({ title: 'Parent', conversationId: 'parent-projection' });
   spawn({ workers: [{ task: 'test parent identity' }], caller: { conversationId: 'parent-projection' } });

@@ -284,6 +284,12 @@ describe('Goal decision backends', () => {
     expect(browser.request.mock.calls[0]?.[0]).toContain('successful tool calls');
     expect(browser.request.mock.calls[0]?.[2]).toMatchObject({ provider: 'gemini' });
   });
+  it('routes a named fresh Gemini Goal opening without a ChatGPT helper', async () => {
+    await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: true, backend: 'chatgpt' } });
+    browser.request.mockResolvedValueOnce('{"action":"continue","reply":"Check the file"}');
+    expect(await goal.draftOpeningMessage('Check a file', 'goal', undefined, undefined, Infinity, 'gemini')).toMatchObject({ model: 'Gemini Web' });
+    expect(browser.request.mock.calls[0]?.[2]).toMatchObject({ provider: 'gemini', model: null, reasoningEffort: null });
+  });
   it('accepts the decision a GPT-6 helper returns in a json code block', async () => {
     await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: true, backend: 'chatgpt' } });
     const id = 'fenced-helper';

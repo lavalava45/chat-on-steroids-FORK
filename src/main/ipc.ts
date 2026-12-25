@@ -3127,13 +3127,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   onGoalChange(() => push('session:changed'));
   handle('tasks:cancel', async payload => cancelTaskRequest(z.object({ requestId: z.string().uuid() }).parse(payload).requestId));
   handle('sessions:goalOpening', async payload => {
-    const { text, mode, requestId } = z.object({ text: z.string().trim().min(1).max(MAX_TASK_REQUEST_CHARS),
-      mode: z.enum(['goal', 'loop']), requestId: z.string().uuid() }).parse(payload);
-    const backend = goalBackendFor(mode);
+    const { text, mode, requestId, provider } = z.object({ text: z.string().trim().min(1).max(MAX_TASK_REQUEST_CHARS),
+      mode: z.enum(['goal', 'loop']), requestId: z.string().uuid(), provider: z.enum(['chatgpt', 'gemini']).default('chatgpt') }).parse(payload);
+    const backend = goalBackendFor(mode, undefined, provider);
     const publish = (progress: import('../shared/task-progress.js').TaskProgressUpdate) => push('task:progress', { requestId, ...progress });
-    return runTaskRequest(requestId, JSON.stringify(['goal', text, mode]), async signal => {
-      if (goalBackendFor(mode) !== backend) throw new Error('task_settings_changed');
-      const drafted = await draftOpeningMessage(text, mode, publish, signal);
+    return runTaskRequest(requestId, JSON.stringify(['goal', text, mode, provider]), async signal => {
+      if (goalBackendFor(mode, undefined, provider) !== backend) throw new Error('task_settings_changed');
+      const drafted = await draftOpeningMessage(text, mode, publish, signal, Infinity, provider);
       if ('error' in drafted) throw nativeGoalFailure(drafted.error, backend, drafted.retryAfterMs);
       signal.throwIfAborted(); publish({ phase: 'ready', text: drafted.reply.slice(-8000) });
       return drafted;

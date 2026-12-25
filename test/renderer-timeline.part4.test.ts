@@ -390,6 +390,37 @@ it('streams a new Goal opening, queues it once, and displays authoritative deliv
   expect(row.getAttribute('aria-busy')).toBe('false');
 });
 
+it('keeps the chosen Gemini provider for both the named Goal helper and its fresh executor', async () => {
+  const { w, live } = await boot([], false);
+  const provider = w.document.getElementById('composerProvider') as HTMLSelectElement;
+  provider.value = 'gemini'; provider.dispatchEvent(new w.Event('change'));
+  const opening = vi.fn(async () => ({ ok: true, data: { reply: 'Inspect the file', model: 'Gemini Web' } }));
+  (w as any).api.draftGoalOpening = opening;
+  const objective = w.document.getElementById('sessionObjective') as HTMLTextAreaElement;
+  objective.value = 'Audit a file'; objective.dispatchEvent(new w.Event('input'));
+  w.document.getElementById('saveSessionObjective')!.click(); await settle();
+  expect(opening).toHaveBeenCalledWith('Audit a file', 'goal', expect.any(String), 'gemini');
+  expect(live.sent).toHaveLength(1);
+  expect(live.sent[0]).toMatchObject({ provider: 'gemini', model: null, reasoningEffort: null, automation: 'goal' });
+});
+
+it('cancels a fresh named Goal when the provider changes away and back', async () => {
+  const { w, live } = await boot([], false);
+  const api = (w as any).api;
+  api.cancelTaskRequest = vi.fn(async () => ({ ok: true, data: true }));
+  let finish!: (value: any) => void;
+  api.draftGoalOpening = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  const objective = w.document.getElementById('sessionObjective') as HTMLTextAreaElement;
+  objective.value = 'Audit a file'; objective.dispatchEvent(new w.Event('input'));
+  w.document.getElementById('saveSessionObjective')!.click();
+  const requestId = api.draftGoalOpening.mock.calls[0][2];
+  const provider = w.document.getElementById('composerProvider') as HTMLSelectElement;
+  for (const value of ['gemini', 'chatgpt']) { provider.value = value; provider.dispatchEvent(new w.Event('change')); }
+  finish({ ok: true, data: { reply: 'Stale opening', model: 'fixture' } }); await settle();
+  expect(api.cancelTaskRequest).toHaveBeenCalledWith(requestId);
+  expect(live.sent).toEqual([]);
+});
+
 it('preserves an Off goal and never sends its late generated opening after Off and On', async () => {
   const { w, live, progress } = await boot([], false);
   const cancel = vi.fn(async () => ({ ok: true, data: true }));

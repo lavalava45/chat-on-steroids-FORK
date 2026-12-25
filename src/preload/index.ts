@@ -11,6 +11,7 @@ import type { SessionControlsView } from '../main/bridge.js';
 import type { InputAttachment } from '../shared/input.js';
 import type { ModelUsage, UsageOverview } from '../shared/usage.js';
 import type { ProviderUsage } from '../shared/provider-usage.js';
+import type { ChatProvider } from '../shared/provider.js';
 import type { InputArgs, InputEntry } from '../main/session/input.js';
 import type { ChatgptProjectChoice, LocalProject, ProjectColor, ProjectPermissionMode, RelatedFolderView } from '../shared/projects.js';
 import type { ProjectDirectoryListing, ProjectFileMutationResult, ProjectFilePreview, ProjectFileSaveResult, ProjectFilesChanged } from '../shared/project-files.js';
@@ -553,8 +554,8 @@ const api = {
     return () => ipcRenderer.removeListener('task:progress', wrapped);
   },
   cancelTaskRequest: (requestId: string) => call<boolean>('tasks:cancel', { requestId }),
-  draftGoalOpening: (text: string, mode: 'goal' | 'loop', requestId: string) =>
-    call<{ reply: string; model: string }>('sessions:goalOpening', { text, mode, requestId }),
+  draftGoalOpening: (text: string, mode: 'goal' | 'loop', requestId: string, provider: ChatProvider = 'chatgpt') =>
+    call<{ reply: string; model: string }>('sessions:goalOpening', { text, mode, requestId, provider }),
   onSwarmChanged: (listener: (state: SwarmState) => void): (() => void) => {
     const wrapped = (_event: unknown, state: SwarmState): void => listener(state);
     ipcRenderer.on('swarm:changed', wrapped);

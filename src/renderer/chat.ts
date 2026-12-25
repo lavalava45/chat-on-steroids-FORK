@@ -10783,6 +10783,11 @@ export function initChat(next: Deps): void {
     if (config) paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
   });
   document.getElementById('composerProvider')?.addEventListener('change', () => {
+    if (!selectedId) {
+      goalIntentGeneration++;
+      composerDiscoveryGeneration++;
+      if (goalProgress && !goalProgress.inputId) cancelGoalRequest();
+    }
     const summary = sessions.find(row => row.id === selectedId);
     applyComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, composerSessionSelection(summary) ?? null);
     syncComposerProviderUi();
@@ -10879,7 +10884,8 @@ export function initChat(next: Deps): void {
       if (!id) {
         const draft = objective.value, mode = $<HTMLSelectElement>('sessionObjectiveMode').value as 'goal' | 'loop';
         if (!draft.trim()) return;
-        const settings = confirmedComposerModel();
+        const provider = sessionProvider(null);
+        const settings = provider === 'gemini' ? { model: null, reasoningEffort: null } : confirmedComposerModel();
         if (!settings) { toast(t('Reload model choices and select an available model and thinking effort before sending.')); return; }
         closeObjectiveEditor();
         const selection = selectionGeneration, intent = goalIntentGeneration, requestId = crypto.randomUUID();
@@ -10890,15 +10896,15 @@ export function initChat(next: Deps): void {
         automation.dataset.edited = 'true'; paintAutomationSwitch();
         goalProgress = { requestId, selection, phase: 'preparing', text: '' };
         const button = $<HTMLButtonElement>(buttonId); button.dataset.busy = 'true'; paintTaskActions(); paintGoalProgress();
-        const current = () => selectedId === null && selectionGeneration === selection && goalIntentGeneration === intent && objective.value === draft && automation.value === mode;
+        const current = () => selectedId === null && selectionGeneration === selection && goalIntentGeneration === intent && sessionProvider(null) === provider && objective.value === draft && automation.value === mode;
         try {
-          const result = await api.draftGoalOpening(draft.trim(), mode, requestId);
+          const result = await api.draftGoalOpening(draft.trim(), mode, requestId, provider);
           const opening = result.ok ? result.data : null;
           if (!result.ok && current() && goalProgress?.requestId === requestId) goalProgress.error = result.error;
           if (!current()) { if (goalProgress?.requestId === requestId) { goalProgress.phase = 'paused'; paintGoalProgress(); } return; }
           if (!opening) { if (goalProgress?.requestId === requestId) { goalProgress.phase = 'failed'; goalProgress.error ||= 'Opening message generation failed'; paintGoalProgress(); } return; }
           const dueAt = Date.now(), inputId = crypto.randomUUID();
-          const entry: InputEntry = { id: inputId, sessionId: null, projectId, text: opening.reply, objective: draft.trim(), authoredSource: 'objective', automation: mode,
+          const entry: InputEntry = { id: inputId, sessionId: null, projectId, ...(provider === 'gemini' ? { provider } : {}), text: opening.reply, objective: draft.trim(), authoredSource: 'objective', automation: mode,
             loopAfterTurn: openingLoopDelivery(),
             mode: 'auto', dueAt, model, reasoningEffort, state: 'queued', owner: null, createdAt: dueAt, conversationId: null };
           setStartingInput(inputId, entry); pendingNewInput = { id: inputId, generation: selection };
