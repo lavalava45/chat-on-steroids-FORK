@@ -32,6 +32,8 @@ export interface ProviderCapabilities {
   nativeFileUpload: boolean;
   /** Whether native branch/edit-in-place operations exist. */
   branchEdit: boolean;
+  /** Whether the installed adapter implements the native Compact & Resume transaction. */
+  compactResume: boolean;
   /** Whether ChatGPT's React Fiber / usage MAIN-world observers apply. */
   fiberObserver: boolean;
   /**
@@ -49,6 +51,7 @@ const PROVIDER_CAPABILITIES: Record<ChatProvider, ProviderCapabilities> = {
     temporaryChatUrl: true,
     nativeFileUpload: true,
     branchEdit: true,
+    compactResume: true,
     fiberObserver: true,
     inlineEditorCharsHint: null
   },
@@ -59,6 +62,7 @@ const PROVIDER_CAPABILITIES: Record<ChatProvider, ProviderCapabilities> = {
     temporaryChatUrl: false,
     nativeFileUpload: true,
     branchEdit: false,
+    compactResume: false,
     fiberObserver: false,
     inlineEditorCharsHint: 32_000
   }

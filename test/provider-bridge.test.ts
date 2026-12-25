@@ -168,6 +168,25 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
 }
 
 describe('bridge provider-tool transport', () => {
+  it.each(['gemini', 'chatgpt'] as const)('does not reserve Compact & Resume on a provider without its native continuation transport (%s)', async provider => {
+    const { compactSession, cancelSessionCompaction } = await import('../src/main/bridge.js');
+    const { continuationForSession } = await import('../src/main/session/continuation.js');
+    const { automaticCompactionAllowed, autoCompactionReady } = await import('../src/main/session/store.js');
+    const session = await createSession({ conversationId: provider === 'gemini' ? GEMINI_CID : CHATGPT_CID, provider });
+    const oversized = { ...session, contextTokens: 1_000_000 };
+    if (provider === 'gemini') {
+      await expect(compactSession(session.id)).rejects.toThrow('Compact & Resume is not yet available for Gemini');
+      expect(continuationForSession(session.id)).toBeFalsy();
+      expect(automaticCompactionAllowed(oversized)).toBe(false);
+      expect(autoCompactionReady(oversized, true)).toBe(false);
+    } else {
+      expect(automaticCompactionAllowed(oversized)).toBe(true);
+      expect(autoCompactionReady(oversized, true)).toBe(true);
+      await compactSession(session.id);
+      expect(continuationForSession(session.id)?.state).toBe('awaiting-summary');
+      await cancelSessionCompaction(session.id);
+    }
+  });
   it.each(['gemini', 'chatgpt'] as const)('keeps fresh-chat selection catalog evidence in its provider (%s)', async provider => {
     const catalog = await import('../src/main/chat-models.js');
     const { writeDurableNow } = await import('../src/main/durable.js');

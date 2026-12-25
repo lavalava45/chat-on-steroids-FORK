@@ -4107,6 +4107,7 @@ function compactionWaitText(reason?: import('../main/bridge.js').SessionControls
   switch (reason) {
     case 'off': return t("Auto-compaction off");
     case 'pro': return t("Auto-compaction off for Pro");
+    case 'unsupported': return t("Compact & Resume is not yet available for Gemini");
     case 'dismissed': return t("Recovery paused: open the chat to continue.");
     case 'stopped': return t("Stop requested");
     case 'refused': return t("Auto-compaction refused this turn. A new turn can try again.");

@@ -52,6 +52,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
+import { providerCapabilities, providerForConversationId } from '../../shared/provider.js';
 import { MAX_COMPACT_FOCUS_CHARS } from '../../shared/handoff.js';
 import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort, type SessionSummary } from '../../shared/session.js';
 import { logInfo, logWarn } from '../logger.js';
@@ -919,6 +920,11 @@ export async function openContinuationNow(
   focus: string | null = null,
   failedTurn?: string
 ): Promise<ContinuationView> {
+  // A durable ticket is an ownership fence, not an indication that a browser
+  // might eventually learn to transport it. Do not reserve Gemini for the
+  // stock companion's /compact and fresh-chat resume protocol.
+  if (!providerCapabilities(providerForConversationId(fromConversationId)).compactResume)
+    throw new Error('Compact & Resume is not yet available for Gemini');
   sweep();
   const existing = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
   if (existing) return view(existing);
@@ -1331,6 +1337,7 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
   sweep();
   const session = await getSession(sessionId);
   if (!session?.conversationId) return null;
+  if (!providerCapabilities(providerForConversationId(session.conversationId)).compactResume) return null;
   if ([...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
   const usable = await usableSummary(sessionId, handoffId);
   if (!usable) return null;

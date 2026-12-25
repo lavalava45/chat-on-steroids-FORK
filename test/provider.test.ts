@@ -108,12 +108,14 @@ describe('shared provider contract', () => {
     expect(cg.nativeMcpTunnel).toBe(true);
     expect(cg.fiberObserver).toBe(true);
     expect(cg.branchEdit).toBe(true);
+    expect(cg.compactResume).toBe(true);
     expect(cg.temporaryChatUrl).toBe(true);
     expect(cg.inlineEditorCharsHint).toBeNull();
 
     expect(gm.nativeMcpTunnel).toBe(false);
     expect(gm.fiberObserver).toBe(false);
     expect(gm.branchEdit).toBe(false);
+    expect(gm.compactResume).toBe(false);
     expect(gm.temporaryChatUrl).toBe(false);
     expect(gm.nativeFileUpload).toBe(true);
     expect(gm.inlineEditorCharsHint).toBe(32_000);

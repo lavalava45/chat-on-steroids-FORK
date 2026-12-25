@@ -1,4 +1,4 @@
-import { CHAT_PROVIDERS, isGeminiConversationId, isProviderConversationId, providerChatUrl, providerNewChatUrl, type ChatProvider } from '../shared/provider.js';
+import { CHAT_PROVIDERS, isGeminiConversationId, isProviderConversationId, providerCapabilities, providerForConversationId, providerChatUrl, providerNewChatUrl, type ChatProvider } from '../shared/provider.js';
 import { dispatchProviderTool, recoverProviderToolResult } from './mcp/provider-dispatch.js';
 import { stageGeminiPromptFile, stageGeminiResultFile, stageGeminiUserFiles } from './mcp/gemini-result-file.js';
 import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
@@ -2811,7 +2811,7 @@ export type SessionControlsView = {
   blocked: 'worker' | 'blocked' | '';
   job: ResumeJobView | null;
   /** Read-only explanation for a chat above the automatic threshold without an open ticket. */
-  compactionWait?: 'off' | 'pro' | 'dismissed' | 'stopped' | 'refused' | 'idle';
+  compactionWait?: 'off' | 'pro' | 'unsupported' | 'dismissed' | 'stopped' | 'refused' | 'idle';
   /**
    * The session's latest saved summary, offered when a Compact & Resume has waited STUCK_SUMMARY_MS without
    * ChatGPT writing one (2026-11-01): "Continue in a new chat from the last summary" replaces that ticket.
@@ -2899,7 +2899,7 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
   const recovery = await sessionRecoveryCountdowns(sessionId, id);
   const goalWait = blocked || !goalActiveFor(id) ? null : draft ? draftReviewWait(id, draft.stage)
     : await goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined);
-  const lastSummary = await stuckSummaryOffer(sessionId, session);
+  const lastSummary = providerCapabilities(providerForConversationId(id)).compactResume ? await stuckSummaryOffer(sessionId, session) : null;
   const control = goalSwitchFor(id);
   return { sessionId, plan, userRequests, conversationId: id, activeTurnId, heldTurnId, finishHeld,
     recovery,
@@ -2925,6 +2925,7 @@ function compactionWaitReason(session: SessionSummary): SessionControlsView['com
   const config = getConfig().compaction;
   if (!id || config.autoTokens <= 0 || session.contextTokens < config.autoTokens || continuationForSession(session.id)) return undefined;
   if (!config.auto) return 'off';
+  if (!providerCapabilities(providerForConversationId(id)).compactResume) return 'unsupported';
   if (!automaticCompactionAllowed(session)) return 'pro';
   if (session.browserRecoveryDismissedAt !== undefined) return 'dismissed';
   if (stopRequestedFor(id)) return 'stopped';
@@ -3579,7 +3580,8 @@ export async function compactSession(sessionId: string, focus?: string | null): 
 }
 /** Compact & Resume again from the summary an abandoned run already captured (#1215). */
 export async function resumeFromSavedSummary(sessionId: string, handoffId: string, options: { refuseIfCompacting?: boolean } = {}): Promise<SessionControlsView> {
-  await controlledConversation(sessionId);
+  const id = await controlledConversation(sessionId);
+  if (!providerCapabilities(providerForConversationId(id)).compactResume) throw new Error('Compact & Resume is not yet available for Gemini');
   // A summary that cannot be used ends nothing: the waiting Compact & Resume stays (CodeRabbit on #2019).
   if (!await savedSummaryUsable(sessionId, handoffId)) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
   // The person chose the saved summary over a Compact & Resume still waiting for ChatGPT's: that ticket ends.
@@ -8963,7 +8965,8 @@ function queueResumeCommand(sessionId: string, token: string): Command | null {
   // A delayed capture/queue caller can outlive the retained terminal receipt.
   // Missing custody is not a fresh continuation, nor may another session's
   // token reserve this session's replacement tab.
-  if (!entry || entry.sessionId !== sessionId || !entry.handoffId) return null;
+  if (!entry || entry.sessionId !== sessionId || !entry.handoffId ||
+      !providerCapabilities(providerForConversationId(entry.from)).compactResume) return null;
   const state = entry.state;
   if (state === 'committed' || state === 'aborted') {
     // Capture retries can retrieve a stored handoff after its transport is gone.
@@ -12387,6 +12390,9 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       await cancelAutomaticResumesNow(entry.sessionId, 'automatic-policy');
       continue;
     }
+    // Legacy manual tickets remain explicitly cancellable, but must not
+    // launch stock companion repairs against an unsupported provider.
+    if (!providerCapabilities(providerForConversationId(entry.from)).compactResume) continue;
     const phase = compactionPhaseOf(entry);
     let watch = compactionWatch.get(entry.from);
     if (!watch || watch.token !== entry.token || watch.phase !== phase) {
