@@ -375,12 +375,21 @@
     if (!dom.composerTextMatches(dom.editor(document), text))
       throw mismatch();
     if (dom.quotaBanner(document)) throw new Error('gemini_quota_reached');
+    const boundary = dom.turnState(document);
+    const sameBoundary = () => {
+      const now = dom.turnState(document);
+      return active === sendOwner && location.href === sendUrl &&
+        now.sectionCount === boundary.sectionCount && now.userQueryCount === boundary.userQueryCount &&
+        now.lastRole === boundary.lastRole && now.lastTurnId === boundary.lastTurnId &&
+        now.lastText === boundary.lastText && now.lastUserText === boundary.lastUserText &&
+        now.generating === boundary.generating;
+    };
     if (authorize && !(await authorize())) throw new Error('gemini_send_authority_withdrawn');
-    if (active !== sendOwner || location.href !== sendUrl) throw new Error('gemini_send_owner_changed');
+    if (!sameBoundary()) throw new Error('gemini_send_owner_changed');
     const sendGuard = unwrap(await send('gemini_send_guard', { inputId: sendOwner?.inputId, owner,
       conversationId: sendCid }));
     if (!sendGuard.ok) throw new Error(sendGuard.error || 'gemini_send_owner_changed');
-    if (active !== sendOwner || location.href !== sendUrl) throw new Error('gemini_send_owner_changed');
+    if (!sameBoundary()) throw new Error('gemini_send_owner_changed');
     if (dom.hasUnexpectedComposerAttachment(document, packet?.filenames ?? packet?.filename ?? null))
       throw new Error('gemini_unexpected_attachment');
     if (dom.quotaBanner(document)) throw new Error('gemini_quota_reached');
@@ -392,7 +401,10 @@
     if (beforeClick) beforeClick();
     buttons[0].click();
     for (let i = 0; i < 60; i++) {
-      if (confirmEcho ? confirmEcho() : dom.hasResultEcho(document, echoPrefix, packet?.filenames ?? packet?.filename)) return true;
+      // Only a new opening may legitimately acquire a conversation after Send.
+      // A bound chat's uncertain delivery remains pending if its page moves.
+      if (active !== sendOwner || (sendCid && dom.geminiConversationIdFromUrl(location.href) !== sendCid)) return false;
+      if (confirmEcho ? confirmEcho() : dom.hasResultEcho(document, echoPrefix, packet?.filenames ?? packet?.filename, boundary.userQueryCount)) return true;
       await sleep(150);
     }
     return false;

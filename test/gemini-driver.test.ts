@@ -1735,4 +1735,30 @@ it('A2: return confirmed partial results and identify commands never dispatched'
     await drv.flush(20);
     expect(drv.clickedStops).toHaveLength(0);
   });
+  it('retains a recovered receipt when the native question changes during final Send custody',async()=>{
+    const turn='r_receipt_guard';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'tool call')),initialState:init({activeTurnId:turn,pendingTurnId:turn,pendingResult:true,pendingCalls:[{callId:'saved',tool:'read',surface:'core',attempted:true}]}),onSendClick:appendUser,onMessage(type,payload,doc){
+      if(type==='gemini_tool_step'&&payload.action==='recover')return ok({status:'completed',tool:'read',surface:'core',result:{content:[{type:'text',text:'saved'}]}});
+      if(type==='gemini_send_guard'){appendUser(doc,'New personal question');appendModel(doc,'r_other','Personal answer');}
+      return ok();
+    }});
+    await drv.flush(40);
+    expect(drv.calls.some(c=>c.type==='gemini_send_guard')).toBe(true);
+    expect(drv.clickedSends).toHaveLength(0);
+    expect(drv.readState()?.active).toMatchObject({pendingResult:true,resultDeliveryPending:false});
+  });
+  it('does not confirm a result echo from another chat after native Send',async()=>{
+    const turn='r_receipt_echo_nav';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'tool call')),initialState:init({activeTurnId:turn,pendingTurnId:turn,pendingResult:true,pendingCalls:[{callId:'saved',tool:'read',surface:'core',attempted:true}]}),onSendClick(doc,text){
+      doc.defaultView!.history.replaceState(null,'','/app/cccc3333dddd4444');
+      appendUser(doc,text);
+    },onMessage(type,payload){
+      if(type==='gemini_tool_step'&&payload.action==='recover')return ok({status:'completed',tool:'read',surface:'core',result:{content:[{type:'text',text:'saved'}]}});
+      return ok();
+    }});
+    await drv.flush(40);
+    expect(drv.clickedSends).toHaveLength(1);
+    expect(drv.readState()?.active).toMatchObject({pendingResult:true,resultDeliveryPending:true,uncertain:true});
+    expect(drv.readState()?.handledTurns).not.toContain(turn);
+  });
 });
