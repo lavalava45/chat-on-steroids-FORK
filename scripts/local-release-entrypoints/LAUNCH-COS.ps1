@@ -1,4 +1,4 @@
-param([switch]$Background, [switch]$Describe, [switch]$Rollback)
+﻿param([switch]$Background, [switch]$Describe, [switch]$Rollback)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -58,7 +58,7 @@ try {
     exit 0
   }
   if (@(Get-CimInstance Win32_Process -Filter "Name='Chat On Steroids.exe'").Count -gt 0) {
-    if (-not $Background) { 'COS is already running. Exit it through the tray before switching versions.' }
+    if (-not $Background) { 'COS уже запущен. Для смены сборки сначала закройте его через Quit в трее.' }
     exit 0
   }
   if (Test-Path -LiteralPath $backupMarker) {
@@ -73,20 +73,36 @@ try {
   # Above guard guarantees COS is not running, and the profile backup gate remains intact.
   $godotMigration = 'E:\Downloads\devspace-test\godot-mcp-bridge\configure-cos.js'
   if (Test-Path -LiteralPath $godotMigration) {
-    & 'C:\Program Files\nodejs\node.exe' $godotMigration
+    & 'C:\Program Files\nodejs\node.exe' $godotMigration | Out-File -LiteralPath $log -Append -Encoding utf8
     if ($LASTEXITCODE -ne 0) {
       Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) Godot MCP migration pending: exit $LASTEXITCODE" -Encoding UTF8
+      if (-not $Background) { Write-Warning "Дополнительная настройка Godot не завершена. Подробности в $log; запуск COS продолжается." }
     }
+  }
+  if (-not $Background) {
+    Write-Host "COS $($selected.version) | коммит $($selected.sourceCommit.Substring(0,9))"
+    Write-Host "Пакет: $($selected.directory)"
+    Write-Host "Регистрация сборки, EXE, app.asar и записанные хеши основного расширения: проверены."
+    foreach ($entry in @(@('ChatGPT Companion','extension'), @('Gemini Addon','extension-gemini'))) {
+      $stampFile = Join-Path $current "resources\$($entry[1])\build-stamp.txt"
+      if (Test-Path -LiteralPath $stampFile -PathType Leaf) {
+        $stamp = (Get-Content -LiteralPath $stampFile -Raw).Trim()
+        Write-Host "$($entry[0]): пакет $stamp (подключение браузера ещё не проверено)"
+      }
+    }
+    if ($Rollback) { Write-Host 'Режим отката на предыдущую сборку.' }
   }
   if ($Background) {
     Start-Process -FilePath $exe -WorkingDirectory $current -ArgumentList @('--background')
   } else {
     Start-Process -FilePath $exe -WorkingDirectory $current
+    Write-Host "Запуск запрошен. Дождитесь окна COS; проверка соединения с браузером выполняется отдельно."
+    Write-Host "Диагностический журнал: $log"
   }
 } catch {
   $line = "$(Get-Date -Format o) Launch blocked: $($_.Exception.Message)"
   Add-Content -LiteralPath $log -Value $line -Encoding UTF8
-  Write-Error $_.Exception.Message
+  Write-Error ("Запуск остановлен: " + $_.Exception.Message)
   exit 1
 } finally {
   if ($null -ne $registrationLock) { $registrationLock.Dispose() }
