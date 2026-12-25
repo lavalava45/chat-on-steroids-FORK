@@ -233,10 +233,13 @@
   }
 
   async function isStopRequested(cid, turnId = null) {
-    if (!cid || !active || active.purpose === 'decision') return null;
+    const ctx = active;
+    const stillOwned = () => active === ctx && ctx?.conversationId === cid &&
+      dom.geminiConversationIdFromUrl(location.href) === cid;
+    if (!cid || !ctx || ctx.purpose === 'decision' || !stillOwned()) return null;
     const raw = await send('gemini_activity', { conversationId: cid }).catch(() => null);
     const res = unwrap(raw);
-    if (!res.ok || !res.data) return null;
+    if (!res.ok || !res.data || !stillOwned()) return null;
     const stopTurn = res.data.stopTurn;
     if (!stopTurn || typeof stopTurn !== 'object') return false;
     const stopId = typeof stopTurn.turnId === 'string' ? stopTurn.turnId : null;
@@ -247,6 +250,7 @@
 
   const clickedStopControls = new WeakSet();
   function clickOwnedStop(state, allowUnhydrated = false) {
+    if (!active?.conversationId || dom.geminiConversationIdFromUrl(location.href) !== active.conversationId) return;
     const expected = active?.stopRequestedTurnId || active?.activeTurnId;
     if (state.lastTurnId ? (!expected || expected !== state.lastTurnId) :
         !(ownsLatestQuery(state) || (allowUnhydrated && expected && !state.lastRole))) return;
@@ -258,6 +262,7 @@
   }
 
   function haltForStop(requestedTurnId = null) {
+    if (!active?.conversationId || dom.geminiConversationIdFromUrl(location.href) !== active.conversationId) return;
     if (active) {
       active.stopped = true;
       if (requestedTurnId) active.stopRequestedTurnId = requestedTurnId;
@@ -736,7 +741,9 @@
       // Stop must remain visible even while result preparation or a receipt is held.
       let activityData = null;
       if (active && cid && active.purpose !== 'decision' && !active.stopped) {
+        const ctx = active;
         const actRes = unwrap(await send('gemini_activity', { conversationId: cid }));
+        if (active !== ctx || dom.geminiConversationIdFromUrl(location.href) !== cid) return;
         if (actRes.ok && actRes.data) {
           activityData = actRes.data;
           const stopTurn = actRes.data.stopTurn;

@@ -1710,4 +1710,29 @@ it('A2: return confirmed partial results and identify commands never dispatched'
     await drv.runNextTick(20); await drv.runNextTick(20);
     expect(drv.clickedStops).toHaveLength(1); expect(eventsOf(drv).filter(e=>e.kind==='turn_end')).toHaveLength(0);
   });
+  it('does not apply a delayed Stop response after navigating away from its chat',async()=>{
+    const turn='r_stop_nav';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'working','streaming')+'<button data-test-id="stop-button">Stop</button>'),initialState:init({turnStarted:true,activeTurnId:turn}),onMessage(type,_payload,doc){
+      if(type==='gemini_activity'){
+        doc.defaultView!.history.replaceState(null,'','/app/cccc3333dddd4444');
+        return ok({stopTurn:{turnId:turn}});
+      }
+      return ok();
+    }});
+    await drv.flush(20);
+    expect(drv.clickedStops).toHaveLength(0);
+    expect(drv.readState()?.active?.stopped).toBe(false);
+  });
+  it('does not click a late Stop control after its confirmation navigates away',async()=>{
+    const turn='r_stop_retry_nav';
+    const drv=mountDriver({url,html:html(user('COS-TASK '+TAG+' original')+model(turn,'working','streaming')+'<button data-test-id="stop-button">Stop</button>'),initialState:init({turnStarted:true,activeTurnId:turn,stopped:true,stopRequestedTurnId:turn}),onMessage(type,_payload,doc){
+      if(type==='gemini_activity'){
+        doc.defaultView!.history.replaceState(null,'','/app/cccc3333dddd4444');
+        return ok({stopTurn:{turnId:turn}});
+      }
+      return ok();
+    }});
+    await drv.flush(20);
+    expect(drv.clickedStops).toHaveLength(0);
+  });
 });
