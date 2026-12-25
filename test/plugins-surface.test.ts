@@ -17,6 +17,7 @@ import * as input from '../src/main/session/input.js';
 import * as agents from '../src/main/agents.js';
 import * as ownership from '../src/main/codex/ownership.js';
 import * as bridge from '../src/main/bridge.js';
+import { invokePluginTool } from '../src/main/mcp/tools-plugins.js';
 
 const plugin = vi.hoisted(() => ({
   enabled: true,
@@ -263,5 +264,22 @@ it('preserves an upstream exec tool instead of replacing its individual contract
     // The dispatcher now also forwards internal progress and caller context;
     // those additions must not replace the provider's own exec contract.
     expect(plugin.call.mock.calls[0]?.slice(0, 3)).toEqual(['exec', { name: 'scene' }, expect.any(Function)]);
+  } finally { plugin.declaration.name = name; }
+});
+
+it('preserves the same upstream exec contract for native Gemini dispatch', async () => {
+  const name = plugin.declaration.name;
+  const conversationId = 'gemini-1234567890abcdef';
+  const requestId = `gw_${randomUUID()}`;
+  const session = await createSession({ conversationId, provider: 'gemini', title: 'Gemini plugin exec' });
+  observeRequestCorrelation({ requestId, conversationId, sessionId: session.id, messageId: 'r_1234567890abcdef', tool: 'exec', observedAt: Date.now() });
+  try {
+    plugin.declaration.name = 'exec';
+    const result = await invokePluginTool('exec', { name: 'scene' }, 'gemini-tab', requestId);
+    expect(result?.structuredContent).toEqual({ count: 2 });
+    expect(plugin.call.mock.calls[0]?.slice(0, 2)).toEqual(['exec', { name: 'scene' }]);
+    plugin.enabled = false;
+    expect(await invokePluginTool('exec', { name: 'scene' }, 'gemini-tab', requestId)).toBeNull();
+    expect(plugin.call).toHaveBeenCalledTimes(1);
   } finally { plugin.declaration.name = name; }
 });

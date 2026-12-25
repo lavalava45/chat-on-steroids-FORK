@@ -45,8 +45,8 @@ export async function invokePluginTool(
 ): Promise<ToolResult | null> {
   const tools = pluginManager.tools();
   const codeMode = canAddCodeMode(tools);
-  if (name !== 'exec' && !tools.some(item => item.name === name)) return null;
-  if (name === 'exec' && !codeMode) return null;
+  // A real upstream exec disables synthetic code mode, not the upstream tool.
+  if (!(name === 'exec' && codeMode) && !tools.some(item => item.name === name)) return null;
   const runCode = codeMode
     ? codeModeHandler(
       () => tools.map(tool => ({ name: tool.name, description: tool.description ?? '' })),
