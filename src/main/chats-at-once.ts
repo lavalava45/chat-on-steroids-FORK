@@ -1,6 +1,7 @@
 import { getConfig } from './config.js';
 import { readDurable, writeDurableNow } from './durable.js';
 import { logInfo, logWarn } from './logger.js';
+import { providerForConversationId, type ChatProvider } from '../shared/provider.js';
 
 /**
  * "Chats working at once" (#1694, design reviewed by Haz): at most this many chats work at the
@@ -42,7 +43,7 @@ export type WorkerSlotState = { kind: 'pending' } | { kind: 'over' } | { kind: '
 let workerSlotState: (worker: string, reservedAt: number, now: number) => WorkerSlotState = () => ({ kind: 'pending' });
 export function setWorkerSlotSource(source: (worker: string, reservedAt: number, now: number) => WorkerSlotState): void { workerSlotState = source; }
 
-const waiting = new Map<string, { since: number; asked: number }>();
+const waiting = new Map<string, { since: number; asked: number; provider: ChatProvider }>();
 const admitted = new Map<string, { conversationId: string | null; at: number; seen: boolean; worker?: string }>();
 const limitSeen = new Map<string, { at: number; retryAt: number | null }>();
 let pauseUntil: number | null = null;
@@ -92,12 +93,13 @@ function occupied(now: number): Set<string> {
  * chat. `key` names the waiting send (its input id, a Goal turn, a worker); `conversationId` the
  * chat it goes to, null for a chat not opened yet.
  */
-export function automaticSendRefusal(key: string, conversationId: string | null, now = Date.now()): string | null {
+export function automaticSendRefusal(key: string, conversationId: string | null, now = Date.now(),
+  provider = providerForConversationId(conversationId)): string | null {
   const limit = chatsAtOnceLimit();
   if (!limit) { waiting.clear(); admitted.clear(); return null; }
   const pause = activePause(now);
-  if (pause !== null) {
-    note(key, now);
+  if (pause !== null && provider === 'chatgpt') {
+    note(key, now, provider);
     return `ChatGPT asked to slow down; automatic messages resume at ${new Date(pause).toISOString()}`;
   }
   const taken = occupied(now);
@@ -106,10 +108,13 @@ export function automaticSendRefusal(key: string, conversationId: string | null,
   // A chat already working takes no new slot: this is its own next step.
   if (conversationId !== null && workingChats().has(conversationId)) { waiting.delete(key); return null; }
   for (const [other, entry] of waiting) if (now - entry.asked > WAITER_GONE_MS) waiting.delete(other);
-  note(key, now);
+  note(key, now, provider);
   const free = limit - taken.size;
   if (free <= 0) return `${taken.size} chats are working (limit ${limit})`;
-  const line = [...waiting].sort((a, b) => a[1].since - b[1].since).map(([waiter]) => waiter);
+  // Preserve the shared concurrency limit and FIFO, but a paused ChatGPT
+  // waiter cannot occupy the line ahead of an otherwise eligible Gemini send.
+  const line = [...waiting].filter(([, entry]) => pause === null || entry.provider !== 'chatgpt')
+    .sort((a, b) => a[1].since - b[1].since).map(([waiter]) => waiter);
   const place = line.indexOf(key);
   if (place >= free) return `waiting for a free slot (${place + 1} in line, limit ${limit})`;
   waiting.delete(key);
@@ -121,16 +126,16 @@ export function automaticSendRefusal(key: string, conversationId: string | null,
  * Only ChatGPT's account-wide pause, for a send that already has its slot: rechecked right before
  * Send, since a pause can start between the offer and the click (CodeRabbit on #2051).
  */
-export function automaticPauseRefusal(now = Date.now()): string | null {
+export function automaticPauseRefusal(now = Date.now(), provider: ChatProvider = 'chatgpt'): string | null {
   if (!chatsAtOnceLimit()) return null;
   const pause = activePause(now);
-  return pause === null ? null : `ChatGPT asked to slow down; automatic messages resume at ${new Date(pause).toISOString()}`;
+  return pause === null || provider !== 'chatgpt' ? null : `ChatGPT asked to slow down; automatic messages resume at ${new Date(pause).toISOString()}`;
 }
 
-function note(key: string, now: number): void {
+function note(key: string, now: number, provider: ChatProvider): void {
   const entry = waiting.get(key);
-  if (entry) entry.asked = now;
-  else waiting.set(key, { since: now, asked: now });
+  if (entry?.provider === provider) entry.asked = now;
+  else waiting.set(key, { since: now, asked: now, provider });
 }
 
 /**
@@ -157,13 +162,15 @@ export function workerSlotsRefusal(callerConversationId: string | null, workers:
 /**
  * ChatGPT showed its limit message in a chat (a blocking access-limit notice, with or without a
  * retry time). One chat is that chat's limit, already held there. A second chat within ten minutes
- * is evidence the limit is the account's, and then every chat's automatic sends wait until the
+ * is evidence the limit is the ChatGPT account's, and then its automatic sends wait until the
  * time ChatGPT named, or 15 minutes when it named none.
  *
  * `observedAt` is when the page saw the notice: a replayed old notice, or one from before the
  * person's Resume now, is not new evidence (CodeRabbit on #2051).
  */
 export function noteChatLimit(conversationId: string, retryAt: number | null, observedAt: number, now = Date.now()): void {
+  // Gemini has its own native quota evidence and delivery hold; never mix accounts.
+  if (providerForConversationId(conversationId) !== 'chatgpt') return;
   if (!chatsAtOnceLimit()) return;
   if (!Number.isFinite(observedAt) || observedAt <= resumedAt || now - observedAt > SHARED_LIMIT_WINDOW_MS || observedAt > now + 60_000) return;
   const previous = limitSeen.get(conversationId);
@@ -174,7 +181,7 @@ export function noteChatLimit(conversationId: string, retryAt: number | null, ob
   const until = Math.max(...[...limitSeen.values()].map(seen => seen.retryAt ?? seen.at + DEFAULT_PAUSE_MS));
   if (pauseUntil !== null && pauseUntil >= until) return;
   pauseUntil = until;
-  logWarn(`chats at once: ChatGPT showed its limit in ${limitSeen.size} chats within 10 minutes; automatic messages in every chat wait until ${new Date(until).toISOString()}`);
+  logWarn(`chats at once: ChatGPT showed its limit in ${limitSeen.size} chats within 10 minutes; automatic ChatGPT messages wait until ${new Date(until).toISOString()}`);
   void writeDurableNow(STATE, { version: 1, pauseUntil }).catch(error =>
     logWarn(`chats at once: the pause could not be saved: ${error instanceof Error ? error.message : String(error)}`));
   changed();

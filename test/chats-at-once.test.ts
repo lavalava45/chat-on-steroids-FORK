@@ -113,6 +113,25 @@ it('never pauses while the setting is off', () => {
   expect(automaticSendRefusal('input:c', 'c', 3_000)).toBeNull();
 });
 
+it('does not combine a Gemini limit observation with ChatGPT account evidence', () => {
+  const now = 12_000_000;
+  noteChatLimit('gemini-aabbccddeeff0011', null, now, now);
+  noteChatLimit('a', null, now + 1_000, now + 1_000);
+  expect(chatsAtOnceStatus(now + 1_000).pauseUntil).toBeNull();
+  expect(automaticSendRefusal('input:chatgpt', 'b', now + 1_000)).toBeNull();
+});
+
+it('keeps a Gemini Goal eligible during a ChatGPT pause, including with stock waiters', () => {
+  const now = 13_000_000;
+  getConfig().multiAgent.chatsAtOnce = 1;
+  noteChatLimit('a', null, now, now);
+  noteChatLimit('b', null, now, now);
+  expect(automaticSendRefusal('input:stock', 'c', now)).toMatch(/ChatGPT asked to slow down/);
+  expect(automaticSendRefusal('goal:gemini-aabbccddeeff0011', 'gemini-aabbccddeeff0011', now + 1)).toBeNull();
+  expect(automaticSendRefusal('goal:gemini-1122334455667788', 'gemini-1122334455667788', now + 2)).toMatch(/limit 1/);
+  expect(automaticSendRefusal('input:stock', 'c', now + 3)).toMatch(/ChatGPT asked to slow down/);
+});
+
 // Haz on #2051: a worker's reservation follows the worker, never a timer.
 it('counts a running worker once and gives back the slot of a worker that ended, at once', () => {
   getConfig().multiAgent.chatsAtOnce = 3;

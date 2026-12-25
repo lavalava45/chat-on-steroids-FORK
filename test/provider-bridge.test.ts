@@ -168,6 +168,30 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
 }
 
 describe('bridge provider-tool transport', () => {
+  it('offers and authorizes a Gemini scheduled input independently of the ChatGPT pause', async () => {
+    const slots = await import('../src/main/chats-at-once.js');
+    const bridgeSource = slots.workingChatsSourceForTests();
+    slots.resetChatsAtOnceForTests(); slots.setWorkingChatsSource(() => new Set());
+    try {
+      const { getConfig } = await import('../src/main/config.js');
+      const cfg = getConfig();
+      await saveConfig({ ...cfg, multiAgent: { ...cfg.multiAgent, chatsAtOnce: 2 } });
+      const session = await createSession({ conversationId: GEMINI_CID, provider: 'gemini' });
+      const id = randomUUID(), owner = 'scheduled-gemini';
+      await enqueueInput({ id, sessionId: session.id, projectId: null, mode: 'auto', text: 'Check the issues', dueAt: Date.now(), model: null, reasoningEffort: null, provider: 'gemini',
+        scheduled: { scheduleId: randomUUID(), dueAt: Date.now(), late: false } });
+      const now = Date.now();
+      slots.noteChatLimit('limited-a', null, now, now); slots.noteChatLimit('limited-b', null, now, now);
+      const status = await request('POST', '/status', { addon: true, origin: EXT_ORIGIN, body: { openConversations: [], geminiOpenConversations: [GEMINI_CID] } });
+      expect(status.body.inputs).toContainEqual(expect.objectContaining({ id, provider: 'gemini' }));
+      const payload = { id, owner, conversationId: GEMINI_CID, provider: 'gemini', requiresAuthorization: true };
+      expect((await request('POST', '/input/claim', { origin: EXT_ORIGIN, body: payload })).body.input).toMatchObject({ id });
+      expect((await request('POST', '/input/claim', { origin: EXT_ORIGIN, body: { ...payload, authorize: true } })).body.ok).toBe(true);
+    } finally {
+      await slots.resumeAutomaticSends().catch(() => undefined);
+      slots.resetChatsAtOnceForTests(); slots.setWorkingChatsSource(bridgeSource);
+    }
+  });
   it('issues distinct provider credentials and denies changing HTTP or wake scope', async () => {
     const stock = token;
     const paired = await request('POST', '/pair', { origin: EXT_ORIGIN, auth: null, addon: true, body: { reconnect: true } });

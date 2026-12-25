@@ -11098,7 +11098,7 @@ async function noteRecoveryObservations(
       /^too many requests\b.*temporarily limited.*access.*few minutes/i.test((item.text ?? '').replace(/\s+/g, ' ')));
   noteProviderHistoryBackoff(conversationId, observations);
   if (observations.length) noteOwedActivity(conversationId);
-  // A second chat limited within ten minutes makes the pause every chat's (#1694, only while that
+  // A second ChatGPT chat limited within ten minutes makes the pause account-wide (#1694, only while that
   // setting is on). Every access-limit notice counts, with or without a retry time, at the time the
   // page saw it, so a replayed old notice is not new evidence (CodeRabbit on #2051).
   for (const item of observations) {

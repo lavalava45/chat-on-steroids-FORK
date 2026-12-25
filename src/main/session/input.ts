@@ -813,7 +813,7 @@ async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): 
     if (chatgptProject && chatgptProject.state !== 'linked') return false;
     // This is the same last admission gate used by pendingBrowserInputs. A refusal
     // pauses the pickup clock; an admitted slot belongs to this exact outbox row.
-    if (slotGated(row) && automaticSendRefusal(`input:${row.id}`, conversationId)) return false;
+    if (slotGated(row) && automaticSendRefusal(`input:${row.id}`, conversationId, Date.now(), entryProvider)) return false;
     return true;
   } catch {
     return false;
@@ -1999,7 +1999,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     // Its slot was admitted at the offer; ChatGPT's pause may have started since (CodeRabbit on #2051).
     // Refused like any other last-moment veto: nothing is sent and the claim's own retry rules apply.
     if (slotGated(row)) {
-      const paused = automaticPauseRefusal();
+      const paused = automaticPauseRefusal(Date.now(), row.provider ?? (isGeminiConversationId(conversationId) ? 'gemini' : 'chatgpt'));
       if (paused) { logInfo(`input ${row.id}: Send not authorized: ${paused}`); return false; }
     }
     if (row.companionInputId) {
@@ -2575,7 +2575,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; provider?: C
         // Last, after every other reason not to offer it: a message that cannot go yet anyway must not
         // hold a slot others could use (CodeRabbit on #2051).
         if (entry.state === 'queued' && slotGated(entry)) {
-          const refusal = automaticSendRefusal(`input:${entry.id}`, conversationId);
+          const refusal = automaticSendRefusal(`input:${entry.id}`, conversationId, Date.now(), entryProvider);
           noteSlotWait(entry.id, refusal);
           const now = Date.now(), hold = entry.slotHold;
           if (refusal ? !hold?.open || now - hold.at >= SLOT_HELD_REFRESH_MS : hold?.open) slotHeld.set(entry.id, { at: now, open: !!refusal });
@@ -3036,7 +3036,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     // Chats working at once (#1694), asked again at the claim: a pause may have started, or the
     // slot gone, since the offer (CodeRabbit on #2051). Refused, it simply stays queued.
     if (entry.state === 'queued' && slotGated(entry)) {
-      const refusal = automaticSendRefusal(`input:${entry.id}`, conversationId);
+      const refusal = automaticSendRefusal(`input:${entry.id}`, conversationId, Date.now(), entry.provider ?? (isGeminiConversationId(conversationId) ? 'gemini' : 'chatgpt'));
       noteSlotWait(entry.id, refusal);
       if (refusal) return null;
     }
