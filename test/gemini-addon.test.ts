@@ -384,6 +384,25 @@ describe('independent Gemini addon',()=>{
       expect(f.chrome.debugger.sendCommand).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
+  it.each(['wrong-source','wrong-order','wrong-text-digest','missing-image'])('rejects an unverified native MCP image manifest before CDP (%s)',async scenario=>{
+    const f=fixture();
+    f.tabs.set(81,{id:81,url:gem,status:'complete'});
+    await f.reg(81);
+    const names=['expected.txt','expected-image-1.png'];
+    const artifacts=names.map((filename,index)=>({filename,file:'staged-'+filename,digest:(index?'c':'b').repeat(64)}));
+    const received=scenario==='wrong-order'?[artifacts[1],artifacts[0]]:scenario==='missing-image'?artifacts.slice(0,1):artifacts;
+    f.chrome.tabs.sendMessage.mockImplementation(async()=>({safe:true}));
+    f.fetcher.mockImplementation(async(url:string)=>url.startsWith('chrome-extension')?{text:async()=> '123456789abc'} as any:{ok:true,status:200,json:async()=>url.endsWith('/hello')?{app:'chat-on-steroids',bridge:15,geminiAddonProtocol:1}:url.endsWith('/provider-tool/step')?{
+      filename:names[0],file:artifacts[0]!.file,digest:(scenario==='wrong-text-digest'?'d':'b').repeat(64),
+      sourceDigest:(scenario==='wrong-source'?'e':'a').repeat(64),artifacts:received
+    }:f.payload} as any);
+    vi.stubGlobal('chrome',f.chrome);
+    try {
+      const result=await new Promise<any>(resolve=>f.addon.message({type:'gemini_upload_result',kind:'result-files',navigationEpoch:1,inputId:INPUT,conversationId:G,turnId:'turn1',callIds:['call1'],owner:'owner',digest:'a'.repeat(64),filename:names[0],filenames:names,count:2},{id:'addon',tab:{id:81},documentId:'doc-1',frameId:0,url:gem},resolve));
+      expect(result).toMatchObject({ok:false,error:'gemini_attachment_stage_failed'});
+      expect(f.chrome.debugger.sendCommand).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
   it.each(['safe','draft','pinned','navigated','duplicate','wrong-document','wrong-chat'])('retires only a proven Gemini helper (%s)',async scenario=>{
     const f=fixture(); const tab={id:33,url:gem,status:'complete',pinned:scenario==='pinned'};f.tabs.set(33,tab);
     expect(await f.reg(33)).toMatchObject({ok:true});

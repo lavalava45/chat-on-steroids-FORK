@@ -309,14 +309,16 @@
     if (dom.quotaBanner(document)) throw new Error('gemini_quota_reached');
     let input = dom.editor(document);
     if (!input) throw new Error('gemini_editor_unavailable');
-    if (dom.hasUnexpectedComposerAttachment(document, packet?.kind === 'input-files' ? null : packet?.filename ?? null))
+    if (dom.hasUnexpectedComposerAttachment(document, ['input-files', 'result-files'].includes(packet?.kind) ? null : packet?.filename ?? null))
       throw new Error('gemini_unexpected_attachment');
     if (packet) {
       const ctx = active;
       const cid = ctx?.conversationId;
       const turnId = ctx?.pendingTurnId;
-      const isBatch = packet.kind === 'input-files';
-      const isInput = packet.kind === 'input' || isBatch;
+      const isInputBatch = packet.kind === 'input-files';
+      const isResultBatch = packet.kind === 'result-files';
+      const isBatch = isInputBatch || isResultBatch;
+      const isInput = packet.kind === 'input' || isInputBatch;
       const guard = () => isInput ? initialUploadSafe(ctx, cid) : active === ctx && !ctx?.stopped && !ctx?.resultDeliveryPending &&
         dom.geminiConversationIdFromUrl(location.href) === cid && dom.turnState(document).lastTurnId === turnId &&
         !dom.turnState(document).generating && !dom.boxTexts(dom.editor(document)).some(Boolean);
@@ -329,17 +331,19 @@
         const digest = packet.text === undefined ? null : Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',
           new TextEncoder().encode(packet.text))), b => b.toString(16).padStart(2, '0')).join('');
         const result = unwrap(await send('gemini_upload_result', { conversationId: cid, inputId: ctx.inputId,
-          ...(isInput ? { kind: packet.kind, ...(isBatch ? { count: packet.count, includePrompt: !!packet.filename } : {}) } : { turnId, callIds: packet.callIds ?? ctx.pendingCalls.map(c => c.callId) }),
+          ...(isInput ? { kind: packet.kind, ...(isInputBatch ? { count: packet.count, includePrompt: !!packet.filename } : {}) } : { turnId, callIds: packet.callIds ?? ctx.pendingCalls.map(c => c.callId), ...(isResultBatch ? { kind: packet.kind, count: packet.count, filenames: packet.filenames } : {}) }),
           owner, digest, filename: packet.filename }));
         if (!result.ok) throw new Error(result.error || 'gemini_native_upload_failed');
         if (isBatch) {
           const names = result.data?.filenames;
           if (!Array.isArray(names) || names.length !== packet.count || new Set(names).size !== names.length ||
-              names.some(name => typeof name !== 'string' || !name) || (packet.filename && !names.includes(packet.filename)))
+              names.some(name => typeof name !== 'string' || !name) || (packet.filename && !names.includes(packet.filename)) ||
+              (isResultBatch && names.some((name, index) => name !== packet.filenames[index])))
             throw new Error('gemini_attachment_manifest_unconfirmed');
           packet.filenames = names;
-          ctx.initialFilenames = names;
-          saveState();
+          if (isInputBatch) ctx.initialFilenames = names;
+          else ctx.resultFilename = names;
+          if (!saveState()) throw new Error('gemini_local_intent_not_saved');
         }
         await dom.waitForAttachment(document, packet.filenames ?? packet.filename, guard, sleep);
       }
@@ -564,7 +568,7 @@
         '. They have no results. Reassess only those calls if still needed; do not repeat confirmed calls.';
       if (pkt.packet) pkt.packet.callIds = recovered.map(c => c.callId);
     }
-    if (dom.hasResultEcho(document, pkt.prefix, pkt.packet?.filename)) {
+    if (dom.hasResultEcho(document, pkt.prefix, pkt.packet?.filenames ?? pkt.packet?.filename)) {
       clearPendingResultAfterConfirmedEcho(active.pendingTurnId, pkt.prefix);
       return true;
     }
@@ -596,7 +600,7 @@
         state.settled && !state.generating;
     };
     active.resultEchoPrefix = pkt.prefix;
-    active.resultFilename = pkt.packet?.filename ?? null;
+    active.resultFilename = pkt.packet?.filenames ?? pkt.packet?.filename ?? null;
     active.resultDeliveryPending = false;
     active.preparationFailed = false;
     saveState();
@@ -798,7 +802,7 @@
           'gemini_native_edit_failed', 'gemini_attachment_unconfirmed', 'gemini_quota_reached'].includes(ctx.lastError);
         if (!retryable || !cid || ctx.resultDeliveryPending || (ctx.preparationRetries ?? 0) >= 2 ||
             dom.boxTexts(dom.editor(document)).some(Boolean) || dom.hasUnexpectedComposerAttachment(document) ||
-            (ctx.resultFilename && dom.attachmentChipPresent(dom.composerAttachmentScope(document), ctx.resultFilename))) return;
+            [].concat(ctx.resultFilename ?? []).some(name => dom.attachmentChipPresent(dom.composerAttachmentScope(document), name))) return;
         if (!ctx.preparationRetryAt) { ctx.preparationRetryAt = Date.now() + 5000; saveState(); return; }
         if (Date.now() < ctx.preparationRetryAt) return;
         ctx.preparationRetryAt = 0; ctx.preparationRetries = (ctx.preparationRetries ?? 0) + 1;
@@ -1272,6 +1276,7 @@
       const state = dom.turnState(document);
       const editor = dom.editor(document);
       const batch = message.kind === 'input-files';
+      const resultBatch = message.kind === 'result-files';
       const safe = message.kind === 'input' || batch ? Boolean(
         message.owner === owner && active?.inputId === message.inputId &&
         (batch ? active.initialUploadCount === message.filenames?.length &&
@@ -1285,7 +1290,12 @@
         active.conversationId === cid && active.inputId === message.inputId && active.pendingTurnId === message.turnId &&
         message.owner === owner && state.lastTurnId === message.turnId && state.settled && !state.generating &&
         editor && !dom.boxTexts(editor).some(Boolean) &&
-        (!dom.sendButtons(document).length || dom.attachmentChipPresent(dom.composerAttachmentScope(document), message.filename)));
+        (resultBatch ? Array.isArray(active.resultFilename) && Array.isArray(message.filenames) &&
+          active.resultFilename.length === message.filenames.length &&
+          active.resultFilename.every((name, index) => name === message.filenames[index]) &&
+          !dom.hasUnexpectedComposerAttachment(document) &&
+          !message.filenames.some(name => dom.attachmentChipPresent(dom.composerAttachmentScope(document), name))
+          : (!dom.sendButtons(document).length || dom.attachmentChipPresent(dom.composerAttachmentScope(document), message.filename))));
       if (message.stage === 'open-dom') {
         // This opens only the native non-Send menu; the actual file chooser
         // stays under the already armed, exact-tab CDP interception.

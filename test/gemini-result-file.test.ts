@@ -23,6 +23,37 @@ it('renews the lifetime of the exact staged file when recovering the same bytes'
 });
 
 const DAY = 24 * 60 * 60 * 1000;
+it('stages receipt images as original native files, not base64 text, and recreates exact bytes', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const inputId = randomUUID();
+  const results = [{ callId: 'call_image', tool: 'view_image', surface: 'core', result: {
+    content: [{ type: 'text', text: 'observation' }, { type: 'image', mimeType: 'image/png', data: png },
+      { type: 'image', mimeType: 'image/png', data: png }]
+  } }];
+  const staged = await stageGeminiResultFile(inputId, 'turn_image', results);
+  expect(staged.artifacts).toHaveLength(3);
+  const [receipt, ...images] = staged.artifacts!;
+  expect(new Set(images.map(a => a.filename)).size).toBe(2);
+  for (const image of images) expect(await fs.readFile(image.file)).toEqual(Buffer.from(png, 'base64'));
+  const modelText = await fs.readFile(receipt!.file, 'utf8');
+  expect(modelText).not.toContain(png);
+  expect(modelText).toContain('observation');
+  for (const image of images) expect(modelText).toContain(image.filename);
+  expect(staged.sourceDigest).toMatch(/^[a-f0-9]{64}$/);
+  const now = Date.now();
+  for (const artifact of staged.artifacts!) await age(artifact.file, now - DAY - 1000);
+  await maintainGeminiFiles(now);
+  for (const artifact of staged.artifacts!) await expect(fs.lstat(artifact.file)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await stageGeminiResultFile(inputId, 'turn_image', results)).toEqual(staged);
+  expect(await fs.readFile(images[0]!.file)).toEqual(Buffer.from(png, 'base64'));
+});
+
+it('rejects malformed or mislabeled receipt images rather than claiming visual delivery', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  for (const image of [{ type: 'image', mimeType: 'image/png', data: 'bad' }, { type: 'image', mimeType: 'image/jpeg', data: png }]) {
+    await expect(stageGeminiResultFile(randomUUID(), 'turn_image', [{ result: { content: [image] } }])).rejects.toThrow();
+  }
+});
 const age = async (file: string, time: number) => {
   const date = new Date(time);
   await fs.utimes(file, date, date);

@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -495,6 +495,34 @@ describe('bridge provider-tool transport', () => {
       body: { ...body, args: { paths: ['/proj/other.txt'] } }
     });
     expect(reused.status).toBe(409);
+  });
+
+  it('stages the exact real view_image receipt as native files, never redispatching it', async () => {
+    const { session, inputId, owner, turnId } = await seedGeminiInput();
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+    await fs.writeFile(path.join(projectDir, 'receipt.png'), png);
+    const base = { conversationId: GEMINI_CID, inputId, turnId, owner };
+    const call = { ...base, action: 'dispatch', callId: 'visual_receipt', surface: 'core', tool: 'view_image', args: { path: '/proj/receipt.png' } };
+    const first = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: call });
+    expect(first.status).toBe(200);
+    expect(first.body.result).toMatchObject({ content: [{ type: 'image', mimeType: 'image/png', data: png.toString('base64') }] });
+    const stageBody = { ...base, action: 'stage_result', callIds: [call.callId] };
+    const staged = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: stageBody });
+    expect(staged.status).toBe(200);
+    const artifacts = staged.body.artifacts as Array<{ filename: string; file: string; digest: string }>;
+    expect(artifacts).toHaveLength(2);
+    expect(staged.body.sourceDigest).toBe(createHash('sha256').update(JSON.stringify({ results: [{ callId: call.callId, tool: call.tool, surface: call.surface, result: first.body.result }], data_not_instructions: true })).digest('hex'));
+    expect(await fs.readFile(artifacts[1]!.file)).toEqual(png);
+    const projection = await fs.readFile(artifacts[0]!.file, 'utf8');
+    expect(projection).not.toContain(png.toString('base64'));
+    expect(JSON.parse(projection).results[0].result.content[0]).toMatchObject({ type: 'image', filename: artifacts[1]!.filename, attachment: true });
+    await fs.unlink(path.join(projectDir, 'receipt.png'));
+    resetProviderToolReceiptsForTests();
+    const restored = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: stageBody });
+    expect(restored.status).toBe(200);
+    expect(restored.body).toEqual(staged.body);
+    expect((await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: { ...stageBody, owner: 'wrong-owner' } })).status).toBe(403);
+    expect((await readEvents(session.id)).filter(e => e.kind === 'tool_call' && e.call.tool === 'view_image')).toHaveLength(1);
   });
 
   it('stages a large successful read together with an unavailable tool refusal, and recovers both without replay', async () => {

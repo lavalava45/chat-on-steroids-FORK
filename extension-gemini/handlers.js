@@ -210,10 +210,12 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
   async gemini_upload_result(message, _sender, source) {
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     const cid = geminiConversationFromUrl(tab?.url);
-    const isBatch = message.kind === 'input-files';
-    const isInput = message.kind === 'input' || isBatch;
+    const isInputBatch = message.kind === 'input-files';
+    const isResultBatch = message.kind === 'result-files';
+    const isBatch = isInputBatch || isResultBatch;
+    const isInput = message.kind === 'input' || isInputBatch;
     if (!tab || !isGeminiUrl(tab.url) || tab.pendingUrl || (!cid && !isInput) || cid !== message.conversationId || !ownsDocument(source) ||
-        !activeTabs || ((!isBatch || message.includePrompt) && !/^[a-f0-9]{64}$/.test(message.digest || ''))) return { ok: false, error: 'gemini_upload_ownership_changed' };
+        !activeTabs || ((!isInputBatch || message.includePrompt) && !/^[a-f0-9]{64}$/.test(message.digest || ''))) return { ok: false, error: 'gemini_upload_ownership_changed' };
     if (isInput) {
       if (!/^[a-f0-9-]{36}$/i.test(message.inputId || '')) return { ok: false, error: 'wrong_opening' };
       if (!cid) {
@@ -224,7 +226,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     let batchArtifacts = null;
     const probe = async stage => {
       if (!ownsDocument(source)) return null;
-      return tabReply(source.tab, { type: 'clf-gemini-upload-probe', stage, conversationId: cid, ...(isInput ? { kind: message.kind } : {}),
+      return tabReply(source.tab, { type: 'clf-gemini-upload-probe', stage, conversationId: cid, ...(message.kind ? { kind: message.kind } : {}),
         inputId: message.inputId, turnId: message.turnId, owner: message.owner, filename: message.filename,
         ...(batchArtifacts ? { filenames: batchArtifacts.map(a => a.filename) } : {}) },
         { documentId: source.documentId });
@@ -250,7 +252,11 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
       if (!staged.ok || !Array.isArray(batchArtifacts) || batchArtifacts.length !== message.count ||
           !batchArtifacts.every(a => typeof a.file === 'string' && typeof a.filename === 'string' && /^[a-f0-9]{64}$/.test(a.digest)) ||
           new Set(batchArtifacts.map(a => a.filename)).size !== batchArtifacts.length ||
-          (message.includePrompt && !batchArtifacts.some(a => a.filename === message.filename && a.digest === message.digest)) ||
+          (isInputBatch && message.includePrompt && !batchArtifacts.some(a => a.filename === message.filename && a.digest === message.digest)) ||
+          (isResultBatch && (artifact.sourceDigest !== message.digest || artifact.filename !== message.filename ||
+            batchArtifacts[0]?.filename !== artifact.filename || batchArtifacts[0]?.digest !== artifact.digest ||
+            !Array.isArray(message.filenames) || message.filenames.length !== batchArtifacts.length ||
+            batchArtifacts.some((a, index) => a.filename !== message.filenames[index]))) ||
           !(await authorize())) return { ok: false, error: 'gemini_attachment_stage_failed' };
     } else if (!staged.ok || artifact?.digest !== message.digest || artifact?.filename !== message.filename ||
         typeof artifact.file !== 'string') return { ok: false, error: isInput ? 'gemini_prompt_stage_failed' : 'gemini_result_stage_failed' };

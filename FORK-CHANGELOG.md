@@ -1,5 +1,10 @@
 # COS FORK — Changelog
 
+## 2026-12-25 — Native Gemini MCP image results
+
+- Project native MCP image blocks from exact durable tool receipts into validated, immutable image attachments and a JSON index instead of exposing base64 as prompt text. Keep original receipt bytes and exact source digest; reuse the existing native file chooser, provider authorization, per-file cleanup and no-replay recovery. Duplicate image bytes receive distinct deterministic filenames; missing, foreign or unconfirmed attachments block Send or settlement.
+- 199 targeted tests across seven suites and typecheck passed, including actual view_image receipt staging and recovery after removal of its source file, manifest rejection, and simulated composer and echo custody. Stock Companion unchanged. No live Gemini image upload or release activation yet.
+
 ## 2026-12-25 — Isolate external MCP call attribution
 
 - A sole running browser chat no longer implies that another provider HTTP request belongs to it. Permit recording-only fallback only when the host-provided conversation principal has an independent native binding to the very same local session; revalidate before recording. Unbound or missing principals retain Unattributed history and may be relocated by their own late exact proof. Preserve request-owned execution, permissions, valid provider correlation and existing historical repair. Both external-call regressions reproduced the false placement; 109 targeted tests and typecheck passed after the fix. No live installation.

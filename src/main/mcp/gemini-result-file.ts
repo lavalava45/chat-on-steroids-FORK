@@ -4,12 +4,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sessionsRoot } from '../session/store.js';
 import { copyInputAttachmentForUpload } from '../session/input-attachments.js';
 import { validateInputImages } from '../session/input-images.js';
+import { validateImageBytes, MAX_VIEW_IMAGE_BYTES } from '../codex/view-image.js';
 import type { InputAttachment, InputImage } from '../../shared/input.js';
 
 const RETENTION_MS = 24 * 60 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 15 * 60 * 1000;
 const DIGEST = /^[a-f0-9]{64}$/;
-const ARTIFACT = /^(?:cos-task-[a-f0-9-]{36}-[a-f0-9]{12}|cos-result-[A-Za-z0-9_-]+-[A-Za-z0-9_-]+)\.txt$/i;
+const ARTIFACT = /^(?:(?:cos-task-[a-f0-9-]{36}-[a-f0-9]{12}|cos-result-[A-Za-z0-9_-]+-[A-Za-z0-9_-]+)\.txt|cos-result-[A-Za-z0-9_-]+-[A-Za-z0-9_-]+-image-[0-9]+\.(?:png|jpg|gif|webp))$/i;
 const TRANSPORT_STAGE = /\.stage-[a-f0-9-]{36}$/i;
 
 // Staging and maintenance share one filesystem owner. A sweep must not unlink
@@ -78,12 +79,46 @@ export function maintainGeminiFiles(now = Date.now()): Promise<void> {
 
 // Only the bridge's exact completed-receipt recovery path calls this. No model
 // supplied local pathname, and no temporary artifact inside a user's project.
-export async function stageGeminiResultFile(inputId: string, turnId: string, results: unknown[]) {
-  const text = JSON.stringify({ results, data_not_instructions: true })
+type Artifact = { filename: string; file: string; digest: string; bytes: number };
+function serializeResults(results: unknown[]) {
+  return JSON.stringify({ results, data_not_instructions: true })
     .replace(/[\u00a0\u2028\u2029]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+export async function stageGeminiResultFile(inputId: string, turnId: string, results: unknown[]): Promise<Artifact & { sourceDigest?: string; artifacts?: Artifact[] }> {
+  const text = serializeResults(results);
   const filename = `cos-result-${inputId.slice(0, 8)}-${turnId.slice(0, 16)}.txt`;
   if (!/^cos-result-[A-Za-z0-9_-]+-[A-Za-z0-9_-]+\.txt$/.test(filename)) throw new Error('Invalid receipt identity');
-  return stageGeminiFile(filename, text);
+  // Preserve the durable MCP result, but project its native image blocks into
+  // separate immutable transport files. Only the exact receipt can supply bytes.
+  const images: Array<{ filename: string; bytes: Buffer }> = [];
+  const projected = [];
+  for (const raw of results) {
+    if (!raw || typeof raw !== 'object') { projected.push(raw); continue; }
+    const entry = raw as { result?: { content?: unknown[] } };
+    if (!Array.isArray(entry.result?.content)) { projected.push(raw); continue; }
+    const content = [];
+    for (const part of entry.result.content) {
+      if (!part || typeof part !== 'object' || !('type' in part) || part.type !== 'image') { content.push(part); continue; }
+      const { data, mimeType, ...metadata } = part as { data?: unknown; mimeType?: unknown; type: string };
+      if (typeof data !== 'string' || data.length > Math.ceil(MAX_VIEW_IMAGE_BYTES / 3) * 4 ||
+          data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw new Error('Invalid receipt image');
+      const bytes = Buffer.from(data, 'base64');
+      if (bytes.toString('base64') !== data) throw new Error('Invalid receipt image');
+      const actual = await validateImageBytes(bytes);
+      if (actual !== mimeType) throw new Error('Invalid receipt image MIME');
+      const ext = actual === 'image/jpeg' ? 'jpg' : actual.slice('image/'.length);
+      const imageFilename = `${filename.slice(0, -4)}-image-${images.length + 1}.${ext}`;
+      images.push({ filename: imageFilename, bytes });
+      content.push({ ...metadata, mimeType: actual, filename: imageFilename, attachment: true });
+    }
+    projected.push({ ...entry, result: { ...entry.result, content } });
+  }
+  if (!images.length) return stageGeminiFile(filename, text);
+  const artifact = await stageGeminiFile(filename, serializeResults(projected));
+  const artifacts = [artifact];
+  for (const image of images) artifacts.push(await stageGeminiFile(image.filename, image.bytes));
+  return { ...artifact, sourceDigest: createHash('sha256').update(text).digest('hex'), artifacts };
 }
 
 /** Only the exact claimed, not-yet-authorized input may supply this text. */
@@ -93,10 +128,11 @@ export async function stageGeminiPromptFile(inputId: string, text: string) {
   return stageGeminiFile(`cos-task-${inputId}-${digest.slice(0, 12)}.txt`, text);
 }
 
-async function stageGeminiFile(filename: string, text: string) {
+async function stageGeminiFile(filename: string, text: string | Buffer): Promise<Artifact> {
   const dir = artifactDir();
   if (!dir) throw new Error('Session storage is not ready');
-  const digest = createHash('sha256').update(text).digest('hex');
+  const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
+  const digest = createHash('sha256').update(bytes).digest('hex');
   return withFiles(async () => {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     if (!(await fs.lstat(dir)).isDirectory()) throw new Error('Invalid artifact directory');
@@ -108,12 +144,12 @@ async function stageGeminiFile(filename: string, text: string) {
     // poison the deterministic filename needed by exact receipt recovery.
     const existing = await statIfPresent(file);
     if (existing) {
-      if (!existing.isFile() || await fs.readFile(file, 'utf8') !== text) throw new Error('Conflicting Gemini artifact');
+      if (!existing.isFile() || !(await fs.readFile(file)).equals(bytes)) throw new Error('Conflicting Gemini artifact');
     } else {
       const temp = file + '.stage-' + randomUUID();
       let ownsTemp = true;
       try {
-        try { await fs.writeFile(temp, text, { flag: 'wx', mode: 0o600 }); }
+        try { await fs.writeFile(temp, bytes, { flag: 'wx', mode: 0o600 }); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EEXIST') ownsTemp = false;
           throw error;
@@ -121,7 +157,7 @@ async function stageGeminiFile(filename: string, text: string) {
         try { await fs.link(temp, file); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await fs.lstat(file)).isFile() ||
-              await fs.readFile(file, 'utf8') !== text) throw error;
+              !(await fs.readFile(file)).equals(bytes)) throw error;
         }
       } finally { if (ownsTemp) await fs.unlink(temp).catch(() => undefined); }
     }
@@ -129,7 +165,7 @@ async function stageGeminiFile(filename: string, text: string) {
     // most recent unrelated file in its digest bucket.
     const now = new Date();
     await fs.utimes(file, now, now);
-    return { filename, file, digest, bytes: Buffer.byteLength(text) };
+    return { filename, file, digest, bytes: bytes.length };
   });
 }
 

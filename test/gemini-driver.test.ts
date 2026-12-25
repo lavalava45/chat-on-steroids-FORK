@@ -595,6 +595,41 @@ describe('extension-gemini/gemini-driver.js (fail-first regressions)', () => {
     expect(drv.calls.filter(c => c.type === 'gemini_tool_step').map(c => c.payload.action)).toEqual(['recover']);
     expect(drv.readState()?.active?.pendingResult).toBe(false);
   });
+  it.each(['all', 'missing', 'foreign', 'echo-missing'])('delivers recovered MCP image bytes as a native manifest (%s)', async mode => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const names = ['cos-result-11111111-r_img.txt', 'cos-result-11111111-r_img-image-1.png'];
+    const drv = mountDriver({
+      url: 'https://gemini.google.com/app/aaaa1111bbbb2222', html: `<!doctype html><body><div id="composer">${BASE_COMPOSER}</div><section data-test-id="model-response" data-turn-status="settled"><div data-model-response-turn-id="r_img">Tool request</div></section></body>`,
+      initialState: { owner: 'gem-owner-1', handledTurns: [], active: {
+        inputId: INPUT_ID, conversationId: CID_A, purpose: 'user', tag: TAG, sentEcho: true, ackDone: true,
+        activeTurnId: 'r_img', pendingTurnId: 'r_img', pendingResult: true, resultDeliveryPending: false,
+        pendingCalls: [{ callId: 'call_img', tool: 'view_image', surface: 'core' }]
+      } },
+      onMessage: (type, payload, doc) => {
+        if (type === 'gemini_tool_step' && payload.action === 'recover') return { ok: true, status: 200, data: { status: 'completed', tool: 'view_image', surface: 'core', result: { content: [{ type: 'image', mimeType: 'image/png', data: png }] } } };
+        if (type === 'gemini_upload_result') {
+          expect(payload.kind).toBe('result-files'); expect(payload.filenames).toEqual(names);
+          for (const name of (mode === 'missing' ? names.slice(0, 1) : mode === 'foreign' ? [...names, 'foreign.png'] : names)) {
+            const tile = doc.createElement('div'); tile.setAttribute('data-test-id', 'attachment-tile');
+            const img = doc.createElement('img'); img.alt = name; tile.append(img);
+            doc.querySelector('#composer')!.append(tile);
+          }
+          return { ok: true, filenames: names };
+        }
+        return { ok: true, status: 200, data: {} };
+      },
+      onSendClick: (doc, text) => {
+        appendUser(doc, text);
+        const tiles = [...doc.querySelectorAll('[data-test-id="attachment-tile"]')];
+        doc.querySelector('section[data-test-id="user-query"]')!.append(...(mode === 'echo-missing' ? tiles.slice(0, 1) : tiles));
+      }
+    });
+    await drv.flush(80);
+    expect(drv.clickedSends).toHaveLength(mode === 'all' || mode === 'echo-missing' ? 1 : 0);
+    if (drv.clickedSends.length) expect(drv.clickedSends[0]).not.toContain(png);
+    expect(drv.readState()?.active?.pendingResult).toBe(mode !== 'all');
+    expect(drv.calls.filter(c => c.type === 'gemini_tool_step').map(c => c.payload.action)).toEqual(['recover']);
+  });
   it('does NOT clear pendingResult when deliverAndConfirm returns false during reload recovery', async () => {
     const drv = mountDriver({
       url: `https://gemini.google.com/app/aaaa1111bbbb2222`,
