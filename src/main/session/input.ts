@@ -3219,7 +3219,10 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
     // Only Gemini's exact, authorized late Send receipt can restore execution
     // custody after an observation timeout. Never reopen user-cancelled work
     // or let an old receipt take authority from a newer input in this session.
-    const confirmedGeminiTimeout = entry.state === 'cancelled' && entry.provider === 'gemini' &&
+    // Scheduled and internal inputs for an already-bound chat need not carry
+    // an explicit provider. The exact durable conversation identifies it.
+    const geminiDelivery = isGeminiConversationId(deliveredConversation) && (entry.provider === undefined || entry.provider === 'gemini');
+    const confirmedGeminiTimeout = entry.state === 'cancelled' && geminiDelivery &&
       entry.error === UNCONFIRMED_SEND && !entry.cancelledByUser && entry.sendAuthorizedAt !== undefined &&
       !!conversationId && !!messageId && !!delivered && delivered.conversationId === deliveredConversation &&
       !isChatBlocked(conversationId) && !await conversationWasSuperseded(conversationId) &&
@@ -3229,7 +3232,7 @@ export function acknowledgeBrowserInput(id: string, owner: string, conversationI
     const cancelled = entry.state === 'cancelled' && !confirmedGeminiTimeout;
     const acknowledged: InputEntry = { ...entry, conversationId: deliveredConversation,
       deliveredSessionId: delivered?.id ?? null, state: cancelled ? 'cancelled' : entry.purpose === 'decision' ? 'decision' : 'sent',
-      ...(cancelled ? { error: 'Cancelled locally; delivery was later confirmed in ChatGPT.' } : confirmedGeminiTimeout ? { error: undefined } : {}),
+      ...(cancelled ? { error: `Cancelled locally; delivery was later confirmed in ${geminiDelivery ? 'Gemini' : 'ChatGPT'}.` } : confirmedGeminiTimeout ? { error: undefined } : {}),
       ...(messageId ? { messageId } : {}), deliveredAt: Date.now() };
     // One completed Goal cannot release a whole backlog: later tasks need another
     // verified STOP after this authored message was actually sent. Persist the barrier

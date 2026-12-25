@@ -139,7 +139,7 @@ afterAll(() => {
   delete process.env.CLF_BRIDGE_PORTS;
 });
 
-async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r_aaaa1111bbbb2222', authorize = false) {
+async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r_aaaa1111bbbb2222', authorize = false, explicitProvider = true) {
   const session = await createSession({
     reservedId: 'gemini-bridge-s1',
     conversationId: GEMINI_CID,
@@ -156,7 +156,7 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
     dueAt: Date.now(),
     model: null,
     reasoningEffort: null,
-    provider: 'gemini'
+    ...(explicitProvider ? { provider: 'gemini' as const } : {})
   });
   const claimed = await claimBrowserInput(inputId, owner, GEMINI_CID, authorize);
   expect(claimed).not.toBeNull();
@@ -273,11 +273,13 @@ describe('bridge provider-tool transport', () => {
       expect((await bridgeStatus()).present).toBe(false);
     } finally { socket.terminate(); }
   });
-  it.each(['exact', 'user-cancelled', 'newer-input'] as const)('late Gemini Send evidence preserves exact execution authority (%s)', async scenario => {
-    const { session, inputId, owner, turnId } = await seedGeminiInput('late-owner', null, true);
+  it.each(['exact', 'bound-provider', 'user-cancelled', 'bound-user-cancelled', 'newer-input'] as const)('late Gemini Send evidence preserves exact execution authority (%s)', async scenario => {
+    const { session, inputId, owner, turnId } = await seedGeminiInput('late-owner', null, true, !scenario.startsWith('bound-'));
+    const recover = scenario === 'exact' || scenario === 'bound-provider';
+    if (scenario.startsWith('bound-')) expect((await listInputs()).find(row => row.id === inputId)?.provider).toBeUndefined();
     expect(await failBrowserInput(inputId, owner, 'Native Send receipt was not confirmed.')).toBe(true);
     expect((await listInputs()).find(row => row.id === inputId)?.state).toBe('cancelled');
-    if (scenario === 'user-cancelled') expect(await cancelInput(inputId)).toBe(true);
+    if (scenario === 'user-cancelled' || scenario === 'bound-user-cancelled') expect(await cancelInput(inputId)).toBe(true);
     if (scenario === 'newer-input') {
       const newer = await enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'New work', projectId: null,
         dueAt: Date.now(), mode: 'auto', model: null, reasoningEffort: null, provider: 'gemini' });
@@ -285,14 +287,15 @@ describe('bridge provider-tool transport', () => {
     }
     expect(await acknowledgeBrowserInput(inputId, 'wrong-owner', GEMINI_CID, 'late-message')).toBe(false);
     expect(await acknowledgeBrowserInput(inputId, owner, GEMINI_CID, 'late-message')).toBe(true);
-    expect((await listInputs()).find(row => row.id === inputId)?.state).toBe(scenario === 'exact' ? 'sent' : 'cancelled');
+    expect((await listInputs()).find(row => row.id === inputId)?.state).toBe(recover ? 'sent' : 'cancelled');
+    if (!recover) expect((await listInputs()).find(row => row.id === inputId)?.error).toContain('confirmed in Gemini');
     const activeTurn = turnId ?? 'r_late_send';
     await appendEvent(session.id, { kind: 'turn_start', source: 'extension', turnId: activeTurn, time: Date.now() });
     const response = await request('POST', '/provider-tool/step', { origin: EXT_ORIGIN, body: {
       action: 'dispatch', conversationId: GEMINI_CID, inputId, turnId: activeTurn, owner,
       callId: 'late-read', surface: 'core', tool: 'read', args: { paths: ['/proj/readme.txt'] }
     } });
-    expect(response.status).toBe(scenario === 'exact' ? 200 : 403);
+    expect(response.status).toBe(recover ? 200 : 403);
   });
   it('stages exact long Gemini opening bytes only while the input is claimed and not authorized', async () => {
     const id = randomUUID(), owner = 'gemini-opening-owner', text = 'Long task with instructions — שלום.\n'.repeat(1600);
