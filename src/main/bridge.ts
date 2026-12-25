@@ -4491,7 +4491,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // A rejected picker choice invalidates cached availability. Reobserve existing
       // browser documents through the catalog owner; failure grants no new-tab authority.
       // The page words that reason in its own language; its code says it in any (2.1.47 round).
-      if (ok && (body.detail === 'model-unconfirmed' || body.error === 'Requested model or reasoning could not be confirmed')) requestChatModels(false);
+      if (ok && provider === 'chatgpt' && (body.detail === 'model-unconfirmed' || body.error === 'Requested model or reasoning could not be confirmed')) requestChatModels(false);
       return json(res, 200, { ok }, origin);
     }
     if (route === '/input/progress') {
@@ -4551,7 +4551,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (body.authorize === true) {
       const catalogStatus = ['passive', 'picker_without_enumeration', 'incomplete'].find(status => status === body.selectionCatalogStatus);
-      const candidate = (body.selectionCatalog !== undefined || catalogStatus) && !target && !staleCompanion(req) && !notChosenBrowser(req)
+      const candidate = provider === 'chatgpt' && (body.selectionCatalog !== undefined || catalogStatus) && !target && !staleCompanion(req) && !notChosenBrowser(req)
         ? (await listInputs()).find(row => row.id === body.id && row.owner === body.owner && row.state === 'browser' &&
           row.conversationId === null && row.sendAuthorizedAt === undefined && row.requiresAuthorization === true &&
           !row.branch && !row.lifetime && row.purpose !== 'decision' && !row.recovery) : undefined;
@@ -4626,7 +4626,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (input && target) noteRouteExistingChatSend(target);
       // The app's own unsent messages for this chat, so the page can replace one left in the composer (#1922).
       const ownUnsent = input && target ? await ownUnsentTexts(target, input.id) : [];
-      const collectSelectionCatalog = input && !target && input.requiresAuthorization === true && !input.branch && !input.lifetime &&
+      const collectSelectionCatalog = claimProvider === 'chatgpt' && input && !target && input.requiresAuthorization === true && !input.branch && !input.lifetime &&
         input.purpose !== 'decision' && !input.recovery && (input.model || input.reasoningEffort) && wantsSelectionCatalog();
       if (collectSelectionCatalog) logInfo('model discovery selection observation offered reason=stale catalog');
       return json(res, 200, { input, ...(ownUnsent.length ? { ownUnsent } : {}), ...(collectSelectionCatalog ? { collectSelectionCatalog: true } : {}) }, origin);

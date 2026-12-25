@@ -168,6 +168,43 @@ async function seedGeminiInput(owner = 'owner-tab-1', turnId: string | null = 'r
 }
 
 describe('bridge provider-tool transport', () => {
+  it.each(['gemini', 'chatgpt'] as const)('keeps fresh-chat selection catalog evidence in its provider (%s)', async provider => {
+    const catalog = await import('../src/main/chat-models.js');
+    const { writeDurableNow } = await import('../src/main/durable.js');
+    const stock = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['high'] }];
+    const updated = [{ id: 'new-model', label: 'New model', efforts: ['medium'] }];
+    catalog.resetChatModelsForTests();
+    try {
+      await writeDurableNow('chat-models', { observedAt: Date.now() - 3600_001, models: stock });
+      await catalog.restoreChatModels();
+      const id = randomUUID();
+      await enqueueInput({ id, sessionId: null, projectId: null, mode: 'auto', text: 'Check models',
+        dueAt: Date.now(), model: provider === 'gemini' ? 'gemini-fast' : 'gpt-example', reasoningEffort: null, provider });
+      const body = { id, owner: 'catalog-page', conversationId: null, provider, requiresAuthorization: true };
+      const claim = await request('POST', '/input/claim', { body });
+      expect(claim.body.input).toBeTruthy();
+      const offer = claim.body.collectSelectionCatalog;
+      expect((await request('POST', '/input/claim', { body: { ...body, authorize: true, selectionCatalog: updated } })).body.ok).toBe(true);
+      expect(catalog.getChatModels().models).toEqual(provider === 'chatgpt' ? updated : stock);
+      expect(offer).toBe(provider === 'chatgpt' ? true : undefined);
+    } finally { catalog.resetChatModelsForTests(); }
+  });
+
+  it.each(['gemini', 'chatgpt'] as const)('only a stock picker failure requests ChatGPT rediscovery (%s)', async provider => {
+    const catalog = await import('../src/main/chat-models.js');
+    catalog.resetChatModelsForTests();
+    try {
+      const id = randomUUID();
+      await enqueueInput({ id, sessionId: null, projectId: null, mode: 'auto', text: 'Check models',
+        dueAt: Date.now(), model: null, reasoningEffort: null, provider });
+      const body = { id, owner: 'picker-page', conversationId: null, provider };
+      expect((await request('POST', '/input/claim', { body })).body.input).toBeTruthy();
+      expect((await request('POST', '/input/fail', { body: { ...body, detail: 'model-unconfirmed' } })).body.ok).toBe(true);
+      if (provider === 'chatgpt') expect(catalog.pendingChatModelRequest()).toMatchObject({ allowOpen: false });
+      else expect(catalog.pendingChatModelRequest()).toBeNull();
+    } finally { catalog.resetChatModelsForTests(); }
+  });
+
   it('offers and authorizes a Gemini scheduled input independently of the ChatGPT pause', async () => {
     const slots = await import('../src/main/chats-at-once.js');
     const bridgeSource = slots.workingChatsSourceForTests();
