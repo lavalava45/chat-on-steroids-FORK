@@ -156,7 +156,8 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
     let timer; try { return await Promise.race([chrome.tabs.sendMessage(id,message,opts), new Promise(resolve => {timer = setTimeout(() => resolve(null),ms);})]); }
     catch {return null;} finally {clearTimeout(timer);}
   }
-  const handlers = createGeminiHandlers({ownsDocument,geminiConversationFromUrl,isGeminiUrl,call,activeTabs,tabReply,uploadGeminiResult,EVENTS_REQUEST_TIMEOUT_MS,REQUEST_TIMEOUT_MS});
+  const ownsOperation = source => connected(source.connectionEpoch) && ownsDocument(source);
+  const handlers = createGeminiHandlers({ownsDocument:ownsOperation,geminiConversationFromUrl,isGeminiUrl,call,activeTabs,tabReply,uploadGeminiResult,EVENTS_REQUEST_TIMEOUT_MS,REQUEST_TIMEOUT_MS});
   async function ownedSource(tab) { const source = docs.get(tab.id); return source && ownsDocument(source) ? source : null; }
   async function ensureDriver(tab, epoch=connectionEpoch) {
     await load();if(!connected(epoch))return;
@@ -314,15 +315,21 @@ export function createGeminiAddon(chrome, fetcher = fetch, Socket = globalThis.W
   function pump(){if(pumpFlight){pumpAgain=true;return pumpFlight;}pumpFlight=(async()=>{do{pumpAgain=false;await pumpOnce();}while(pumpAgain);})().finally(()=>{pumpFlight=null;});return pumpFlight;}
   function message(input,sender,reply){
     if(sender?.id!==chrome.runtime.id)return false;
+    // Capture authority on arrival, not when an older operation releases this tab's queue.
+    const epoch=connectionEpoch, revision=revisions.get(sender.tab?.id)??0;
     const run=async()=>{
       await load();
       if(!sender.tab){if(input.type==='pair')return pair();if(input.type==='disconnect'){connectionEpoch++;delete options.token;options.disconnected=true;closeSocket();await Promise.all([persist(),activeTabs.revoke()]);return {ok:true};}if(input.type==='status')return {ok:true,paired:!!options.token&&!options.disconnected,port:await discover()};return {ok:false,error:'wrong_provider'};}
       if(input.type!=='register_document'&&!Object.hasOwn(handlers,input.type))return {ok:false,error:'wrong_provider'};
+      if(input.type!=='register_document'&&(!connected(epoch)||(revisions.get(sender.tab.id)??0)!==revision))return {ok:false,error:'stale_document'};
       const prior=docs.get(sender.tab.id);
       const source=await authorizeDocument(sender,input);if(!source.ok)return source;
       if(input.type==='register_document'){if(prior?.documentId!==source.documentId)void pump().catch(()=>{});return source;}
-      const result=await handlers[input.type](input,sender,source);
-      return ownsDocument(source)?result:{ok:false,error:'stale_document'};
+      // The connection stamp is transient, never written to the durable document registry.
+      const operationSource={...source,connectionEpoch:epoch};
+      if(!ownsOperation(operationSource)||source.revision!==revision)return {ok:false,error:'stale_document'};
+      const result=await handlers[input.type](input,sender,operationSource);
+      return ownsOperation(operationSource)?result:{ok:false,error:'stale_document'};
     };
     const id=sender.tab?.id;
     // Document registration is identity evidence, not a tab operation. It

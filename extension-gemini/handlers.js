@@ -1,5 +1,8 @@
 // Gemini provider adapter. These native handlers were qualified in the integrated prototype.
 export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, isGeminiUrl, call, activeTabs, tabReply, uploadGeminiResult, EVENTS_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS}) {
+  // Every request must still belong to the exact source at the transport boundary,
+  // including after discovery/headers yield. A stale reply does not undo a sent request.
+  const request = (source, route, init) => call(route, { ...init, isCurrent: () => ownsDocument(source) });
   const handlers = {
   async gemini_send_guard(message, _sender, source) {
     if (!ownsDocument(source) || !/^[a-f0-9-]{36}$/i.test(message.inputId || '') || typeof message.owner !== 'string')
@@ -33,7 +36,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     }
     const id = typeof message.id === 'string' && /^[a-f0-9-]{36}$/i.test(message.id) ? message.id : null;
     if (!id) return { input: null };
-    return call('/input/claim', {
+    return request(source, '/input/claim', {
       method: 'POST',
       body: JSON.stringify({
         id,
@@ -56,7 +59,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
         hash = new URLSearchParams(url.hash.slice(1)).get('cos-input');
       if ((query || hash) !== message.id || (query && hash && query !== hash)) return { ok: false, error: 'wrong_opening' };
     }
-    const result = await call('/input/claim', { method: 'POST', isCurrent: () => ownsDocument(source),
+    const result = await request(source, '/input/claim', { method: 'POST',
       body: JSON.stringify({ id: message.id, owner: message.owner, conversationId: cid, authorize: true }) });
     const latest = await chrome.tabs.get(source.tab).catch(() => null);
     return ownsDocument(source) && latest?.url === tab.url && !latest.pendingUrl ? result : { ok: false, error: 'stale_document' };
@@ -94,7 +97,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     const tabCid = geminiConversationFromUrl(tab.url);
     if (tab.pendingUrl || tabCid !== (message.conversationId ?? null) || !ownsDocument(source))
       return { ok: false, error: 'wrong_chat' };
-    return call('/input/ack', {
+    return request(source, '/input/ack', {
       method: 'POST',
       body: JSON.stringify({
         id: message.id,
@@ -111,7 +114,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     if (!tab || !isGeminiUrl(tab.url)) return { ok: false, error: 'wrong_provider' };
     const tabCid = geminiConversationFromUrl(tab.url);
-    return call('/input/answer', {
+    return request(source, '/input/answer', {
       method: 'POST',
       body: JSON.stringify({
         id: message.id,
@@ -128,7 +131,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     const cid = geminiConversationFromUrl(tab.url);
     if (message.detail === 'gemini-response-error' && (!cid || cid !== message.conversationId || !ownsDocument(source)))
       return { ok: false, error: 'wrong_chat' };
-    return call('/input/fail', {
+    return request(source, '/input/fail', {
       method: 'POST',
       body: JSON.stringify({ id: message.id, owner: message.owner, error: message.error,
         ...(message.detail === 'gemini-response-error' ? { detail: message.detail, conversationId: cid } : {}) })
@@ -142,7 +145,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     if (!tabCid || (message.conversationId && message.conversationId !== tabCid)) {
       return { ok: false, error: 'wrong_chat' };
     }
-    return call('/events', {
+    return request(source, '/events', {
       method: 'POST',
       body: JSON.stringify({ conversationId: tabCid, events: Array.isArray(message.events) ? message.events : [] })
     });
@@ -155,14 +158,14 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     if (!tabCid || (message.conversationId && message.conversationId !== tabCid)) {
       return { ok: false, error: 'wrong_chat' };
     }
-    return call(`/activity?conversationId=${encodeURIComponent(tabCid)}&goalClient=${encodeURIComponent(String(source.tab))}`, { method: 'GET' });
+    return request(source, `/activity?conversationId=${encodeURIComponent(tabCid)}&goalClient=${encodeURIComponent(String(source.tab))}`, { method: 'GET' });
   },
   async gemini_goal_draft(message, _sender, source) {
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     const cid = geminiConversationFromUrl(tab?.url);
     if (!cid || cid !== message.conversationId || !ownsDocument(source)) return { ok: false, error: 'wrong_chat' };
-    const result = await call('/goal/draft', { method: 'POST', body: JSON.stringify({
+    const result = await request(source, '/goal/draft', { method: 'POST', body: JSON.stringify({
       conversationId: cid, turnId: String(message.turnId || ''), clientId: String(source.tab), terminalRequired: true
     }) });
     return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
@@ -172,7 +175,7 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     const tab = await chrome.tabs.get(source.tab).catch(() => null);
     const cid = geminiConversationFromUrl(tab?.url);
     if (!cid || cid !== message.conversationId || !ownsDocument(source)) return { ok: false, error: 'wrong_chat' };
-    const result = await call('/goal/ack', { method: 'POST', body: JSON.stringify({
+    const result = await request(source, '/goal/ack', { method: 'POST', body: JSON.stringify({
       conversationId: cid, token: String(message.token || ''), clientId: String(source.tab)
     }) });
     return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
@@ -185,12 +188,11 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
     if (!tabCid || (message.conversationId && message.conversationId !== tabCid)) {
       return { ok: false, error: 'wrong_chat' };
     }
-    const result = await call('/provider-tool/step', {
+    const result = await request(source, '/provider-tool/step', {
       method: 'POST',
       // Dispatch executes the local tool and persists its receipt. An ordinary
       // 10s read deadline can expire before exec_command returns its process id.
       timeoutMs: message.action === 'dispatch' ? EVENTS_REQUEST_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
-      isCurrent: () => ownsDocument(source),
       body: JSON.stringify({
         action: message.action,
         conversationId: tabCid,
@@ -235,8 +237,8 @@ export function createGeminiHandlers({ownsDocument, geminiConversationFromUrl, i
       return proof?.safe === true && ownsDocument(source) && current?.url === tab.url && !current.pendingUrl;
     };
     if (!isBatch && !(await authorize())) return { ok: false, error: 'gemini_upload_ownership_changed' };
-    const staged = await call(isInput ? '/input/stage-prompt' : '/provider-tool/step', {
-      method: 'POST', isCurrent: () => ownsDocument(source), ...(isBatch ? { timeoutMs: EVENTS_REQUEST_TIMEOUT_MS } : {}),
+    const staged = await request(source, isInput ? '/input/stage-prompt' : '/provider-tool/step', {
+      method: 'POST', ...(isBatch ? { timeoutMs: EVENTS_REQUEST_TIMEOUT_MS } : {}),
       body: JSON.stringify(isInput
         ? { id: message.inputId, conversationId: cid, owner: message.owner, ...(isBatch ? { kind: message.kind, includePrompt: message.includePrompt === true } : {}) }
         : { action: 'stage_result', conversationId: cid, inputId: message.inputId,

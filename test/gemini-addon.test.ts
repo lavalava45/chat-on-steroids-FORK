@@ -17,6 +17,54 @@ function fixture() {
   return {addon,chrome,tabs,local,session,fetcher,payload,reg};
 }
 describe('independent Gemini addon',()=>{
+  it('does not grant native Send while the addon is disconnected',async()=>{
+    const f=fixture();f.tabs.set(1,{id:1,url:gem,status:'complete'});await f.reg(1);
+    await new Promise<any>(r=>f.addon.message({type:'disconnect'},{id:'addon'},r));
+    vi.stubGlobal('chrome',f.chrome);
+    try{
+      const result=await new Promise<any>(r=>f.addon.message({type:'gemini_send_guard',navigationEpoch:1,inputId:INPUT,conversationId:G,owner:'owner'},{id:'addon',tab:{id:1},documentId:'doc-1',frameId:0,url:gem},r));
+      expect(result.ok).toBe(false);
+    }finally{vi.unstubAllGlobals();}
+  });
+  it('does not execute a queued claim under a replacement pairing',async()=>{
+    const f=fixture();f.tabs.set(1,{id:1,url:gem,status:'complete'});await f.reg(1);await f.addon.pump();
+    let release!:()=>void,entered!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;}),reached=new Promise<void>(r=>{entered=r;});
+    f.fetcher.mockImplementation(async(url:string)=>{
+      if(url.endsWith('/provider-tool/step')){entered();await gate;}
+      return {ok:true,status:200,json:async()=>url.endsWith('/pair')?{token:'new-token'}:f.payload} as any;
+    });
+    vi.stubGlobal('chrome',f.chrome);
+    const send=(input:any)=>new Promise<any>(r=>f.addon.message({...input,navigationEpoch:1,conversationId:G,owner:'owner'},{id:'addon',tab:{id:1},documentId:'doc-1',frameId:0,url:gem},r));
+    const old=send({type:'gemini_tool_step',action:'dispatch',inputId:INPUT,turnId:'turn',callId:'call'});await reached;
+    const claim=send({type:'gemini_claim',id:INPUT});
+    try{
+      await new Promise<any>(r=>f.addon.message({type:'disconnect'},{id:'addon'},r));
+      expect(await f.addon.pair()).toMatchObject({ok:true});
+    }finally{release();await old;await claim;vi.unstubAllGlobals();}
+    expect((await claim).ok).toBe(false);
+    expect(f.fetcher.mock.calls.filter(([url])=>url.endsWith('/input/claim'))).toHaveLength(0);
+    vi.stubGlobal('chrome',f.chrome);
+    try{
+      expect(await send({type:'gemini_claim',id:INPUT})).toMatchObject({ok:true});
+      const requests=f.fetcher.mock.calls.filter(([url])=>url.endsWith('/input/claim'));
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.[1].headers.authorization).toBe('Bearer new-token');
+    }finally{vi.unstubAllGlobals();}
+  });
+  it('does not claim after a replacement document retires the source during its tab read',async()=>{
+    const f=fixture();f.tabs.set(1,{id:1,url:gem,status:'complete'});await f.reg(1,'old');await f.addon.pump();
+    let release!:()=>void,entered!:()=>void,reads=0;
+    const gate=new Promise<void>(r=>{release=r;}),reached=new Promise<void>(r=>{entered=r;});
+    f.chrome.tabs.get.mockImplementation(async(id:number)=>{if(++reads===2){entered();await gate;}return f.tabs.get(id);});
+    vi.stubGlobal('chrome',f.chrome);
+    const claim=new Promise<any>(r=>f.addon.message({type:'gemini_claim',navigationEpoch:1,id:INPUT,conversationId:G,owner:'owner'},{id:'addon',tab:{id:1},documentId:'old',frameId:0,url:gem},r));
+    await reached;
+    try{expect(await f.reg(1,'new')).toMatchObject({ok:true});}
+    finally{release();await claim;vi.unstubAllGlobals();}
+    expect((await claim).ok).toBe(false);
+    expect(f.fetcher.mock.calls.filter(([url])=>url.endsWith('/input/claim'))).toHaveLength(0);
+  });
   it('discards a delayed status handout after disconnect and reconnect',async()=>{
     const f=fixture();await f.addon.pump();
     let release!:()=>void,entered!:()=>void;
